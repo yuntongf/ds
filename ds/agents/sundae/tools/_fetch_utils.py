@@ -29,6 +29,32 @@ _RAW_FETCH_LIMIT = 10 * 1024 * 1024  # 10 MB — large PDFs happen
 _http_fetcher = HttpFetcher(timeout=30.0, user_agent=_UA)
 
 
+def safe_url(url: str) -> str:
+    """Percent-encode unsafe characters in a URL so ``urllib.request``
+    accepts it. In particular, spaces produced by an LLM constructing a
+    URL like ``.../country/new zealand`` become ``%20``. Already-encoded
+    URLs (``%20`` present) are left alone.
+
+    Only path and query are touched — scheme/host are kept as-is so we
+    don't mangle punycode, IPv6 literals, or port numbers.
+    """
+    from urllib.parse import quote, urlsplit, urlunsplit
+
+    if not url:
+        return url
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    # quote leaves already-encoded chars alone when passed through the
+    # standard "safe" set. Include reserved path/query chars so we don't
+    # re-encode them.
+    safe_path = quote(parts.path, safe="/%:@!$&'()*+,;=-._~")
+    safe_query = quote(parts.query, safe="=&%:@!$'()*+,;/?-._~")
+    safe_frag = quote(parts.fragment, safe="%:@!$&'()*+,;=-._~/?")
+    return urlunsplit((parts.scheme, parts.netloc, safe_path, safe_query, safe_frag))
+
+
 # ── Skeleton/SPA detection ─────────────────────────────────────────────
 
 _FRAMEWORK_MARKERS = (
@@ -246,7 +272,7 @@ def _raw_fetch(url: str) -> tuple[bytes, str] | str:
     if not url or not url.startswith(("http://", "https://")):
         return "[fetch_error] absolute http/https URL required"
 
-    req = Request(url, headers={"User-Agent": _UA})
+    req = Request(safe_url(url), headers={"User-Agent": _UA})
     ctx = ssl.create_default_context()
     try:
         with urlopen(req, timeout=30, context=ctx) as resp:

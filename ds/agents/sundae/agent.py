@@ -183,6 +183,19 @@ question itself is probably broken or underspecified.
 - `read_url(url, max_chars=)` — inline text, ≤20K chars. Prose only.
 - `download(url)` — save bytes to sandbox, return metadata.
 
+## Exclusion rules vs inclusion rules
+
+For "include X but exclude Y" questions, apply exclusions based on
+the same evidence bar you use for inclusions. Don't require higher
+confidence to exclude than to include — that asymmetry produces
+answers biased toward including everything.
+
+If you have moderate evidence that a year should be excluded
+(e.g. "suggested by context but not confirmed"), apply the
+exclusion and note the weak evidence in your reasoning. The user
+will see the final answer either way; better to err toward
+respecting the stated exclusion rule.
+
 ### Sandbox
 - `python_exec(code)` — cwd at sandbox root; files via `files/<name>`.
 - `bash_exec(command)` — allowlisted shell. Prefer `python_exec`.

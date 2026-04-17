@@ -33,7 +33,17 @@ def set_provider(p: SearchProvider | None) -> None:
 
 
 def _pick_provider() -> SearchProvider:
-    """Firecrawl → Gemini → DuckDuckGo(serialized) → Mock."""
+    """SearxNG (if reachable) → Firecrawl → DuckDuckGo(serialized) → Mock.
+
+    SearxNG takes priority when ``SEARXNG_URL`` is set AND the instance
+    responds on a quick health-check ping — self-hosted means zero
+    per-call cost and no rate limits, so it's the right default when
+    available. Silent fall-through when the container is down means the
+    agent keeps working during dev/restart rather than erroring out.
+    """
+    searxng_url = os.environ.get("SEARXNG_URL")
+    if searxng_url and _searxng_reachable(searxng_url):
+        return _SearxngSearchProvider(base_url=searxng_url)
     if os.environ.get("FIRECRAWL_API_KEY"):
         try:
             return _FirecrawlSearchProvider()
@@ -48,6 +58,22 @@ def _pick_provider() -> SearchProvider:
     from ds.agents.deep_research.acquisition import MockSearchProvider
 
     return MockSearchProvider()
+
+
+def _searxng_reachable(base_url: str, timeout_s: float = 2.0) -> bool:
+    """Quick probe — do NOT hammer the instance; just confirm it's up."""
+    from urllib.request import Request, urlopen
+    from urllib.error import URLError
+
+    try:
+        req = Request(
+            f"{base_url.rstrip('/')}/healthz",
+            headers={"User-Agent": "sundae/healthcheck"},
+        )
+        with urlopen(req, timeout=timeout_s) as resp:
+            return resp.status < 500
+    except (URLError, TimeoutError, ValueError, OSError):
+        return False
 
 
 def _get_provider() -> SearchProvider:
@@ -120,6 +146,112 @@ class _FirecrawlSearchProvider(SearchProvider):
 
     def cost(self) -> float:
         return 0.005
+
+
+class _SearxngSearchProvider(SearchProvider):
+    """Self-hosted SearxNG JSON API.
+
+    Reads from ``SEARXNG_URL`` (default ``http://localhost:8080``) —
+    typically a Docker container running locally. Free, unlimited,
+    handles its own concurrency.
+
+    Configuration via env:
+    - ``SEARXNG_URL``       base URL (e.g. ``http://localhost:8080``)
+    - ``SEARXNG_ENGINES``   comma-separated allowlist of engines
+                            (e.g. ``google,bing,duckduckgo``)
+    - ``SEARXNG_CATEGORIES``    comma-separated categories
+                                (e.g. ``general``, ``news``, ``science``)
+    - ``SEARXNG_LANG``      language filter (e.g. ``en``)
+    - ``SEARXNG_TIMEOUT``   request timeout in seconds (default 15)
+
+    Requires the JSON output format enabled server-side in
+    ``settings.yml``::
+
+        search:
+          formats:
+            - html
+            - json
+    """
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        engines: str | None = None,
+        categories: str | None = None,
+        language: str | None = None,
+        timeout_s: float | None = None,
+        safesearch: int = 0,
+    ) -> None:
+        self._base_url = (base_url or os.environ.get("SEARXNG_URL", "http://localhost:8080")).rstrip("/")
+        self._engines = engines or os.environ.get("SEARXNG_ENGINES") or ""
+        self._categories = categories or os.environ.get("SEARXNG_CATEGORIES") or ""
+        self._language = language or os.environ.get("SEARXNG_LANG") or ""
+        try:
+            default_to = float(os.environ.get("SEARXNG_TIMEOUT", "15"))
+        except ValueError:
+            default_to = 15.0
+        self._timeout = float(timeout_s) if timeout_s is not None else default_to
+        self._safesearch = int(safesearch)
+
+    def search(self, query: str, k: int = 8) -> list[SearchResult]:
+        import json as _json
+        from urllib.error import URLError
+        from urllib.parse import urlencode
+        from urllib.request import Request, urlopen
+
+        if not query:
+            return []
+        params: dict[str, str] = {
+            "q": query,
+            "format": "json",
+            "safesearch": str(self._safesearch),
+        }
+        if self._engines:
+            params["engines"] = self._engines
+        if self._categories:
+            params["categories"] = self._categories
+        if self._language:
+            params["language"] = self._language
+
+        url = f"{self._base_url}/search?{urlencode(params)}"
+        req = Request(
+            url,
+            headers={
+                "User-Agent": "sundae/0.1 (+research)",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with urlopen(req, timeout=self._timeout) as resp:
+                body = resp.read().decode("utf-8", errors="replace")
+        except URLError as e:
+            raise RuntimeError(f"SearxNG unreachable at {self._base_url}: {e}") from e
+        except TimeoutError as e:
+            raise RuntimeError(f"SearxNG timed out after {self._timeout}s") from e
+
+        try:
+            data = _json.loads(body)
+        except ValueError:
+            # Instance returned HTML — JSON format not enabled.
+            raise RuntimeError(
+                f"SearxNG returned non-JSON — enable the JSON format in "
+                f"settings.yml (search.formats: [html, json]) on {self._base_url}"
+            )
+
+        items = data.get("results") or []
+        out: list[SearchResult] = []
+        for item in items[:k]:
+            out.append(
+                SearchResult(
+                    title=str(item.get("title") or "").strip(),
+                    url=str(item.get("url") or "").strip(),
+                    snippet=str(item.get("content") or item.get("snippet") or "").strip()[:500],
+                )
+            )
+        return out
+
+    def cost(self) -> float:
+        return 0.0
 
 
 # ── Tool ───────────────────────────────────────────────────────────────

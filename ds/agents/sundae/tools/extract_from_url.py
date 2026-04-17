@@ -126,8 +126,10 @@ def _raw_fetch(url: str) -> bytes | str:
     from urllib.error import URLError
     from urllib.request import Request, urlopen
 
+    from ds.agents.sundae.tools._fetch_utils import safe_url as _safe_url
+
     req = Request(
-        url,
+        _safe_url(url),
         headers={"User-Agent": "ds-bench/sundae (+research)"},
     )
     try:

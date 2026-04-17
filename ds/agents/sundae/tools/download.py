@@ -56,7 +56,9 @@ def download(
         cap = _MAX_BYTES
     cap = max(1024, min(cap, _MAX_BYTES))
 
-    req = Request(url, headers={"User-Agent": "ds-bench/sundae (+research)"})
+    from ds.agents.sundae.tools._fetch_utils import safe_url as _safe_url
+
+    req = Request(_safe_url(url), headers={"User-Agent": "ds-bench/sundae (+research)"})
     ctx = ssl.create_default_context()
     try:
         with urlopen(req, timeout=30, context=ctx) as resp:

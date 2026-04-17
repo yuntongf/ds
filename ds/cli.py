@@ -95,6 +95,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         questions,
         verbose=not args.quiet,
         log_dir=log_dir,
+        restart=getattr(args, "restart", False),
     )
     run = runner.run()
 
@@ -125,7 +126,18 @@ def main(argv: list[str] | None = None) -> int:
         help=(
             "Write full run logs to this directory "
             "(events.jsonl, events.log, questions.jsonl, summary.json). "
-            "Pass 'auto' to use a timestamped path under ./logs/."
+            "Pass 'auto' to use a timestamped path under ./logs/. "
+            "If the dir already has a questions.jsonl, the run RESUMES: "
+            "already-graded qids are skipped. Override with --restart."
+        ),
+    )
+    sp_run.add_argument(
+        "--restart",
+        action="store_true",
+        help=(
+            "When --log-dir points at an existing dir, ignore its "
+            "questions.jsonl and start over from scratch. Default is to "
+            "resume."
         ),
     )
     sp_run.add_argument(

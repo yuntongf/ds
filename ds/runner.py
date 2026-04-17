@@ -74,6 +74,47 @@ def _fmt_correctness_item(item: Any) -> str:
     return str(item)
 
 
+def _load_prior_results(q_path: Path) -> list[QuestionResult]:
+    """Read an existing ``questions.jsonl`` back into ``QuestionResult``s
+    for resume-after-interrupt. Bad/incomplete lines are dropped.
+    """
+    out: list[QuestionResult] = []
+    try:
+        with q_path.open() as f:
+            for raw in f:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                ev_raw = rec.get("eval") or {}
+                ev = EvalResult(
+                    qid=rec.get("qid", ""),
+                    correct=bool(ev_raw.get("correct", False)),
+                    precision=float(ev_raw.get("precision", 0.0) or 0.0),
+                    recall=float(ev_raw.get("recall", 0.0) or 0.0),
+                    f1=float(ev_raw.get("f1", 0.0) or 0.0),
+                    details=ev_raw.get("details") or {},
+                )
+                out.append(
+                    QuestionResult(
+                        qid=rec.get("qid", ""),
+                        question=rec.get("question", ""),
+                        agent_answer=rec.get("agent_answer", ""),
+                        gold_answers=rec.get("gold_answers") or [],
+                        eval=ev,
+                        latency_seconds=float(rec.get("latency_seconds", 0.0) or 0.0),
+                        error=rec.get("error"),
+                        metadata=rec.get("metadata") or {},
+                    )
+                )
+    except OSError:
+        return []
+    return out
+
+
 def _print_grader_explanation(qid: str, ev: EvalResult) -> None:
     """Print the grader's rationale after grading a question."""
     details = ev.details or {}
@@ -186,12 +227,14 @@ class Runner:
         *,
         verbose: bool = True,
         log_dir: str | Path | None = None,
+        restart: bool = False,
     ) -> None:
         self.agent = agent
         self.benchmark = benchmark
         self.questions = questions
         self.verbose = verbose
         self.log_dir = Path(log_dir) if log_dir else None
+        self.restart = bool(restart)
         # If the agent has a log_dir slot (sundae does), point it at our
         # dir so its FileSink lands in the same directory.
         if self.log_dir and hasattr(self.agent, "log_dir"):
@@ -202,17 +245,37 @@ class Runner:
 
     def run(self) -> BenchmarkRun:
         self.agent.setup()
+        evaluator = self.benchmark.evaluator()
+
+        results: list[QuestionResult] = []
+        done_qids: set[str] = set()
 
         if self.log_dir:
             self.log_dir.mkdir(parents=True, exist_ok=True)
-            # Reset the file so a rerun with the same log_dir starts clean.
-            (self.log_dir / "questions.jsonl").write_text("")
+            q_path = self.log_dir / "questions.jsonl"
+            if self.restart or not q_path.exists():
+                q_path.write_text("")
+            elif q_path.exists() and q_path.stat().st_size > 0:
+                # Resume: load prior records into `results` so the summary
+                # covers the whole run. Skip any qid already in the file.
+                results = _load_prior_results(q_path)
+                done_qids = {r.qid for r in results}
+                if self.verbose and done_qids:
+                    print(
+                        f"  Resuming from {q_path} — {len(done_qids)} "
+                        f"question(s) already graded, will skip."
+                    )
 
-        answers: list[tuple[BenchmarkQuestion, str, float, str | None, dict]] = []
         total = len(self.questions)
         for i, q in enumerate(self.questions, 1):
+            if q.qid in done_qids:
+                if self.verbose:
+                    print(f"  [{i}/{total}] {q.qid}: [resumed — skipping]")
+                continue
             if self.verbose:
                 print(f"  [{i}/{total}] {q.qid}: {q.question[:80]}...")
+
+            # ── Answer ────────────────────────────────────────────────
             t0 = time.time()
             try:
                 ar: AgentResult = self.agent.answer(q.question, qid=q.qid)
@@ -224,14 +287,39 @@ class Runner:
                 metadata = {}
                 error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
             latency = time.time() - t0
-            answers.append((q, answer_text, latency, error, metadata))
+
             if self.verbose:
                 status = "OK" if error is None else f"ERR: {error.splitlines()[0][:60]}"
                 print(f"    ({latency:.1f}s) [{status}]")
                 _print_qa_block(answer_text, q.gold_answers)
 
-            # Append this question's record to questions.jsonl immediately
-            # (eval is null for now; merged in after batch grading at end).
+            # ── Grade immediately ─────────────────────────────────────
+            try:
+                ev = evaluator.evaluate(q, answer_text)
+            except Exception as exc:  # noqa: BLE001
+                ev = EvalResult(
+                    qid=q.qid, correct=False, precision=0.0, recall=0.0, f1=0.0,
+                    details={"error": f"{type(exc).__name__}: {exc}"},
+                )
+
+            if self.verbose:
+                _print_grader_explanation(q.qid, ev)
+
+            results.append(
+                QuestionResult(
+                    qid=q.qid,
+                    question=q.question,
+                    agent_answer=answer_text,
+                    gold_answers=q.gold_answers,
+                    eval=ev,
+                    latency_seconds=latency,
+                    error=error,
+                    metadata=metadata,
+                )
+            )
+
+            # Append the full record — including eval — so questions.jsonl
+            # is usable mid-run without needing a post-hoc merge step.
             if self.log_dir:
                 self._append_answered_record(
                     qid=q.qid,
@@ -241,36 +329,10 @@ class Runner:
                     latency_seconds=latency,
                     error=error,
                     metadata=metadata,
+                    eval_result=ev,
                 )
 
         self.agent.teardown()
-
-        # Batched eval (LLM-graders parallelize internally).
-        if self.verbose:
-            print(f"  Evaluating {total} answers with {self.benchmark.name} grader...")
-        evaluator = self.benchmark.evaluator()
-        pairs = [(q, a) for (q, a, _, _, _) in answers]
-        if hasattr(evaluator, "evaluate_batch"):
-            evals = evaluator.evaluate_batch(pairs)  # type: ignore[attr-defined]
-        else:
-            evals = [evaluator.evaluate(q, a) for q, a in pairs]
-
-        results: list[QuestionResult] = []
-        for (q, a, lat, err, meta), ev in zip(answers, evals):
-            results.append(
-                QuestionResult(
-                    qid=q.qid,
-                    question=q.question,
-                    agent_answer=a,
-                    gold_answers=q.gold_answers,
-                    eval=ev,
-                    latency_seconds=lat,
-                    error=err,
-                    metadata=meta,
-                )
-            )
-            if self.verbose:
-                _print_grader_explanation(q.qid, ev)
 
         ok = [r for r in results if r.error is None]
         err = [r for r in results if r.error is not None]
@@ -307,15 +369,25 @@ class Runner:
         latency_seconds: float,
         error: str | None,
         metadata: dict,
+        eval_result: EvalResult | None = None,
     ) -> None:
-        """Append one question's in-progress record to questions.jsonl.
+        """Append one question's record to ``questions.jsonl`` immediately.
 
-        ``eval`` is ``null`` for now; the final pass rewrites the file
-        with eval data merged after batch grading. Writing live means a
-        mid-run `cat questions.jsonl` shows what's completed so far,
-        even if the run is later killed.
+        Since grading is now per-question, ``eval_result`` is populated
+        right at write time — no post-hoc merge step needed. A mid-run
+        ``cat questions.jsonl`` shows full results for every completed
+        question.
         """
         assert self.log_dir is not None
+        eval_payload: Any = None
+        if eval_result is not None:
+            eval_payload = {
+                "correct": eval_result.correct,
+                "precision": eval_result.precision,
+                "recall": eval_result.recall,
+                "f1": eval_result.f1,
+                "details": eval_result.details or {},
+            }
         record = {
             "qid": qid,
             "question": question,
@@ -324,7 +396,7 @@ class Runner:
             "latency_seconds": latency_seconds,
             "error": error,
             "metadata": metadata,
-            "eval": None,
+            "eval": eval_payload,
         }
         try:
             with (self.log_dir / "questions.jsonl").open("a") as f:
@@ -335,32 +407,12 @@ class Runner:
     def _write_disk_logs(
         self, run: BenchmarkRun, results: list[QuestionResult]
     ) -> None:
-        """Rewrite questions.jsonl with eval data merged + write summary.json."""
-        assert self.log_dir is not None
+        """Write summary.json at end of run.
 
-        # Per-question JSONL — overwrite with the final version that has
-        # eval details merged in.
-        q_path = self.log_dir / "questions.jsonl"
-        with q_path.open("w") as f:
-            for r in results:
-                ev = r.eval
-                record = {
-                    "qid": r.qid,
-                    "question": r.question,
-                    "agent_answer": r.agent_answer,
-                    "gold_answers": r.gold_answers,
-                    "latency_seconds": r.latency_seconds,
-                    "error": r.error,
-                    "metadata": r.metadata,
-                    "eval": {
-                        "correct": ev.correct,
-                        "precision": ev.precision,
-                        "recall": ev.recall,
-                        "f1": ev.f1,
-                        "details": ev.details or {},
-                    },
-                }
-                f.write(json.dumps(record, default=str) + "\n")
+        ``questions.jsonl`` is already complete — each line was written
+        with its eval data at the moment the question was graded.
+        """
+        assert self.log_dir is not None
 
         # Top-level summary — run + aggregates.
         summary_path = self.log_dir / "summary.json"

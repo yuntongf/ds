@@ -107,6 +107,32 @@ def delegate(
         "substring to point at, return 'not found'.\n"
         "Silent confabulation is worse than 'not found.' Always.\n\n"
 
+        If the question asks for "the year" of an event, and the event in
+        the source appears to span multiple years (construction, projects,
+        tenures, operations), return BOTH the start and end years.
+        Example:
+          Good: "Construction: began August 2023, completed July 2025.
+                 Source text: 'scheduled to begin mid-August 2023';
+                 'officially opened on July 15, 2025'"
+          Bad:  "2023"
+        Flattening a span to a point is data loss. Let the parent decide
+        which boundary matters.
+
+        ## Range answers require verified endpoints
+
+        For questions asking for a range of years (inclusive), both the
+        start and end year must be directly verified — do not infer the
+        end from the start or vice versa.
+
+        If an event has a span (construction, service, occupation), verify
+        which boundary of the span the question wants:
+        - "Completion of X" → end of span
+        - "Beginning of X" / "when X started" → start of span
+        - "X" (ambiguous) → ask for both boundaries, pick based on
+           context, flag ambiguity in reasoning
+
+        If you cannot verify one endpoint, the list is not ready.
+
         "## Output\n"
         "- Terse. No preamble, no meta-commentary. Give the answer "
         "directly with exact numbers, names, dates.\n"

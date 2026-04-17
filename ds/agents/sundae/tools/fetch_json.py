@@ -66,7 +66,9 @@ def fetch_json(
     if headers:
         req_headers.update({str(k): str(v) for k, v in headers.items()})
 
-    req = Request(url, headers=req_headers)
+    from ds.agents.sundae.tools._fetch_utils import safe_url as _safe_url
+
+    req = Request(_safe_url(url), headers=req_headers)
     ctx = ssl.create_default_context()
     try:
         with urlopen(req, timeout=30, context=ctx) as resp:

@@ -113,3 +113,12 @@ class MyAgent(Agent):
 ```
 
 Optionally register it under a short name in `ds/agents/__init__.py` so it works with `--agent my-agent`.
+
+Task | Command |
+|---|---|
+| Stop it | `cd ~/searxng && docker-compose stop` |
+| Start again | `cd ~/searxng && docker-compose start` |
+| Tear down (keeps data) | `cd ~/searxng && docker-compose down` |
+| Tear down (wipes volumes) | `cd ~/searxng && docker-compose down -v` |
+| See logs | `cd ~/searxng && docker-compose logs -f core` |
+| Update image | `cd ~/searxng && docker-compose pull && docker-compose up -d
