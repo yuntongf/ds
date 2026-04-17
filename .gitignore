@@ -1,0 +1,84 @@
+# Secrets / local config
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pytype/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+
+# Virtual envs
+.venv/
+venv/
+env/
+ENV/
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Run outputs
+runs/
+logs/
+*.run.json
+
+# Sundae agent caches and scratch
+.sundae_cache/
+.strategy_cache/
+wiki_corpus/
+wiki_index.db
+wiki_vectors/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb_checkpoints/
+
+# Python tooling caches
+.pdm-python
+.python-version
+pip-wheel-metadata/
+pip-log.txt
+pip-delete-this-directory.txt
+.uv/
+
+# Type-checker / linter state
+.pyright/
+.pytype/
+.nox/
+
+# Coverage + test reports
+*.cover
+.hypothesis/
+nosetests.xml
+coverage.xml
+junit.xml
+
+# macOS / Windows / Linux misc
+*.orig
+*.rej
+._*
+.Trash-*
+desktop.ini
+
+# Temporary editor artifacts
+*.bak
+*.tmp
+*~

@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ds-bench"
+version = "0.1.0"
+description = "Pluggable testing bench for deep-search agents across multiple QA benchmarks"
+requires-python = ">=3.10"
+license = "MIT"
+
+[project.scripts]
+ds-bench = "ds.cli:main"
+
+[project.optional-dependencies]
+gemini = ["google-genai>=0.3"]
+anthropic = ["anthropic>=0.30"]
+firecrawl = ["firecrawl-py>=1.0"]
+sundae = ["litellm>=1.50"]
+deepsearchqa = ["google-genai>=0.3", "pandas>=2.0"]
+all = ["google-genai>=0.3", "anthropic>=0.30", "firecrawl-py>=1.0", "litellm>=1.50", "pandas>=2.0"]
+
+[tool.setuptools.packages.find]
+include = ["ds*"]
