@@ -261,7 +261,8 @@ class _SearxngSearchProvider(SearchProvider):
     "Run a web search and return a list of results. Each result is "
     "{title, url, snippet}. Supports precision filters: restrict to "
     "one or more domains (``site``), exclude noisy aggregators "
-    "(``exclude_sites``), or filter by recency (``time_range``)."
+    "(``exclude_sites``), or filter by recency (``time_range``).",
+    scope="retrieval",
 )
 def search(
     query: str,

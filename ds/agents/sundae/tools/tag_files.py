@@ -21,7 +21,8 @@ from ds.agents.sundae.core.tool import tool
     "source_url or template_hint, e.g. '*oecd.org/country/*'). Most "
     "groups get auto-assigned on download via template_hint — use "
     "this only when the auto-tag doesn't fit or when you want a "
-    "human-readable name."
+    "human-readable name.",
+    scope="main",
 )
 def tag_files(
     group: str,

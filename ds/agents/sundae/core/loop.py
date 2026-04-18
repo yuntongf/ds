@@ -122,6 +122,15 @@ def agentic_loop(
             futures = [pool.submit(_run_one, n, a) for (_, n, a) in parsed_calls]
             results = [f.result() for f in futures]
 
+        # Tier 1: auto-capture each tool result as a fact if the agent
+        # state exposes a fact_store. The fact id is appended to the
+        # tool message's content so the LLM can cite it later via
+        # derive_fact(..., from_=[fid]).
+        fact_store = None
+        state_obj = tool_extras.get("_state")
+        if state_obj is not None and hasattr(state_obj, "fact_store"):
+            fact_store = state_obj.fact_store
+
         for (tc, fn_name, _args), result in zip(parsed_calls, results):
             bus.emit(
                 Event(
@@ -134,11 +143,24 @@ def agentic_loop(
                     },
                 )
             )
+            raw = result.output if result.success else f"ERROR: {result.error}"
+            fact_hint = ""
+            if fact_store is not None and result.success:
+                fact = fact_store.record_tool_result(
+                    tool=fn_name,
+                    call_id=tc.get("id") or f"{fn_name}:{len(messages)}",
+                    full_output=raw,
+                )
+                fact_hint = (
+                    f"\n\n[fact:{fact.id}] — you may cite this id from "
+                    f"derive_fact(from_=[\"{fact.id}\"], rule=\"…\") when "
+                    f"building an inferred claim on top of this tool output."
+                )
             messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": tc.get("id"),
-                    "content": result.output if result.success else f"ERROR: {result.error}",
+                    "content": raw + fact_hint,
                 }
             )
 

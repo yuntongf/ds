@@ -116,7 +116,14 @@ def main(argv: list[str] | None = None) -> int:
     sp_run.add_argument("--agent", required=True, help="Agent name or dotted path")
     sp_run.add_argument("--benchmark", required=True, help="Benchmark name")
     sp_run.add_argument("-n", "--limit", type=int, default=None)
-    sp_run.add_argument("-q", "--qids", default=None, help="Comma-separated qids")
+    sp_run.add_argument(
+        "-q", "--qids", "--choose",
+        default=None,
+        help=(
+            "Run only the listed qids. Accepts a single id ('45') or a "
+            "comma-separated list ('14,68,33'). `--choose` is an alias."
+        ),
+    )
     sp_run.add_argument("-o", "--output", default=None, help="Save JSON run")
     sp_run.add_argument("--data", default=None, help="Override dataset path")
     sp_run.add_argument("--quiet", action="store_true")

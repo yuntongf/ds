@@ -18,7 +18,8 @@ from ds.agents.sundae.core.tool import tool
 
 @tool(
     "Remove an extractor binding so new downloads matching this group "
-    "stop auto-extracting. Pass no args to list current bindings."
+    "stop auto-extracting. Pass no args to list current bindings.",
+    scope="main",
 )
 def unbind_extractor(group: str = "", _sandbox: Any = None) -> str:
     """group: The group / template_hint to unbind. Omit to list bindings.

@@ -14,7 +14,8 @@ from ds.agents.sundae.tools._fetch_utils import fetch_text
     "Fetch a URL and return its content as cleaned plain text, capped "
     "at max_chars. Handles HTML and PDF automatically. For JS-heavy "
     "pages use fetch_js; for large files to process with code use "
-    "download."
+    "download.",
+    scope="retrieval",
 )
 def read_url(url: str, max_chars: int = 20000) -> str:
     """url: Absolute URL (http/https) to fetch

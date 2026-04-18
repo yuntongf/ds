@@ -15,9 +15,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from ds.agents.sundae.core.facts import FactStore
+
 
 @dataclass
 class SundaeState:
     question: str = ""
     scratchpad: dict[str, str] = field(default_factory=dict)
     trace: list[dict] = field(default_factory=list)
+    fact_store: FactStore = field(default_factory=FactStore)

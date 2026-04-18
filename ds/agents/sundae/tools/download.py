@@ -25,7 +25,8 @@ _MAX_BYTES = 100 * 1024 * 1024  # 100 MB hard cap per download
     "contents. Use this for files you want to process with code "
     "(xlsx, csv, pdf, parquet, json dumps, large HTML archives). "
     "Returns metadata only — path, bytes, content-type. Read the file "
-    "from within python_exec or bash_exec using the returned path."
+    "from within python_exec or bash_exec using the returned path.",
+    scope="retrieval",
 )
 def download(
     url: str,

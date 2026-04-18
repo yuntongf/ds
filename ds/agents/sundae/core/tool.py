@@ -41,6 +41,11 @@ class Tool(ABC):
     path: str = ""
     # If True, the registry will require user approval before execution.
     requires_approval: bool = False
+    # Scope: "main" — main-agent only; "retrieval" — retrieval sub-agents
+    # only; "both" — available everywhere. Read via
+    # ``ToolRegistry.names_for_scope`` when building the schemas for an
+    # agent's tool loop.
+    scope: str = "both"
 
     @abstractmethod
     def execute(self, *args: Any, **kwargs: Any) -> Any:
@@ -80,6 +85,27 @@ class ToolRegistry:
 
     def names(self) -> list[str]:
         return list(self._tools.keys())
+
+    def names_for_scope(self, scope: str) -> list[str]:
+        """Tools available in a given scope.
+
+        ``scope='main'``: tools whose ``scope`` is ``'main'`` or ``'both'``.
+        ``scope='retrieval'``: tools whose ``scope`` is ``'retrieval'`` or ``'both'``.
+
+        Used by the main agent to filter its tool schemas (so it can
+        only delegate for retrieval) and by :func:`delegate` to pick
+        the default toolset handed to sub-agents.
+        """
+        if scope not in ("main", "retrieval"):
+            raise ValueError(
+                f"scope must be 'main' or 'retrieval', got {scope!r}"
+            )
+        out: list[str] = []
+        for name, tool in self._tools.items():
+            t_scope = getattr(tool, "scope", "both") or "both"
+            if t_scope in ("both", scope):
+                out.append(name)
+        return out
 
     def get_schemas(self, names: list[str]) -> list[dict]:
         out = []
@@ -253,18 +279,31 @@ def tool(
     description: str,
     name: str | None = None,
     requires_approval: bool = False,
+    scope: str = "both",
 ) -> Callable:
     """Decorator that turns a plain function into a sundae Tool.
 
-    The decorator infers the tool name from the function name, builds the
-    OpenAI parameter schema from type hints and defaults, and wraps the
-    function in a Tool subclass. The function can return anything — str,
-    dict, list, None, or raise an exception on error.
+    The decorator infers the tool name from the function name, builds
+    the OpenAI parameter schema from type hints and defaults, and
+    wraps the function in a Tool subclass.
+
+    ``scope`` controls which agent tier gets the tool:
+    - ``"main"``       — only the main agent sees it (orchestration,
+                          synthesis, compute over already-gathered claims).
+    - ``"retrieval"``  — only retrieval sub-agents see it (web I/O:
+                          search, fetch, download, URL extraction).
+    - ``"both"``       — both tiers see it (default). Use for tools
+                          that are useful in either role, e.g.
+                          sandbox compute, scratchpad, fact recording.
 
     Private kwargs (names starting with ``_``) are injected by the
     registry's caller (e.g. ``_sandbox``, ``_state``) and are filtered
     to the subset the function actually declares.
     """
+    if scope not in ("main", "retrieval", "both"):
+        raise ValueError(
+            f"scope must be 'main', 'retrieval', or 'both', got {scope!r}"
+        )
 
     def decorator(fn: Callable) -> type:
         tool_name = name or fn.__name__
@@ -292,6 +331,7 @@ def tool(
                 "parameters": params,
                 "execute": execute,
                 "requires_approval": requires_approval,
+                "scope": scope,
                 "_fn": fn,
             },
         )

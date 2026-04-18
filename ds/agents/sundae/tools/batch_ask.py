@@ -46,6 +46,44 @@ _NOT_FOUND_MARKERS = (
     "the document text",
 )
 
+# Minimum batch size before probe-first kicks in. For 1-2 candidates,
+# probe-first is pure overhead (the whole batch finishes in one round
+# anyway, and the probe's latency can't be amortized).
+_PROBE_MIN_BATCH = 3
+
+
+def _diagnose_systemic_failure(probe_result: dict) -> str | None:
+    """Classify a probe result — return a reason string if the failure
+    is systemic (would fail for ALL candidates), else None.
+
+    Systemic: URL template wrong, site auth-walled, skeleton/SPA on
+    a template that doesn't include render_js. These recur identically
+    for every candidate, so running the rest is wasted work.
+
+    NOT systemic: per-candidate "not found" (legitimate data variation),
+    transient timeouts (may work on retry), one-off LLM errors.
+    """
+    status = probe_result.get("status")
+    detail = str(probe_result.get("detail", "") or "")
+    low = detail.lower()
+
+    if status == "error":
+        # URL-template-level failures surface as [fetch_error] with HTTP codes.
+        if "http 404" in low or "http 410" in low:
+            return "url_template_wrong — the first candidate's URL 404'd; the template probably doesn't match the site's actual path structure"
+        if "http 403" in low or "http 401" in low:
+            return "access_blocked — the site rejected the request (403/401); try render_js=true or a different domain"
+        if "http 429" in low:
+            return "rate_limited — the site is throttling requests; pause or switch source"
+        if "skeleton_page" in low or "skeleton_page" in low.replace(" ", "_"):
+            return "skeleton_page — the URL returns a JS shell, not data; re-run with render_js=true"
+        # Everything else (timeouts, ask_url_error, transient) is NOT systemic
+        return None
+
+    # "not found" on a single candidate is PER-CANDIDATE data, not a
+    # template issue. Don't abort — other candidates may have data.
+    return None
+
 
 @tool(
     "For each candidate, fetch a templated URL and ask the same question. "
@@ -54,7 +92,13 @@ _NOT_FOUND_MARKERS = (
     "list-of-entities questions instead of hand-rolled parallel ask_url "
     "batches — it enforces the 'retry not_found before proceeding' rule at "
     "the tool layer. URL template and question may both contain the `{c}` "
-    "placeholder; it will be substituted with each candidate."
+    "placeholder; it will be substituted with each candidate. "
+    "For batches of 3+ candidates, probes the first candidate first; "
+    "aborts the batch if the probe reveals a SYSTEMIC failure (404, 403, "
+    "skeleton page) that would affect all candidates — saving N-1 wasted "
+    "fetches. Pass `skip_probe=true` to bypass this when you already "
+    "know the template works.",
+    scope="retrieval",
 )
 def batch_ask(
     candidates: list,
@@ -63,6 +107,7 @@ def batch_ask(
     render_js: bool = False,
     max_fetch_chars: int = 60000,
     max_parallel: int = 6,
+    skip_probe: bool = False,
     _router: Any = None,
     _model: str = "",
     _cost_tracker: Any = None,
@@ -73,6 +118,7 @@ def batch_ask(
     render_js: Render with headless browser before reading (default false)
     max_fetch_chars: Chars fed to sub-LLM per candidate (default 60000)
     max_parallel: Max concurrent requests (default 6)
+    skip_probe: Skip the first-candidate probe (default false — probe for batches >=3)
     """
     if _router is None:
         return "Error: router not wired."
@@ -119,10 +165,62 @@ def batch_ask(
         return {"candidate": c, "url": url, "status": "answered", "answer": text}
 
     results: list[dict] = []
-    with ThreadPoolExecutor(max_workers=max_parallel) as pool:
-        futures = {pool.submit(_one, c): c for c in clean_candidates}
-        for fut in as_completed(futures):
-            results.append(fut.result())
+
+    # Probe-first optimization: for batches of 3+ candidates, run the
+    # first one alone and inspect its failure type. A 404, 403, or
+    # skeleton-page result means the URL template is wrong for EVERY
+    # candidate — abort rather than burning N-1 redundant fetches and
+    # N-1 slots of context. Per-candidate "not found" or transient
+    # errors do NOT abort; those are legitimate batch variance.
+    probe_enabled = (not skip_probe) and len(clean_candidates) >= _PROBE_MIN_BATCH
+    if probe_enabled:
+        probe_candidate = clean_candidates[0]
+        remaining = clean_candidates[1:]
+
+        bus.emit(Event(
+            "batch_ask.probe",
+            {"candidate": probe_candidate, "remaining": len(remaining)},
+        ))
+        probe_result = _one(probe_candidate)
+        results.append(probe_result)
+
+        abort_reason = _diagnose_systemic_failure(probe_result)
+        if abort_reason:
+            bus.emit(Event(
+                "batch_ask.aborted",
+                {
+                    "probe_candidate": probe_candidate,
+                    "reason": abort_reason,
+                    "remaining": len(remaining),
+                },
+            ))
+            return json.dumps({
+                "aborted": True,
+                "reason": abort_reason,
+                "probed_candidate": probe_candidate,
+                "probe_result": probe_result,
+                "remaining_candidates": remaining,
+                "total": len(clean_candidates),
+                "hint": (
+                    "The first candidate's fetch failed with a systemic "
+                    "error that would likely affect every other candidate. "
+                    "Skipped the remaining " + str(len(remaining)) + " fetch(es). "
+                    "Fix the URL template, enable render_js=true, or try "
+                    "a different source, then re-run batch_ask."
+                ),
+            }, indent=1, default=str)
+
+        # Probe OK — run the rest in parallel.
+        if remaining:
+            with ThreadPoolExecutor(max_workers=max_parallel) as pool:
+                futures = {pool.submit(_one, c): c for c in remaining}
+                for fut in as_completed(futures):
+                    results.append(fut.result())
+    else:
+        with ThreadPoolExecutor(max_workers=max_parallel) as pool:
+            futures = {pool.submit(_one, c): c for c in clean_candidates}
+            for fut in as_completed(futures):
+                results.append(fut.result())
 
     # Preserve input order for readability
     order = {c: i for i, c in enumerate(clean_candidates)}

@@ -19,7 +19,8 @@ from ds.agents.sundae.core.tool import tool
     "once per file by `apply_extractor`, running inside the sandbox. "
     "Write the extractor once after inspecting one file; then apply "
     "it to any group of similar files — same schema, same code, no "
-    "repeated LLM round-trips."
+    "repeated LLM round-trips.",
+    scope="main",
 )
 def save_extractor(name: str, code: str, _sandbox: Any = None) -> str:
     """name: Name for the extractor (alphanumeric/underscore)

@@ -40,7 +40,8 @@ def _get_client() -> Any:
     "the post-render content as markdown, capped at max_chars. Use "
     "this when `read_url` returns an empty shell / skeleton / React "
     "loader — the actual content is loaded by JS after page load. "
-    "Requires Firecrawl."
+    "Requires Firecrawl.",
+    scope="retrieval",
 )
 def fetch_js(url: str, max_chars: int = 20000, only_main_content: bool = True) -> str:
     """url: Absolute URL (http/https) to render

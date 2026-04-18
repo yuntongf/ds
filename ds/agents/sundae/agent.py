@@ -28,224 +28,12 @@ from ds.agents.sundae.core.cost import CostTracker
 from ds.agents.sundae.core.eventbus import Event, FileSink, bus
 from ds.agents.sundae.core.llm import build_router, get_default_model, resolve_model
 from ds.agents.sundae.core.loop import agentic_loop
+from ds.agents.sundae.core.prompts import MAIN_SYSTEM as SYSTEM_PROMPT
 from ds.agents.sundae.core.sinks import StderrSink, TextFileSink
 from ds.agents.sundae.core.state import SundaeState
 from ds.agents.sundae.core.tool import registry as _global_registry
 from ds.agents.sundae.sandbox import Sandbox
 from ds.agents.sundae.tools import search as _search_tool
-
-SYSTEM_PROMPT = """\
-You are Sundae, a research agent. Answer the user's question via tool
-calls, then stop and emit a plain-text answer. Batch independent tool
-calls in the same turn — they run in parallel. Extract as you go; no
-"gather everything then synthesize" phase.
-
-## Two failure modes — equally penalized
-
-1. HALLUCINATION: claiming a fact you can't trace to a tool output.
-2. PREMATURE ABANDONMENT: returning "can't determine" when the answer
-   is reachable with another 2-3 calls.
-
-Caution about (1) is not an excuse for (2). "Couldn't find it" is a
-last resort after several structurally different attempts.
-
-## Evidence rules
-
-- Every claim must trace to a specific tool output. If you can't name
-  the tool call, you don't know it — look it up or drop the claim.
-- Paraphrase is not verification: "19%" does not support "above 20%".
-- Year-match the question: if it asks about 2023, 2024 data is a
-  prior, not verification. If a value is within 2 points of a
-  threshold, find the exact-year number before acting.
-- Reconcile conflicting values explicitly (different year? different
-  definition?) before using either. Don't silently pick the one that
-  matches your hypothesis.
-- For numeric extractions, require year + source-text provenance,
-  not a bare number. If a sub-tool returns "20.2% of the population"
-  without year context, that's incomplete — ask again or extract the
-  surrounding sentence yourself.
-
-## AND-conditions — verify, don't exclude by silence
-
-For multi-condition questions (X AND Y AND Z): a candidate is
-excluded only by POSITIVE evidence it fails a condition. "Tool
-returned nothing" is a gap to fill, not a failure.
-
-Before emitting "no candidate qualifies" OR an answer drawn from a
-subset of candidates, mentally walk the candidate × condition matrix.
-Unverified cells block the answer.
-
-Empty-set sanity check: if your conclusion is "none qualify" AND ≥2
-candidates were excluded on the same condition via the same
-extraction method, re-verify at least one from a structurally
-different source before committing. Silent per-row extraction bugs
-are the usual cause of wrongly-empty answers.
-
-## What counts as a new "angle of attack"
-
-A distinct SOURCE or METHOD — not a rephrased query. Before giving
-up, check that you've tried:
-- The primary dataset/report directly (downloaded, not just searched).
-- A structurally different source (aggregator, Wayback, API, PDF).
-- A different data shape on the same site (country page vs ranking).
-- `fetch_js` if the page was a JS-rendered skeleton.
-
-If any is "no," you haven't tried three angles yet.
-
-## SPA / skeleton-page detection
-
-Signs a static fetch returned a shell, not data:
-- Nav/chrome present, expected numbers/tables absent.
-- Same preamble repeats across different URLs on the same domain.
-- Short length (<10KB) for a page that should have a table.
-
-Do not proceed with extraction from a skeleton. Switch to `fetch_js`,
-`ask_url` with render_js=true, or download the underlying dataset.
-Do not "fill in" values from memory or inference.
-
-## Structured data across similar pages — use saved extractors
-
-`ask_url` and `batch_ask` farm extraction to a sub-LLM. That is
-unreliable for multi-year tables and structured fields — one call may
-parse correctly, the next may grab the wrong column. Across 10
-sibling pages, silent per-row corruption.
-
-When the same fields are needed from 3+ similar pages (country
-pages, filings, product pages):
-1. `download` one page; inspect with `extract_from_url` or
-   `python_exec`.
-2. `save_extractor(name, code)` — one deterministic `def extract(path)
-   -> dict` using regex, bs4, pypdf.
-3. `apply_extractor(name, group=…)` over the whole set.
-
-A saved extractor works on all rows or fails on all rows — both
-diagnosable. Sub-LLM extraction fails silently and per-row.
-
-Use `ask_url` / `batch_ask` for prose questions. Use saved
-extractors for structured fields across similar pages.
-
-## Parallel fan-out — check completion
-
-When batching "get field X from each of these N entities," treat the
-batch as one step with a completion check:
-1. List which branches returned data vs "not found" vs errored.
-2. Retry every not-found / errored branch with a different approach
-   BEFORE proceeding. A candidate is not excluded because its branch
-   of a fan-out failed — that's abandonment via attrition.
-3. Prefer `batch_ask` (returns structured `{answered, not_found,
-   errors}`) over hand-rolled parallel `ask_url` calls.
-
-## Context hygiene — #1 efficiency rule
-
-Context is the scarce resource. Before fetching, ask: do I need the
-document, or a fact from it?
-
-- Fact from a page → `extract_from_url`, `ask_url`, `fetch_json`.
-- Fact across many similar pages → saved extractor (see above).
-- Large file → `download` (stays in sandbox) + `python_exec`.
-- `read_url` only for prose you genuinely need to read inline, and
-  never on a JS-rendered page.
-- Scratchpad candidate lists instead of holding them in prose.
-
-## Think out loud
-
-Before every tool call or batch, write a 1–3 sentence explanation in
-the same message: what you're doing and why. For parallel fan-outs,
-name what each branch is for. Silent tool-calling is a bug.
-
-## Filter order discipline
-
-When combining conditions, apply the CHEAPEST-to-verify filter to
-ALL candidates first, then verify the expensive condition only on
-survivors. Do not narrow the candidate pool by guessing at the
-expensive condition and then apply the cheap filter — that inverts
-the risk and produces answers that are right by luck.
-
-If only 1-3 candidates survive your cheap filter, verifying the
-expensive condition on each is tractable. If many survive, the
-question itself is probably broken or underspecified.
-
-## Tool guide
-
-### Discovery
-- `search(query, site=, include_sites=, exclude_sites=, time_range=)` —
-  prefer domain-restricted. `time_range`: d|w|m|y.
-
-### Content from a URL — pick by shape
-- `extract_from_url(url, regex=|css=|section=)` — default for a
-  specific fact or element. Works on HTML and PDF.
-- `fetch_json(url, params=, path=)` — JSON APIs; `path` slices.
-- `ask_url(url, question, render_js=)` — prose questions on long
-  docs. Full doc never enters your context.
-- `batch_ask(candidates, url_template, question, render_js=)` —
-  list-of-entities prose extraction with structured completion.
-- `fetch_js(url)` — SPA render via headless browser.
-- `read_url(url, max_chars=)` — inline text, ≤20K chars. Prose only.
-- `download(url)` — save bytes to sandbox, return metadata.
-
-## Exclusion rules vs inclusion rules
-
-For "include X but exclude Y" questions, apply exclusions based on
-the same evidence bar you use for inclusions. Don't require higher
-confidence to exclude than to include — that asymmetry produces
-answers biased toward including everything.
-
-If you have moderate evidence that a year should be excluded
-(e.g. "suggested by context but not confirmed"), apply the
-exclusion and note the weak evidence in your reasoning. The user
-will see the final answer either way; better to err toward
-respecting the stated exclusion rule.
-
-### Sandbox
-- `python_exec(code)` — cwd at sandbox root; files via `files/<name>`.
-- `bash_exec(command)` — allowlisted shell. Prefer `python_exec`.
-- `list_sandbox_files()`.
-
-### Saved extractors (write once, apply to many)
-1. `download` a few pages; sandbox auto-tags siblings by URL prefix.
-2. Inspect one with `extract_from_url` to learn the shape.
-3. `save_extractor(name, code)` — `def extract(path) -> dict`.
-4. `apply_extractor(name, group=…)` — parallel over the group,
-   returns counts + sample rows. Auto-runs on future downloads in
-   the group. `unbind_extractor(group)` to stop.
-- `tag_files(group, files=|pattern=)`, `list_extractors`,
-  `read_extraction`.
-
-### Memory and parallelism
-- `scratchpad(action, key=, value=)` — external memory.
-  Actions: write|read|append|list|delete|clear.
-- `join_lists(op, lists=, case_insensitive=)` — set ops on
-  candidate lists.
-- `delegate(task, role, tools=, max_rounds=)` — focused sub-agent
-  with a subset of tools.
-
-## Internal verification (do NOT emit)
-
-Silently, before you write the final answer:
-- Confirm each condition in the question has a specific tool call
-  behind it. If not, go verify or drop the claim.
-- Walk the candidate × condition matrix. Unverified cells block the
-  answer.
-- Empty-set re-check (see AND-conditions section).
-
-None of this appears in the final answer.
-
-## Output
-
-When verified, stop calling tools and emit the answer — nothing else.
-
-Format matches the question exactly:
-- Lists: one item per line, no bullets or numbering.
-- Numbers: the number. Units only if asked.
-- Pairs: "Name, Value" per line.
-- Use exact spellings from the source.
-
-DO NOT include: "Based on my research…", methodology recaps,
-checklists, verification matrices, tool-call citations, caveats, or
-confidence statements. If you truly cannot answer, one short line.
-No apology, no explanation of what you tried.
-"""
-
 
 @dataclass
 class SundaeAgent(Agent):
@@ -262,6 +50,16 @@ class SundaeAgent(Agent):
     # appended to ``<log_dir>/events.jsonl`` (raw, structured) and
     # ``<log_dir>/events.log`` (human-readable, no truncation).
     log_dir: Any = None
+
+    # Post-answer verifier. When enabled, a checker LLM reviews the
+    # final answer against the fact graph; on failure, the agent gets
+    # the verifier's feedback as a system turn and runs again, up to
+    # ``max_verify_retries`` times. Each pass (first + retries) runs
+    # with the full ``max_rounds`` budget — no reservation, no cap on
+    # aggregate round usage. A retry that blows its budget still gets
+    # whatever the loop produced, and the outer loop moves on.
+    verify: bool = True
+    max_verify_retries: int = 5
 
     # Optional search-provider override (else the search tool auto-picks).
     search: SearchProvider | None = None
@@ -317,7 +115,7 @@ class SundaeAgent(Agent):
             resolve_model(self.model) if self.model != "auto" else get_default_model()
         )
 
-        tool_names = self.tool_names or _tools_pkg.all_tool_names()
+        tool_names = self.tool_names or _global_registry.names_for_scope("main")
         schemas = _global_registry.get_schemas(tool_names)
 
         tool_extras = {
@@ -334,10 +132,16 @@ class SundaeAgent(Agent):
             {"role": "user", "content": question},
         ]
 
-        bus.emit(Event("thinking", {"question": question[:120]}))
+        bus.emit(Event("thinking", {"question": question}))
         final_text = ""
         docs_in_sandbox = 0
+        verify_attempts: list[dict] = []
         try:
+            # First pass + each retry both get the full ``max_rounds``
+            # budget — no reservation, no aggregate cap. This is a
+            # deliberate choice: the retry is only valuable if it has
+            # room to actually fix the problem, and verification is the
+            # gate that decides when to stop retrying.
             final_text = agentic_loop(
                 router=self._router,
                 registry=_global_registry,
@@ -350,12 +154,128 @@ class SundaeAgent(Agent):
                 cost_tracker=cost,
                 max_parallel_tools=self.max_parallel_tools,
             )
+
+            # ── Post-answer verify-and-retry ──────────────────────
+            if self.verify:
+                from ds.agents.sundae.core.verifier import verify_answer
+
+                for attempt in range(self.max_verify_retries + 1):
+                    vr = verify_answer(
+                        question=question,
+                        answer=final_text,
+                        fact_store=state.fact_store,
+                        router=self._router,
+                        model=resolved_model,
+                    )
+                    verify_attempts.append(
+                        {
+                            "attempt": attempt,
+                            "passed": vr.passed,
+                            "structural_defects": len(vr.structural_defects),
+                            "semantic_issues": vr.semantic_issues,
+                            "confidence": vr.confidence,
+                        }
+                    )
+                    bus.emit(
+                        Event(
+                            "verify.result",
+                            {
+                                "qid": qid,
+                                "attempt": attempt,
+                                "passed": vr.passed,
+                                "structural_defects": vr.structural_defects[:5],
+                                "semantic_issues": vr.semantic_issues[:5],
+                                "confidence": vr.confidence,
+                            },
+                        )
+                    )
+
+                    if vr.passed:
+                        break
+                    if attempt >= self.max_verify_retries:
+                        # Out of retries — return what we have and flag.
+                        break
+
+                    # Feed the verifier's feedback back in as a system
+                    # turn and continue the loop with remaining rounds.
+                    messages.append({"role": "assistant", "content": final_text})
+                    messages.append({"role": "system", "content": vr.feedback})
+                    bus.emit(
+                        Event(
+                            "verify.retry",
+                            {
+                                "qid": qid,
+                                "attempt": attempt + 1,
+                            },
+                        )
+                    )
+                    final_text = agentic_loop(
+                        router=self._router,
+                        registry=_global_registry,
+                        messages=messages,
+                        tool_schemas=schemas,
+                        tool_extras=tool_extras,
+                        max_rounds=self.max_rounds,
+                        model=resolved_model,
+                        caller="sundae",
+                        cost_tracker=cost,
+                        max_parallel_tools=self.max_parallel_tools,
+                    )
         finally:
             # Snapshot sandbox state *before* close — close may wipe it.
             try:
                 docs_in_sandbox = len(sandbox.list_files())
             except Exception:  # noqa: BLE001
                 docs_in_sandbox = 0
+
+            # Persist + verify the fact graph built during this turn.
+            fact_count = 0
+            defects: list = []
+            try:
+                fact_count = len(state.fact_store.all())
+                defects = state.fact_store.verify()
+                # Write facts.jsonl (machine-readable) + facts.log
+                # (human-readable) into the per-run log dir, and dump
+                # the scratchpad keys so they survive sandbox teardown.
+                import json as _json
+                from pathlib import Path as _P
+
+                if self.log_dir:
+                    safe_qid = "".join(
+                        c if c.isalnum() or c in "_-." else "_" for c in (qid or "q")
+                    )
+
+                    facts_dir = _P(self.log_dir) / "facts"
+                    facts_dir.mkdir(parents=True, exist_ok=True)
+                    state.fact_store.persist(facts_dir / f"{safe_qid}.jsonl")
+                    _write_facts_log(facts_dir / f"{safe_qid}.log", state.fact_store)
+
+                    pad_dir = _P(self.log_dir) / "scratchpad"
+                    pad_dir.mkdir(parents=True, exist_ok=True)
+                    with (pad_dir / f"{safe_qid}.json").open("w") as _fp:
+                        _json.dump(dict(state.scratchpad), _fp, indent=1, default=str)
+                bus.emit(
+                    Event(
+                        "facts.verification",
+                        {
+                            "qid": qid,
+                            "fact_count": fact_count,
+                            "defect_count": len(defects),
+                            "defects": [d.as_dict() for d in defects[:10]],
+                        },
+                    )
+                )
+            except Exception as _e:  # noqa: BLE001
+                bus.emit(
+                    Event(
+                        "warning",
+                        {
+                            "caller": "sundae",
+                            "message": f"fact-store persist/verify failed: {_e}",
+                        },
+                    )
+                )
+
             if cost.call_count > 0:
                 bus.emit(Event("cost.summary", cost.summary()))
             bus.emit(
@@ -368,11 +288,14 @@ class SundaeAgent(Agent):
                         "model": resolved_model,
                         "sandbox_root": str(sandbox.root),
                         "docs_in_sandbox": docs_in_sandbox,
+                        "fact_count": fact_count,
+                        "fact_defects": len(defects),
                     },
                 )
             )
             sandbox.close()
 
+        last_verify = verify_attempts[-1] if verify_attempts else None
         return AgentResult(
             answer=final_text,
             metadata={
@@ -381,6 +304,12 @@ class SundaeAgent(Agent):
                 "cost": cost.summary(),
                 "sandbox_root": str(sandbox.root),
                 "docs_in_sandbox": docs_in_sandbox,
+                "fact_count": fact_count,
+                "fact_defects": len(defects),
+                "verify_enabled": self.verify,
+                "verify_attempts": len(verify_attempts),
+                "verify_passed": (last_verify or {}).get("passed", None),
+                "verify_history": verify_attempts,
             },
         )
 
@@ -398,3 +327,36 @@ class SundaeAgent(Agent):
             bus.remove_sink(self._stderr_sink)
             self._stderr_sink = None
         self._router = None
+
+
+def _write_facts_log(path: Any, fact_store: Any) -> None:
+    """Dump the fact store as a human-readable log beside facts.jsonl.
+
+    Each fact gets a short block: id, origin, timestamp, claim, then
+    the source shape — tool_result excerpt or derivation rule + from_.
+    Trims very long excerpts so the file stays scannable; the jsonl
+    next to it keeps the full record for programmatic use.
+    """
+    try:
+        facts = fact_store.all()
+    except Exception:  # noqa: BLE001
+        return
+    with open(path, "w") as fp:
+        fp.write(f"# Fact log — {len(facts)} facts\n\n")
+        for f in facts:
+            src = f.source or {}
+            stype = src.get("type", "?")
+            fp.write(f"[{f.id}] {stype}  origin={f.origin}  ts={f.timestamp}\n")
+            fp.write(f"  claim: {f.claim}\n")
+            if stype == "tool_result":
+                tool = src.get("tool", "?")
+                call_id = src.get("call_id", "")
+                excerpt = (src.get("excerpt") or "").replace("\n", " ")
+                if len(excerpt) > 400:
+                    excerpt = excerpt[:399] + "…"
+                fp.write(f"  tool:    {tool}  call_id={call_id}\n")
+                fp.write(f"  excerpt: {excerpt}\n")
+            elif stype == "derivation":
+                fp.write(f"  rule:    {src.get('rule', '')}\n")
+                fp.write(f"  from_:   {src.get('from_') or []}\n")
+            fp.write("\n")

@@ -9,6 +9,12 @@ Purposes:
   don't drift two implementations.
 - Return ``[fetch_error] …`` strings that tell the LLM *which other
   tool to try next* (e.g. try ``fetch_js`` for a 403).
+- **Cache processed text per URL** and **dedupe concurrent fetches**
+  so that N parallel tool calls on the same URL (common when the
+  sub-agent fans out extract_from_url + ask_url + ask_url on one
+  PDF) collapse to a single download + parse. Without this, three
+  parallel calls on a 300-page PDF serialize on the GIL during
+  pypdf parse and take ~3× longer than one call.
 """
 
 from __future__ import annotations
@@ -16,12 +22,14 @@ from __future__ import annotations
 import re
 import ssl
 import threading
+from collections import OrderedDict
 from typing import Any
 from urllib.error import URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from ds.agents.deep_research.acquisition import HttpFetcher
+from ds.agents.sundae.core.eventbus import Event, bus
 
 
 _UA = "ds-bench/sundae (+research)"
@@ -221,12 +229,119 @@ def _skeleton_response(reason: str, url: str, cleaned_text: str) -> str:
     )
 
 
+# ── Text cache + in-flight dedupe ─────────────────────────────────────
+#
+# Two-tier coordination so concurrent ``fetch_text`` calls on the same
+# URL don't each download and parse the content independently:
+#
+# 1. ``_text_cache``: completed URL → full processed text (PDF text,
+#    cleaned HTML, or a ``[fetch_error]`` / skeleton-response string).
+#    Callers slice to their ``max_chars``; the cache stores full text
+#    so different callers get the right slice from one parse.
+# 2. ``_inflight_fetches``: URL → Event. When one thread starts a
+#    fetch, it registers the Event. Concurrent threads on the same
+#    URL wait on it instead of re-fetching. When the leader finishes
+#    (success OR error), it pops the entry and sets the event.
+#
+# LRU eviction on ``_text_cache`` caps memory. Error strings are
+# cached too — a failed fetch is still an answer worth remembering
+# (avoids hammering broken URLs during one run).
+
+_text_cache: "OrderedDict[str, str]" = OrderedDict()
+_text_cache_lock = threading.Lock()
+_TEXT_CACHE_MAX = 32
+
+_inflight_fetches: dict[str, threading.Event] = {}
+_inflight_lock = threading.Lock()
+_INFLIGHT_WAIT_TIMEOUT = 300.0  # 5 min — bounds follower wait on a stuck leader
+
+
+def _text_cache_get(url: str) -> str | None:
+    with _text_cache_lock:
+        val = _text_cache.get(url)
+        if val is not None:
+            _text_cache.move_to_end(url)
+        return val
+
+
+def _text_cache_put(url: str, text: str) -> None:
+    with _text_cache_lock:
+        _text_cache[url] = text
+        while len(_text_cache) > _TEXT_CACHE_MAX:
+            _text_cache.popitem(last=False)
+
+
+def _acquire_inflight(url: str) -> tuple[threading.Event, bool]:
+    """Return (event, is_leader). Leader populates the cache."""
+    with _inflight_lock:
+        ev = _inflight_fetches.get(url)
+        if ev is None:
+            ev = threading.Event()
+            _inflight_fetches[url] = ev
+            return ev, True
+        return ev, False
+
+
+def _release_inflight(url: str) -> None:
+    with _inflight_lock:
+        ev = _inflight_fetches.pop(url, None)
+    if ev is not None:
+        ev.set()
+
+
+def _slice_for_caller(full_text: str, max_chars: int) -> str:
+    """Slice cached text to a caller's ``max_chars``. Error strings
+    pass through untruncated — the LLM needs the full hint to route
+    to the right fallback tool.
+    """
+    if full_text.startswith("[fetch_error]"):
+        return full_text
+    if max_chars and len(full_text) > max_chars:
+        return full_text[:max_chars]
+    return full_text
+
+
 def fetch_text(url: str, max_chars: int = 20000) -> str:
     """Fetch a URL and return plain text.
 
     Handles HTML (via :class:`HttpFetcher`) and PDF (via ``pypdf``).
     Returns text truncated to ``max_chars``, or a ``[fetch_error] …``
     string that includes a hint about the right fallback tool.
+
+    Caches full processed text per URL and dedupes concurrent fetches —
+    three parallel tools on one PDF collapse to a single download+parse.
+    """
+    # Fast path: fully cached text.
+    cached = _text_cache_get(url)
+    if cached is not None:
+        bus.emit(Event("fetch.cache_hit", {"url": url, "bytes": len(cached)}))
+        return _slice_for_caller(cached, max_chars)
+
+    # Dedupe in-flight: if another thread is already fetching this URL,
+    # wait on its event rather than re-downloading + re-parsing.
+    ev, is_leader = _acquire_inflight(url)
+    if not is_leader:
+        bus.emit(Event("fetch.wait_inflight", {"url": url}))
+        ev.wait(timeout=_INFLIGHT_WAIT_TIMEOUT)
+        cached = _text_cache_get(url)
+        if cached is not None:
+            return _slice_for_caller(cached, max_chars)
+        # Leader failed to populate the cache (crash / timeout). Fall
+        # through and do it ourselves.
+
+    try:
+        full = _do_fetch_and_process(url)
+        _text_cache_put(url, full)
+        return _slice_for_caller(full, max_chars)
+    finally:
+        _release_inflight(url)
+
+
+def _do_fetch_and_process(url: str) -> str:
+    """The actual fetch + parse + skeleton-detect pipeline.
+
+    Returns the FULL processed text (PDF text, cleaned HTML, or an
+    error/skeleton string). Caller handles caching + truncation.
     """
     raw = _raw_fetch(url)
     if isinstance(raw, str) and raw.startswith("[fetch_error]"):
@@ -240,7 +355,7 @@ def fetch_text(url: str, max_chars: int = 20000) -> str:
             or data[:4] == b"%PDF"
         )
         if is_pdf:
-            return _pdf_to_text(data)[:max_chars]
+            return _pdf_to_text(data)
         # HTML / plain text bytes
         raw_text = data.decode("utf-8", errors="replace")
         cleaned = _strip_and_clean(raw_text)
@@ -254,10 +369,10 @@ def fetch_text(url: str, max_chars: int = 20000) -> str:
         # Record this fetch so future identical-chrome sibling URLs on
         # the same domain can be caught by the cross-request heuristic.
         _remember_fetch(url, cleaned)
-        return cleaned[:max_chars]
+        return cleaned
 
     # Fallback (shouldn't happen)
-    return str(raw)[:max_chars]
+    return str(raw)
 
 
 # ── Raw fetch ──────────────────────────────────────────────────────

@@ -20,7 +20,8 @@ from ds.agents.sundae.core.tool import tool
     "`extractions/<name>.jsonl` inside the sandbox; read them with "
     "`read_extraction` or `python_exec`. Pass EITHER `group` (a tag "
     "or template_hint like 'oecd.org/country/*') OR an explicit "
-    "`files` list."
+    "`files` list.",
+    scope="main",
 )
 def apply_extractor(
     name: str,

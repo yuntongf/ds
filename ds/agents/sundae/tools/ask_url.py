@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import Any
 
 from ds.agents.sundae.core.eventbus import Event, bus
+from ds.agents.sundae.core.prompts import ASK_URL_SYSTEM
 from ds.agents.sundae.core.tool import tool
 from ds.agents.sundae.tools._fetch_utils import fetch_text
 
@@ -47,7 +48,8 @@ def _fetch_body(url: str, render_js: bool, max_chars: int) -> tuple[str, str]:
     "specific question. The full document never enters your context — "
     "only the distilled answer. Use this to extract one fact from a "
     "long report without paying for the whole thing. Set render_js=true "
-    "for SPAs."
+    "for SPAs.",
+    scope="retrieval",
 )
 def ask_url(
     url: str,
@@ -86,28 +88,7 @@ def ask_url(
         )
     )
 
-    system = (
-        "You are a research sub-agent. Answer the user's question using ONLY "
-        "the document below.\n\n"
-        "RULES\n"
-        "- If the document does not contain the answer, reply 'not found' "
-        "and say what you checked. Don't speculate. Don't guess shapes that "
-        "fit the question.\n"
-        "- Be terse. Quote exact values / phrases. No preamble.\n\n"
-        "SUSPICIOUS-OUTPUT SELF-CHECK (run before returning numbers):\n"
-        "1. Are the values you're about to report suspiciously IDENTICAL "
-        "across fields? That is almost always hallucination from a page "
-        "that didn't contain them. Prefer 'not found'.\n"
-        "2. Does your output FORMAT match what the DOCUMENT actually "
-        "contained, or just what the question asks for? If you can't "
-        "point to the literal substring in the document text, return "
-        "'not found'.\n"
-        "3. Did the fetched text contain the LITERAL number string "
-        "you're reporting? If not — especially if the page looks like a "
-        "React/SPA skeleton — return 'not found with the source as "
-        "fetched; page may be JS-rendered, retry with render_js=true'.\n"
-        "Silent confabulation is worse than 'not found'."
-    )
+    system = ASK_URL_SYSTEM
     user = (
         f"URL: {url}\n\n"
         f"QUESTION: {question}\n\n"

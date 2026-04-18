@@ -38,6 +38,8 @@ from ds.agents.sundae.tools import (
     unbind_extractor as _unbind_mod,
     scratchpad as _scratchpad_mod,
     join_lists as _join_mod,
+    derive_fact as _derive_fact_mod,
+    get_fact as _get_fact_mod,
     delegate as _delegate_mod,
 )
 
@@ -66,6 +68,8 @@ _TOOLS = [
     # Utilities
     (_scratchpad_mod.scratchpad, "util/scratchpad"),
     (_join_mod.join_lists, "util/join_lists"),
+    (_derive_fact_mod.derive_fact, "util/derive_fact"),
+    (_get_fact_mod.get_fact, "util/get_fact"),
     # Orchestration
     (_delegate_mod.delegate, "orchestration/delegate"),
 ]

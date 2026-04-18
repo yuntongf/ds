@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import ssl
 from typing import Any
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
@@ -20,15 +20,24 @@ from ds.agents.sundae.core.tool import tool
 
 _MAX_BYTES = 10 * 1024 * 1024
 _MAX_OUTPUT = 30_000
+_ERROR_BODY_PREVIEW = 800  # chars of error response body to surface to the LLM
 
 
 @tool(
     "GET a JSON API endpoint and return parsed JSON (or a filtered slice). "
-    "Use for structured data sources (OECD, World Bank, REST APIs, etc.) "
-    "instead of scraping HTML. ``params`` is a dict merged into the query "
-    "string. ``path`` selects a slice with dotted/bracket syntax: "
-    "``data.results``, ``items[0].name``. Skip ``path`` to get the full "
-    "response."
+    "Use for structured data sources (OECD, World Bank, Socrata/data.gov, "
+    "GitHub, etc.) instead of scraping HTML. "
+    "STRONGLY PREFER passing query parameters via the `params` dict — "
+    "it handles urlencoding automatically. Do NOT hand-build URLs with "
+    "embedded filters, SQL, or spaces; they almost always 400. "
+    "For Socrata endpoints (data.*.gov), pass SoQL as "
+    "`params={'$query': 'SELECT ... LIMIT 10'}`, not glued into another "
+    "param's value. "
+    "`path` selects a slice with dotted/bracket syntax: "
+    "`data.results`, `items[0].name`. Skip `path` to get the full response. "
+    "On error the response body is surfaced so you can see what the server "
+    "complained about.",
+    scope="retrieval",
 )
 def fetch_json(
     url: str,
@@ -73,6 +82,24 @@ def fetch_json(
     try:
         with urlopen(req, timeout=30, context=ctx) as resp:
             data = resp.read(cap + 1)
+    except HTTPError as e:
+        # Capture the server's response body — most APIs return JSON
+        # explaining what's wrong with the request. Without this, a 400
+        # looks like "HTTP Error 400" and the LLM can't self-correct.
+        try:
+            body = e.read(_ERROR_BODY_PREVIEW + 1).decode(
+                "utf-8", errors="replace"
+            )
+        except Exception:  # noqa: BLE001
+            body = ""
+        body_preview = body[:_ERROR_BODY_PREVIEW].strip()
+        hint = _hint_for_status(e.code, url)
+        parts = [f"[fetch_json_error] HTTP {e.code}: {e.reason}"]
+        if hint:
+            parts.append(f"hint: {hint}")
+        if body_preview:
+            parts.append(f"server response:\n{body_preview}")
+        return "\n".join(parts)
     except (URLError, TimeoutError, ValueError, OSError) as e:
         return f"[fetch_json_error] {type(e).__name__}: {e}"
 
@@ -97,6 +124,59 @@ def fetch_json(
     body = body[:_MAX_OUTPUT]
     tag = " [truncated]" if truncated else ""
     return f"URL: {url}\nBytes: {len(body)}{tag}\n\n{body}"
+
+
+def _hint_for_status(code: int, url: str) -> str:
+    """Short LLM-facing hint keyed on HTTP status + URL shape.
+
+    The goal is a nudge toward the fix, not a full explanation —
+    the server's response body (captured separately) usually has the
+    specifics, and the hint helps the LLM interpret what it sees.
+    """
+    low_url = url.lower()
+    if code == 400:
+        bits = [
+            "400 usually means a malformed query param or a filter value the API doesn't accept."
+        ]
+        # Socrata (data.*.gov and similar) uses $query/$where/$select.
+        if "/resource/" in low_url and (
+            "data.ny.gov" in low_url
+            or "data.cityofnewyork" in low_url
+            or "opendata" in low_url
+            or "socrata" in low_url
+            or "data.gov" in low_url
+        ):
+            bits.append(
+                "For Socrata endpoints (data.ny.gov, data.gov, etc.), "
+                "pass SoQL via the `$query` parameter (as params={'$query': "
+                "\"SELECT ... WHERE ... LIMIT 10\"}), not by embedding SQL "
+                "keywords inside another column-value parameter."
+            )
+        bits.append(
+            "Tip: use the `params` dict to build the query string — "
+            "urlencoding happens automatically. Hand-built URLs with "
+            "spaces, quotes, or SQL keywords rarely round-trip cleanly."
+        )
+        return " ".join(bits)
+    if code in (401, 403):
+        return (
+            "auth required or blocked. Some APIs need an app token / "
+            "API key passed via headers (e.g. X-App-Token for Socrata). "
+            "Check the API's auth docs."
+        )
+    if code == 404:
+        return (
+            "endpoint not found. The path segment may be wrong — try "
+            "opening the API's documentation root to verify the endpoint shape."
+        )
+    if code == 429:
+        return (
+            "rate-limited. Back off, or authenticate (API keys usually "
+            "raise rate limits)."
+        )
+    if 500 <= code < 600:
+        return "server error. Retry once; if it persists, try a different endpoint."
+    return ""
 
 
 def _traverse(obj: Any, path: str) -> Any:

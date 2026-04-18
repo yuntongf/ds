@@ -18,7 +18,8 @@ from ds.agents.sundae.core.tool import tool
     "(extractions/<name>.jsonl). Supports column selection to thin "
     "rows to just the fields you need. For real analysis — "
     "aggregations, joins, filters — use `python_exec` to read the "
-    "jsonl directly."
+    "jsonl directly.",
+    scope="main",
 )
 def read_extraction(
     name: str,

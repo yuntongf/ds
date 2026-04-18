@@ -11,7 +11,8 @@ from ds.agents.sundae.core.tool import tool
 @tool(
     "List the names of all extractor scripts saved in this sandbox, "
     "plus any extractions produced so far. Use to check before "
-    "writing a new extractor — you may already have one."
+    "writing a new extractor — you may already have one.",
+    scope="main",
 )
 def list_extractors(_sandbox: Any = None) -> str:
     """(no args)"""

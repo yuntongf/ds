@@ -34,7 +34,8 @@ from ds.agents.sundae.core.tool import tool
     "PDF. Returns the matches (plus a few lines of context) instead of "
     "the whole document. Use this whenever you want a specific table "
     "row, paragraph, infobox field, or regex hit rather than the "
-    "entire page. Dramatically cheaper than `read_url` for large docs."
+    "entire page. Dramatically cheaper than `read_url` for large docs.",
+    scope="retrieval",
 )
 def extract_from_url(
     url: str,

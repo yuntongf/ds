@@ -81,6 +81,9 @@ class StderrSink(Sink):
             return
         if line is None:
             return
+        line = self._with_caller_prefix(
+            line, (event.data or {}).get("caller", ""), event.timestamp
+        )
         sys.stderr.write(line + "\n")
         sys.stderr.flush()
 
@@ -89,6 +92,41 @@ class StderrSink(Sink):
             sys.stderr.flush()
         except Exception:  # noqa: BLE001
             pass
+
+    # ── Sub-agent tagging ──────────────────────────────────────────
+
+    def _with_caller_prefix(self, line: str, caller: str, ts: str) -> str:
+        """Tag every line of ``line`` with ``[caller]`` when it's a sub-agent.
+
+        Main-agent events (caller='sundae' or missing) pass through
+        unchanged. Sub-agent events (caller starts with 'sub-') get
+        a magenta ``[sub-xxxxxx]`` tag inserted AFTER the timestamp
+        on the first line, and at the same visual column on each
+        continuation line — so multi-line thoughts / tool results
+        stay visually grouped when many sub-agents interleave on
+        stderr.
+        """
+        if not caller or not caller.startswith("sub-"):
+            return line
+        tag = self._c(_MAGENTA, f"[{caller}]") + " "
+        ts_col = self._c(_GREY, ts)
+        head = ts_col + "  "
+        # Visible ts width (12) + 2-space gap == 14. Continuation lines
+        # are re-indented to this column so the tag aligns with the
+        # first-line tag rather than doubling the model's own indent.
+        cont_lead = " " * 14
+
+        lines = line.split("\n")
+        out = []
+        for i, ln in enumerate(lines):
+            if i == 0 and ln.startswith(head):
+                out.append(head + tag + ln[len(head):])
+            elif not ln.strip():
+                out.append(ln)
+            else:
+                stripped = ln.lstrip(" ")
+                out.append(cont_lead + tag + stripped)
+        return "\n".join(out)
 
     # ── Dispatch ───────────────────────────────────────────────────
 
@@ -101,10 +139,11 @@ class StderrSink(Sink):
         ts_col = self._c(_GREY, ts)
 
         if cat == "thinking":
-            # New question — reset the tool counter.
+            # New question — reset the tool counter. Render the full
+            # question text: first line after "Q:", continuation lines
+            # indented to align with the first line's body.
             self._reset_tool_n()
-            q = self._clip(d.get("question", ""), 140)
-            return f"{ts_col}  {self._c(_BOLD, 'Q:')} {self._c(_WHITE, q)}"
+            return self._render_question(d.get("question", ""), ts_col)
 
         if cat == "llm.thought":
             return self._render_thought(d, ts_col)
@@ -132,9 +171,7 @@ class StderrSink(Sink):
 
         if cat == "error":
             msg = self._clip(d.get("message", ""), 220)
-            caller = d.get("caller", "")
-            tag = f" {self._c(_DIM, '[' + caller + ']')}" if caller else ""
-            return f"{ts_col}  {self._c(_RED, '!  ERROR  ' + msg)}{tag}"
+            return f"{ts_col}  {self._c(_RED, '!  ERROR  ' + msg)}"
 
         if cat == "warning":
             msg = self._clip(d.get("message", ""), 220)
@@ -158,6 +195,16 @@ class StderrSink(Sink):
             color = _MAGENTA if ok else _RED
             return f"{ts_col}  {self._c(color, body)}"
 
+        if cat == "sub.routed":
+            priors = int(d.get("prior_fact_count", 0) or 0)
+            if not priors:
+                return None  # stateless routing decision, nothing to show
+            sub = d.get("sub_id", "")
+            doms = d.get("affinity_domains") or []
+            dom_str = ", ".join(doms[:3]) if doms else "?"
+            body = f"~  {sub} routed: {priors} prior fact(s) from {dom_str}"
+            return f"{ts_col}  {self._c(_MAGENTA, body)}"
+
         if cat == "sub.dispatch":
             sub = d.get("sub_id", "")
             role = d.get("role", "")
@@ -175,24 +222,66 @@ class StderrSink(Sink):
             src = d.get("source", "")
             return f"{ts_col}  {self._c(_DIM + _BLUE, f'.> ask_url fetch [{src}] {url}')}"
 
+        if cat == "fetch.cache_hit":
+            url = self._clip(d.get("url", ""), 90)
+            nb = int(d.get("bytes", 0) or 0)
+            body = f"*  fetch cache hit ({nb:,}B) {url}"
+            return f"{ts_col}  {self._c(_DIM + _BLUE, body)}"
+
+        if cat == "fetch.wait_inflight":
+            url = self._clip(d.get("url", ""), 90)
+            body = f"~  fetch wait (another thread is fetching) {url}"
+            return f"{ts_col}  {self._c(_DIM + _BLUE, body)}"
+
+        if cat == "batch_ask.probe":
+            cand = d.get("candidate", "?")
+            rem = int(d.get("remaining", 0) or 0)
+            body = f"?  batch_ask probe: {cand} ({rem} more pending)"
+            return f"{ts_col}  {self._c(_DIM + _BLUE, body)}"
+
+        if cat == "batch_ask.aborted":
+            cand = d.get("probe_candidate", "?")
+            rem = int(d.get("remaining", 0) or 0)
+            reason = self._clip(d.get("reason", ""), 120)
+            body = f"!  batch_ask ABORTED after probe {cand} (saved {rem}): {reason}"
+            return f"{ts_col}  {self._c(_YELLOW, body)}"
+
         # Fallback: compact generic
         return f"{ts_col}  {self._c(_DIM, cat)} {self._c(_DIM, self._fmt_generic(d))}"
 
     # ── Per-category renderers ─────────────────────────────────────
 
+    def _render_question(self, text: str, ts_col: str) -> str:
+        """Render the full question verbatim. First line after the
+        ``Q:`` prefix, continuation lines indented to align under it.
+        """
+        text = str(text or "").strip()
+        if not text:
+            return f"{ts_col}  {self._c(_BOLD, 'Q:')}"
+
+        ts_width = 12
+        indent_first = "  "
+        # 12 (ts) + 2 (indent_first) + 3 ("Q: ") = 17 — matches the
+        # visual start of the question body on the first line.
+        indent_cont = " " * (ts_width + len(indent_first) + 3)
+
+        lines = text.splitlines() or [text]
+        out = [
+            f"{ts_col}{indent_first}{self._c(_BOLD, 'Q:')} "
+            f"{self._c(_WHITE, lines[0])}"
+        ]
+        for line in lines[1:]:
+            body = self._c(_WHITE, line) if line.strip() else ""
+            out.append(f"{indent_cont}{body}")
+        return "\n".join(out)
+
     def _render_tool_call(self, d: dict, ts_col: str) -> str:
         tool = d.get("tool", "?")
-        caller = d.get("caller", "")
         n = self._next_tool_n()
-        tag = (
-            f" {self._c(_DIM, '[' + caller + ']')}"
-            if caller and caller != "sundae"
-            else ""
-        )
         args = self._fmt_args(d.get("args") or {})
         counter = self._c(_DIM, f"[#{n}]")
         call = self._c(_CYAN, f">  {tool}({args})")
-        return f"{ts_col}  {call}  {counter}{tag}"
+        return f"{ts_col}  {call}  {counter}"
 
     def _render_tool_result(self, d: dict, ts_col: str) -> str:
         """Render a tool result: short headline + condensed body beneath."""
@@ -450,6 +539,9 @@ class TextFileSink(StderrSink):
             return
         if line is None:
             return
+        line = self._with_caller_prefix(
+            line, (event.data or {}).get("caller", ""), event.timestamp
+        )
         try:
             self._file.write(line + "\n")
         except Exception:  # noqa: BLE001
