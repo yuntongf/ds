@@ -92,6 +92,25 @@ def get_default_model() -> str:
     return resolve_model("auto", base=base)
 
 
+def get_subagent_model(explicit: str = "") -> str:
+    """Resolve the model used for sub-LLM work (``ask_url``, ``batch``'s
+    per-candidate fan-out, ``delegate``'s sub-agents).
+
+    Resolution order:
+
+    1. Explicit value passed in (e.g. from ``SundaeAgent.subagent_model``).
+    2. ``SUNDAE_SUBAGENT_MODEL`` env var (loaded from ``.env`` by
+       ``ds/config.py``).
+    3. Empty string — caller should fall back to the main model.
+
+    Returns the resolved litellm model id, or ``""`` when no override
+    is configured (caller decides what to do)."""
+    spec = explicit or os.environ.get("SUNDAE_SUBAGENT_MODEL", "")
+    if not spec:
+        return ""
+    return resolve_model(spec)
+
+
 def build_router(models: list[str] | None = None) -> Any:
     """Build a ``litellm.Router`` covering the given models.
 

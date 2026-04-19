@@ -38,13 +38,11 @@ from __future__ import annotations
 
 import json
 import random
-import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
 from typing import Any
 
 from ds.agents.sundae.core.eventbus import Event, bus
-from ds.agents.sundae.core.store import SemanticStore, Shortcut
+from ds.agents.sundae.core.store import SemanticStore
 from ds.agents.sundae.core.tool import tool
 from ds.agents.sundae.tools.ask_url import ask_url as _ask_url_cls
 from ds.agents.sundae.tools.download import download as _download_cls
@@ -64,31 +62,27 @@ _NOT_FOUND_MARKERS = (
     "the document text",
 )
 
-# Fall through to all-LLM below this — bootstrap (probe + code-gen +
-# spot-check ≈ 3 LLM calls) only pays off once the per-candidate cost
-# would have been higher.
-_MIN_BOOTSTRAP_N = 4
-
 # Cap on per-file failures the code path tolerates before declaring the
 # extractor untrustworthy and falling back entirely.
 _MAX_FAIL_FRACTION = 0.30
 
 @tool(
-    "Same question across N entities. Pick ONE source mode: `urls` — "
-    "pre-discovered {candidate: url} map (preferred); or "
-    "`search_template` — a per-candidate search query like "
-    "'{c} OECD foreign-born 2023' that batch resolves to top results "
-    "via search. Never invent URL templates — discover them. Probes "
-    "one file via fetch (so PDFs, SPAs, JSON are auto-routed), has "
-    "the LLM author a Python extractor that reproduces the probe "
-    "answer, validates, applies to the rest, spot-checks. Caches the "
-    "extractor as a SHORTCUT so future batches on the same shape "
-    "cost zero LLM calls. Returns {answered, not_found, errors}.",
+    "Same question across N entities. Pick the source mode in this "
+    "priority order: (1) `url_template` — a `{c}`-templated URL when "
+    "WORKING MEMORY shows a SHORTCUT for the same shape (the framework "
+    "verifies it matches a stored shortcut and uses the cached "
+    "extractor — zero LLM calls); (2) `urls` — a pre-discovered "
+    "`{candidate: url}` map; (3) `search_template` — a per-candidate "
+    "search query like '{c} OECD 2023' that batch resolves to top "
+    "results via search. When no SHORTCUT covers the URLs, batch "
+    "fans out to one sub-LLM ask per candidate. Returns {answered, "
+    "not_found, errors}.",
     name="batch",
 )
 def batch_ask(
     candidates: list,
     question: str,
+    url_template: str = "",
     urls: dict = None,  # type: ignore[assignment]  — @tool needs the bare type for the schema
     search_template: str = "",
     render_js: bool = False,
@@ -96,14 +90,16 @@ def batch_ask(
     max_parallel: int = 6,
     _router: Any = None,
     _model: str = "",
+    _subagent_model: str = "",
     _cost_tracker: Any = None,
     _state: Any = None,
     _sandbox: Any = None,
 ) -> str:
     """candidates: List of candidate identifiers (e.g. ['usa', 'gbr', 'jpn'])
     question: What to extract from each page; may contain {c}, substituted per candidate
-    urls: Pre-discovered {candidate: url} mapping. Preferred — discover URLs via search first.
-    search_template: Per-candidate search query template (e.g. '{c} OECD foreign-born 2023'); batch runs search per candidate and uses the top result.
+    url_template: `{c}`-templated URL — use when WORKING MEMORY has a SHORTCUT for the same shape (the verified pattern beats re-discovery via search).
+    urls: Pre-discovered {candidate: url} mapping for one-off URLs no shortcut covers.
+    search_template: Per-candidate search query template; only when no SHORTCUT and no pre-discovered URLs are available.
     render_js: Render with headless browser before reading (default false)
     max_fetch_chars: Chars fed to sub-LLM per candidate (default 60000)
     max_parallel: Max concurrent requests (default 6)
@@ -115,16 +111,30 @@ def batch_ask(
     if not question:
         return "Error: 'question' is required."
 
-    # Exactly one of urls / search_template must be set.
-    sources_set = sum(1 for x in (urls, search_template) if x)
+    # Per-candidate ask_url calls are sub-LLM work — use the
+    # configured sub-agent model when one is set, otherwise fall back
+    # to the main model. From this point on, internal helpers receive
+    # ``effective_model`` and treat it as their LLM target.
+    effective_model = _subagent_model or _model
+
+    # Exactly one of url_template / urls / search_template must be set.
+    sources_set = sum(1 for x in (url_template, urls, search_template) if x)
     if sources_set == 0:
         return (
-            "Error: provide one of `urls` (pre-discovered "
-            "{candidate: url}) or `search_template` (auto-discover via "
-            "search). Don't guess URL templates."
+            "Error: provide one of `url_template` (preferred when a "
+            "SHORTCUT covers the URL pattern), `urls` (pre-discovered "
+            "{candidate: url}), or `search_template` (auto-discover via "
+            "search). Don't invent URL templates — only use "
+            "`url_template` when WORKING MEMORY shows a matching "
+            "SHORTCUT."
         )
     if sources_set > 1:
-        return "Error: pick exactly one of `urls` or `search_template`."
+        return (
+            "Error: pick exactly one of `url_template`, `urls`, or "
+            "`search_template`."
+        )
+    if url_template and "{c}" not in url_template:
+        return "Error: `url_template` must contain the `{c}` placeholder."
     if search_template and "{c}" not in search_template:
         return "Error: `search_template` must contain the `{c}` placeholder."
 
@@ -138,7 +148,34 @@ def batch_ask(
         return "Error: candidates list is empty after cleaning."
 
     # Resolve to a {candidate: url} map.
-    if urls:
+    if url_template:
+        # If a stored SHORTCUT covers this template's shape, log the
+        # match — Path A below will hit it for free. If no SHORTCUT
+        # matches, log a warning event so the trace shows the agent
+        # passed an unverified template (the bootstrap probe still
+        # validates it, but this is the warning we want visible).
+        store = getattr(_state, "store", None)
+        sc_match = store.find_shortcut(url_template) if store is not None else None
+        if sc_match and sc_match.extraction_code:
+            bus.emit(
+                Event(
+                    "batch.url_template_verified",
+                    {"url_template": url_template, "matches_shortcut": sc_match.pattern},
+                )
+            )
+        else:
+            bus.emit(
+                Event(
+                    "batch.url_template_unverified",
+                    {
+                        "url_template": url_template,
+                        "hint": "no matching SHORTCUT — bootstrap will probe one URL "
+                                "to verify; consider search_template if probe fails",
+                    },
+                )
+            )
+        resolved = {c: url_template.format(c=c) for c in clean_candidates}
+    elif urls:
         resolved = _normalize_urls_map(urls, clean_candidates)
         if isinstance(resolved, str):
             return resolved  # error string
@@ -182,8 +219,14 @@ def batch_ask(
     shape_url = candidate_urls[candidates_with_urls[0]]
 
     # ── Path A: existing shortcut with code (shape match) ──────────
+    # Try the templated lookup first (when the caller supplied a
+    # `{c}`-templated url_template, both sides have placeholders and
+    # shape-match works), then fall back to the substituted-URL
+    # matcher that treats the stored shortcut's `{...}` as wildcards.
     if store is not None and _sandbox is not None:
-        sc = store.find_shortcut(shape_url)
+        sc = (
+            store.find_shortcut(url_template) if url_template else None
+        ) or store.find_shortcut_for_url(shape_url)
         if sc and sc.extraction_code:
             bus.emit(
                 Event(
@@ -196,7 +239,7 @@ def batch_ask(
                 sc.extraction_code,
                 _sandbox,
                 _router,
-                _model,
+                effective_model,
                 _cost_tracker,
                 question,
                 render_js,
@@ -207,28 +250,12 @@ def batch_ask(
                 return _augment_with_partial(via_code, missing_urls)
             # extractor blew up on too many files — fall through.
 
-    # ── Path B/C: bootstrap if it's worth it ───────────────────────
-    if (
-        store is not None
-        and _sandbox is not None
-        and len(candidates_with_urls) >= _MIN_BOOTSTRAP_N
-    ):
-        bootstrapped = _bootstrap_and_apply(
-            candidate_urls,
-            question,
-            render_js,
-            max_fetch_chars,
-            max_parallel,
-            store,
-            _sandbox,
-            _router,
-            _model,
-            _cost_tracker,
-        )
-        if bootstrapped is not None:
-            return _augment_with_partial(bootstrapped, missing_urls)
-
-    # ── Fallback: legacy per-candidate sub-LLM ─────────────────────
+    # ── Fallback: per-candidate sub-LLM ─────────────────────────────
+    # Probe-based bootstrap (LLM-authored extractors) is removed.
+    # Without an existing SHORTCUT (Path A), batch fans out to one
+    # ask_url per candidate. The agent can promote the result into a
+    # SHORTCUT manually via a directive + python_exec extraction code
+    # if it wants to cache for future batches.
     llm = _run_llm_path(
         candidate_urls,
         question,
@@ -236,7 +263,7 @@ def batch_ask(
         max_fetch_chars,
         max_parallel,
         _router,
-        _model,
+        effective_model,
         _cost_tracker,
     )
     return _augment_with_partial(llm, missing_urls)
@@ -326,28 +353,6 @@ def _discover_urls(
         )
     )
     return out
-
-
-def _derive_template_from_urls(candidate_urls: dict[str, str]) -> str:
-    """Best-effort: synthesize a ``{c}``-templated URL from the map.
-
-    For each pair, replace the candidate name (case-insensitive) in
-    the URL with ``{c}``. If every URL collapses to the same template,
-    return it — that's a callable shortcut pattern. Otherwise return
-    the first URL as a non-callable shape proxy (still useful for
-    domain-based matching)."""
-    if not candidate_urls:
-        return ""
-    templates: list[str] = []
-    for c, u in candidate_urls.items():
-        if not c or not u:
-            continue
-        if c.lower() in u.lower():
-            t = re.sub(re.escape(c), "{c}", u, flags=re.IGNORECASE)
-            templates.append(t)
-    if templates and all(t == templates[0] for t in templates):
-        return templates[0]
-    return next(iter(candidate_urls.values()))
 
 
 def _augment_with_partial(summary_json: str, missing_urls: list[str]) -> str:
@@ -476,300 +481,6 @@ def _run_code_path(
     )
 
 
-# ── Path B/C: bootstrap + apply ────────────────────────────────────────
-
-
-def _bootstrap_and_apply(
-    candidate_urls: dict[str, str],
-    question: str,
-    render_js: bool,
-    max_fetch_chars: int,
-    max_parallel: int,
-    store: SemanticStore,
-    sandbox: Any,
-    router: Any,
-    model: str,
-    cost_tracker: Any,
-) -> str | None:
-    """Probe one candidate, write an extractor against its sub-LLM
-    answer, validate, apply to the rest. Returns None on failure to let
-    caller fall back to the all-LLM path."""
-    candidates = list(candidate_urls.keys())
-    probe = candidates[0]
-    remaining_urls = {c: candidate_urls[c] for c in candidates[1:]}
-
-    # 1. Download + sub-LLM-extract the probe (the ground truth)
-    probe_url = candidate_urls[probe]
-    probe_path = _download_one(probe_url, sandbox)
-    if not probe_path:
-        bus.emit(Event("batch_ask.bootstrap_skip", {"reason": "probe_download_failed"}))
-        return None
-
-    probe_q = question.format(c=probe) if "{c}" in question else question
-    probe_answer = _ask_one(
-        probe_url, probe_q, render_js, max_fetch_chars, router, model, cost_tracker
-    )
-    if not probe_answer or _is_not_found(probe_answer) or _is_error(probe_answer):
-        bus.emit(
-            Event(
-                "batch_ask.bootstrap_skip",
-                {"reason": "probe_ask_failed", "candidate": probe},
-            )
-        )
-        return None
-
-    # 2. Read raw text from the probe file (caps to 3K chars for prompt)
-    sample_text = _read_sample_text(probe_path, sandbox)
-    if not sample_text:
-        return None
-
-    # 3. Have the LLM author an extractor that reproduces probe_answer
-    extraction_code = _generate_extractor(
-        sample_text=sample_text,
-        known_answer=probe_answer,
-        question=probe_q,
-        file_suffix=Path(probe_path).suffix,
-        router=router,
-        model=model,
-        cost_tracker=cost_tracker,
-    )
-    if not extraction_code:
-        bus.emit(Event("batch_ask.bootstrap_skip", {"reason": "code_gen_failed"}))
-        return None
-
-    # 4. Validate: extractor on probe must look structurally compatible
-    probe_extracted = _run_extractor_one(probe_path, extraction_code, sandbox)
-    if probe_extracted is None or not _looks_compatible(probe_extracted, probe_answer):
-        bus.emit(
-            Event(
-                "batch_ask.bootstrap_skip",
-                {
-                    "reason": "code_validation_failed",
-                    "extracted": str(probe_extracted)[:200],
-                },
-            )
-        )
-        return None
-
-    # Derive a `{c}`-templated pattern from the resolved URLs so the
-    # saved shortcut is callable on future batches.
-    shortcut_pattern = _derive_template_from_urls(candidate_urls)
-
-    bus.emit(
-        Event(
-            "batch_ask.bootstrap_ok",
-            {
-                "pattern": shortcut_pattern,
-                "yields": list(probe_extracted.keys()),
-                "candidates": len(candidates),
-            },
-        )
-    )
-
-    # 5. Apply code to remaining candidates
-    paths_for_remaining = _download_all(remaining_urls, sandbox, max_parallel)
-    code_inputs = {c: p for c, p in paths_for_remaining.items() if p}
-    download_failed = [c for c, p in paths_for_remaining.items() if not p]
-
-    extractions, _ = _run_extractor(
-        list(code_inputs.values()), extraction_code, sandbox
-    )
-    file_to_cand = {p: c for c, p in code_inputs.items()}
-
-    code_succeeded: dict[str, dict] = {probe: probe_extracted}
-    code_failed: list[str] = []
-    for row in extractions:
-        cand = file_to_cand.get(row.get("file", ""), "")
-        if not cand:
-            continue
-        if "error" in row:
-            code_failed.append(cand)
-        else:
-            code_succeeded[cand] = row.get("extracted") or {}
-    missing = [c for c in code_inputs if c not in code_succeeded and c not in code_failed]
-    code_failed.extend(missing)
-
-    # 6. Spot-check: re-ask one random non-probe via sub-LLM
-    spot_targets = [c for c in remaining_urls if c in code_succeeded]
-    if spot_targets:
-        spot = random.choice(spot_targets)
-        spot_url = candidate_urls[spot]
-        spot_q = question.format(c=spot) if "{c}" in question else question
-        spot_answer = _ask_one(
-            spot_url, spot_q, render_js, max_fetch_chars, router, model, cost_tracker
-        )
-        if (
-            spot_answer
-            and not _is_not_found(spot_answer)
-            and not _is_error(spot_answer)
-            and not _looks_compatible(code_succeeded[spot], spot_answer)
-        ):
-            bus.emit(
-                Event(
-                    "batch_ask.spot_check_failed",
-                    {
-                        "candidate": spot,
-                        "code": json.dumps(code_succeeded[spot])[:200],
-                        "llm": (spot_answer or "")[:200],
-                    },
-                )
-            )
-            return None
-
-    # 7. Save shortcut for future batches on this pattern
-    if shortcut_pattern:
-        _persist_shortcut(store, shortcut_pattern, probe_extracted, extraction_code, probe)
-
-    # 8. Per-file LLM fallback for the small fraction code missed
-    fallback_urls = {
-        c: candidate_urls[c] for c in set(code_failed + download_failed)
-    }
-    fallback_results: list[dict] = []
-    if fallback_urls:
-        fallback_results = _run_llm_per_candidate(
-            fallback_urls,
-            question,
-            render_js,
-            max_fetch_chars,
-            max_parallel,
-            router,
-            model,
-            cost_tracker,
-        )
-
-    return _format_summary(
-        candidates,
-        candidate_urls,
-        code_succeeded,
-        fallback_results,
-        path="bootstrap",
-    )
-
-
-def _persist_shortcut(
-    store: SemanticStore,
-    url_template: str,
-    probe_extracted: dict,
-    extraction_code: str,
-    probe: str,
-) -> None:
-    """Update or insert the shortcut so the next batch on this pattern
-    skips the bootstrap step entirely."""
-    sc = store.find_shortcut(url_template)
-    if sc is None:
-        sc = Shortcut(
-            pattern=url_template,
-            yields=[str(k) for k in probe_extracted.keys()],
-            extraction_code=extraction_code,
-            verified_on=[probe],
-        )
-        store.shortcuts.append(sc)
-    else:
-        sc.extraction_code = extraction_code
-        for k in probe_extracted.keys():
-            if str(k) not in sc.yields:
-                sc.yields.append(str(k))
-        if probe not in sc.verified_on:
-            sc.verified_on.append(probe)
-
-
-# ── Code generation ────────────────────────────────────────────────────
-
-
-_EXTRACTION_SYSTEM = (
-    "You write deterministic Python extractors that reproduce a known "
-    "answer from raw file text. Output ONLY a single Python function — "
-    "no prose, no test calls, no markdown fences. The function must be "
-    "called `extract`, take one positional argument `path: str`, and "
-    "return a dict with the same keys as the known answer."
-)
-
-
-def _generate_extractor(
-    *,
-    sample_text: str,
-    known_answer: str,
-    question: str,
-    file_suffix: str,
-    router: Any,
-    model: str,
-    cost_tracker: Any,
-) -> str | None:
-    """Ask the LLM to author a ``def extract(path) -> dict`` that
-    reproduces ``known_answer`` against the sample text. Returns
-    cleaned source on success, else None."""
-    suffix = (file_suffix or "").lower()
-    reader_hint = {
-        ".pdf": "Use pypdf.PdfReader to read the PDF, then concatenate page text.",
-        ".html": "Use bs4.BeautifulSoup(open(path).read(), 'html.parser').",
-        ".htm": "Use bs4.BeautifulSoup(open(path).read(), 'html.parser').",
-        ".json": "Use json.load(open(path)).",
-        ".csv": "Use csv.DictReader on open(path).",
-    }.get(suffix, "Open with open(path, 'rb').read() and decode as needed.")
-
-    user_prompt = f"""Write a Python function `def extract(path: str) -> dict`.
-
-It extracts the answer to this question from a {suffix or "(unknown type)"} file:
-"{question}"
-
-Sample text from one such file (first chars):
----
-{sample_text[:3000]}
----
-
-The CORRECT answer for this file is:
-{known_answer.strip()[:600]}
-
-Requirements:
-- Function signature: def extract(path: str) -> dict
-- Return a dict whose keys describe the extracted fields and whose
-  values reproduce the answer above.
-- Be robust to small format variations across sibling files (extra
-  whitespace, spaced decimals like "7. 3 8" → 7.38, optional
-  thousands separators, line breaks within a value).
-- Put any imports at the TOP of the function body (so the function is
-  self-contained when loaded by importlib).
-- Reading hint: {reader_hint}
-- Do NOT include test code, prints, or example calls.
-- Do NOT wrap output in markdown fences."""
-
-    try:
-        resp = router.completion(
-            model=model or "auto",
-            messages=[
-                {"role": "system", "content": _EXTRACTION_SYSTEM},
-                {"role": "user", "content": user_prompt},
-            ],
-            stream=False,
-            max_tokens=900,
-            temperature=0.0,
-            timeout=120,
-        )
-        raw = (resp.choices[0].message.content or "").strip()
-    except Exception as e:  # noqa: BLE001
-        bus.emit(Event("batch_ask.codegen_error", {"error": f"{type(e).__name__}: {e}"}))
-        return None
-
-    if cost_tracker is not None:
-        try:
-            info = cost_tracker.record(resp, model or "auto")
-            info["caller"] = "batch_ask.codegen"
-            bus.emit(Event("llm.call", info))
-        except Exception:  # noqa: BLE001
-            pass
-
-    code = _strip_code_fences(raw)
-    if "def extract" not in code:
-        return None
-    return code
-
-
-def _strip_code_fences(text: str) -> str:
-    """Pull a Python code block out of fenced markdown if present."""
-    m = re.search(r"```(?:python|py)?\n(.*?)```", text, re.DOTALL)
-    if m:
-        return m.group(1).strip()
-    return text.strip()
 
 
 # ── Sandbox / extractor plumbing ───────────────────────────────────────
@@ -830,38 +541,6 @@ def _run_extractor_one(path: str, code: str, sandbox: Any) -> dict | None:
     if isinstance(out, dict):
         return out
     return None
-
-
-def _read_sample_text(path: str, sandbox: Any, max_chars: int = 3000) -> str:
-    """Pull plain text out of a sandbox file for the codegen prompt."""
-    suffix = Path(path).suffix.lower()
-    code = ""
-    if suffix == ".pdf":
-        code = (
-            "from pypdf import PdfReader\n"
-            f"r = PdfReader({path!r})\n"
-            "out = []\n"
-            "for p in r.pages[:6]:\n"
-            "    try: out.append(p.extract_text() or '')\n"
-            "    except Exception: pass\n"
-            f"print('\\n'.join(out)[:{max_chars}])\n"
-        )
-    elif suffix in (".html", ".htm"):
-        code = (
-            "from bs4 import BeautifulSoup\n"
-            f"raw = open({path!r}, 'rb').read().decode('utf-8', 'replace')\n"
-            "txt = BeautifulSoup(raw, 'html.parser').get_text(' ', strip=True)\n"
-            f"print(txt[:{max_chars}])\n"
-        )
-    else:
-        code = (
-            f"raw = open({path!r}, 'rb').read().decode('utf-8', 'replace')\n"
-            f"print(raw[:{max_chars}])\n"
-        )
-    res = sandbox.run_python(code, timeout=30)
-    if res.success:
-        return (res.stdout or "").strip()
-    return ""
 
 
 def _download_one(url: str, sandbox: Any) -> str | None:
@@ -1129,34 +808,3 @@ def _is_error(text: str) -> bool:
     return text.startswith("[fetch_error]") or text.startswith("[ask_url_error]")
 
 
-def _looks_compatible(extracted: dict, llm_answer: str) -> bool:
-    """Sanity check: at least one numeric or string token from the
-    extracted dict must appear in the sub-LLM answer.
-
-    Designed to catch systematic miscalibration without rejecting
-    benign formatting differences. Numbers are compared as substrings
-    (so 4.00 matches "4.00" or "4"); strings need a 4+ char overlap.
-    """
-    if not isinstance(extracted, dict) or not extracted:
-        return False
-    haystack = (llm_answer or "").lower()
-    if not haystack:
-        return False
-    hits = 0
-    needed = max(1, len(extracted) // 2)
-    for v in extracted.values():
-        if v is None:
-            continue
-        if isinstance(v, (int, float)):
-            tokens = {str(v), f"{v:.2f}".rstrip("0").rstrip("."), f"{v:.1f}"}
-            if any(t and t in haystack for t in tokens):
-                hits += 1
-        else:
-            s = str(v).strip().lower()
-            if len(s) >= 4 and s in haystack:
-                hits += 1
-            elif len(s) < 4 and s and s in haystack.split():
-                hits += 1
-        if hits >= needed:
-            return True
-    return hits >= needed

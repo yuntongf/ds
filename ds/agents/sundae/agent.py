@@ -26,7 +26,12 @@ from ds.agents.deep_research.acquisition import SearchProvider
 from ds.agents.sundae import tools as _tools_pkg  # noqa: F401
 from ds.agents.sundae.core.cost import CostTracker
 from ds.agents.sundae.core.eventbus import Event, FileSink, bus
-from ds.agents.sundae.core.llm import build_router, get_default_model, resolve_model
+from ds.agents.sundae.core.llm import (
+    build_router,
+    get_default_model,
+    get_subagent_model,
+    resolve_model,
+)
 from ds.agents.sundae.core.loop import agentic_loop
 from ds.agents.sundae.core.sinks import StderrSink, TextFileSink
 from ds.agents.sundae.core.state import SundaeState
@@ -152,6 +157,104 @@ already happened. Auto-absorption applies ONLY to `python_exec` and
 `bash_exec` outputs (`fetch` / `batch` results are not parsed for
 directives, since their natural output may contain false positives).
 
+**Hard rule: don't do arithmetic in your head.** When raw values
+arrive from `fetch` and you need deltas, sums, threshold checks, or
+comparisons across N candidates, write a `python_exec` script that
+reads from the store-projected claims, computes, and prints
+INFER/ELIMINATE directives. WORKING MEMORY annotates this as
+`DELTAS PENDING: <cells> (run python_exec...)`. One python_exec
+call replaces a 2,000-token absorption turn that costs ~$0.07.
+
+## Multi-candidate fetches — always batch when a SHORTCUT exists
+
+**At the start of every turn, before issuing any `fetch` call, do
+this check:**
+
+1. Look at the SHORTCUTS line in WORKING MEMORY.
+2. For each SHORTCUT listed, scan the candidate matrix for cells
+   that are still `?` and whose data type matches the shortcut's
+   `yields`.
+3. If 2+ such open cells exist for one shortcut → **call `batch`
+   with `url_template=<shortcut.pattern>` this turn**. Don't issue
+   individual `fetch` calls; they're only valid for one-off lookups
+   not covered by any shortcut.
+
+### Picking the `batch` source mode
+
+The `batch` tool has three source modes. Use them in this strict
+priority order:
+
+1. **`url_template=<shortcut.pattern>`** — when WORKING MEMORY
+   shows a SHORTCUT with extraction code that covers the URLs you
+   need. The verified pattern beats re-discovery via search every
+   time. The framework recognizes the template (shape match against
+   the stored shortcut) and runs the cached extractor with zero LLM
+   calls.
+2. **`urls={cand: url}`** — for a one-off batch where each candidate
+   has a different URL you've already discovered (e.g. via search or
+   prior fetch responses) and no shortcut pattern fits.
+3. **`search_template="{c} ..."`** — only when neither of the above
+   applies. Search per-candidate, take top result, hope for the
+   best. This is the most error-prone mode (wrong year, wrong
+   document type, irrelevant aggregator pages) — never use it when a
+   SHORTCUT already encodes the right URL shape.
+
+### Worked example
+
+WORKING MEMORY shows:
+
+```
+SHORTCUTS: ocindex.net/assets/downloads/{year}/english/ocindex_profile_{country}_{year}.pdf
+           → criminality_score, resilience_score
+```
+
+Candidate matrix has open `C2` / `C3` cells (criminality / resilience
+deltas) for 6 candidates. The decision is:
+
+```
+batch(
+  candidates=["australia", "austria", "iceland", "israel",
+              "luxembourg", "switzerland"],
+  question="What are the criminality and resilience scores?",
+  url_template="https://ocindex.net/assets/downloads/2023/english/ocindex_profile_{c}_2023.pdf",
+)
+
+batch(
+  candidates=["australia", "austria", "iceland", "israel",
+              "luxembourg", "switzerland"],
+  question="What are the criminality and resilience scores?",
+  url_template="https://ocindex.net/assets/downloads/2021/english/ocindex_profile_{c}_2021.pdf",
+)
+```
+
+Two batches (one per year), each hitting the cached SHORTCUT
+extractor — zero LLM calls per file. **NOT** `search_template="{c}
+OCI 2023"` — that re-discovers what the SHORTCUT already proves, and
+typically returns wrong-year aggregators.
+
+**The SHORTCUT is the framework telling you "this URL pattern works
+for many candidates — batch them with `url_template`."** Treat it as
+a directive, not an option.
+
+Why it matters: each `fetch` is a main-loop turn, and *your
+reasoning per turn* is the dominant cost — far more than the sub-LLM
+work the tool does. Auto-extract makes the per-fetch sub-LLM cost
+near zero, but it can't shrink the number of times you reason.
+
+Two safety nets, in order of strength:
+
+1. **Engine coalescing.** If you do emit N parallel `fetch` calls in
+   one round all matching the same SHORTCUT, the execution engine
+   runs them as one batch transparently. Saves wall-clock, doesn't
+   save reasoning turns.
+2. **`[batch_now]` hint.** When you call `fetch` on a URL covered by
+   a SHORTCUT and other open cells need the same data, the response
+   includes a concrete `batch(...)` invocation. If you see that
+   hint, your *next* call must be that batch — not another `fetch`.
+
+These are fallbacks for when you forget. The real rule is the
+start-of-turn check above.
+
 ## Two failure modes — equally penalized
 
 1. HALLUCINATION: claiming a fact you can't trace to a tool output.
@@ -243,15 +346,39 @@ name what each branch is for. Silent tool-calling is a bug.
 
 ## Filter order discipline
 
-When combining conditions, apply the CHEAPEST-to-verify filter to
-ALL candidates first, then verify the expensive condition only on
-survivors. Do not narrow the candidate pool by guessing at the
-expensive condition and then apply the cheap filter — that inverts
-the risk and produces answers that are right by luck.
+For multi-condition questions (X AND Y AND Z), the order you verify
+conditions in determines the cost. **Apply the most restrictive
+condition first** — the one you predict will kill the most
+candidates — as long as the logic is correct (i.e. it really is a
+hard AND-condition, not a soft preference). The next condition only
+runs against survivors; the expensive ones run against the few that
+are left.
 
-If only 1-3 candidates survive your cheap filter, verifying the
-expensive condition on each is tractable. If many survive, the
-question itself is probably broken or underspecified.
+Quick estimate before starting:
+
+1. For each condition, predict its survival rate ("≥20% foreign-born
+   in 2023" → maybe 8 of 36 OECD countries; "GDP per capita > $50k"
+   → maybe 15 of 36; "population < 10M" → maybe 20 of 36).
+2. Order conditions ascending by predicted survival count. Most
+   restrictive = lowest survival count.
+3. Run the most restrictive first against ALL candidates. Then run
+   the next-most-restrictive against survivors only. Continue.
+
+When two conditions are similarly restrictive, break the tie by
+**cheapest-to-verify** — pick the one with a known data source
+(downloadable CSV, OECD page) over the one needing per-candidate
+search + extraction.
+
+Anti-pattern: starting with the easy/familiar condition because it's
+the one you know how to look up. That leaves you running the hard
+condition against a wide pool — exactly the calls you should never
+have made. Order by restrictiveness, not by what's mentally
+available.
+
+If only 1-3 candidates survive your first filter, verifying the
+remaining conditions on each is tractable. If many survive, either
+your prediction was off (re-estimate and reorder) or the question is
+underspecified.
 
 ## Tools (5 total)
 
@@ -271,16 +398,22 @@ inside each tool — your only decision is *which tool* and *what URL*.
   extraction, or none for trimmed text. Cached per (url, question,
   regex, css) — repeated identical fetches are free.
 
-`batch(candidates, question, urls?, search_template?)`
-  Same question across N entities. Pick ONE source mode:
-  - `urls={cand: url}` — pre-discovered (preferred; zero discovery cost).
+`batch(candidates, question, url_template?, urls?, search_template?)`
+  Same question across N entities. Pick ONE source mode (priority):
+  - `url_template="…/{c}.pdf"` — when WORKING MEMORY shows a
+    SHORTCUT for the same shape; the framework matches it and runs
+    the cached extractor with zero LLM calls.
+  - `urls={cand: url}` — pre-discovered URLs no SHORTCUT covers.
   - `search_template="{c} OECD foreign-born 2023"` — runs `search`
-    per candidate and uses the top result.
-  Internally probes one file via `fetch` (so PDFs/SPAs are auto-
-  routed), has the LLM author a Python extractor, validates, applies,
-  spot-checks. Saves the extractor as a SHORTCUT — future batches on
-  the same shape cost zero LLM calls. **Never invent URL templates.**
-  The tool refuses to run without `urls` or `search_template`.
+    per candidate and uses the top result; the most error-prone
+    mode. Use only when neither of the above applies.
+  When no SHORTCUT covers the URLs, batch fans out to one sub-LLM
+  ask per candidate. To cache results for future batches, use
+  `python_exec` to extract from downloaded files and emit a
+  SHORTCUT directive with `extraction_code` set — the framework
+  will then auto-extract via that code on subsequent fetches/batches.
+  **Never invent URL templates.** The tool refuses to run without
+  one of the source modes.
 
 `download(url)`
   Save bytes to the sandbox, return metadata only. Use when you need
@@ -353,6 +486,14 @@ class SundaeAgent(Agent):
     """Friday-style tool-calling agent with a per-turn sandbox."""
 
     model: str = "auto"
+    # Sub-agent model — used for sub-LLM calls that don't drive the
+    # main planning loop: ``ask_url`` (single-page Q&A), ``batch``'s
+    # per-candidate fan-out, and ``delegate``'s spawned sub-agents.
+    # Empty string means "use the same model as ``model``" (the
+    # current behavior). Set to a cheaper model id (e.g. a Haiku- or
+    # Sonnet-class model when the planner is on Opus) to cut costs
+    # on the high-fan-out tools without changing planner quality.
+    subagent_model: str = ""
     max_rounds: int = 150
     max_parallel_tools: int = 10
     tool_names: list[str] = field(default_factory=list)
@@ -374,7 +515,12 @@ class SundaeAgent(Agent):
     _file_sinks: list = field(default_factory=list, init=False, repr=False)
 
     def setup(self) -> None:
-        self._router = build_router([self.model])
+        # Register both the planner model and the (optional) sub-agent
+        # model with the router so completion calls keyed to either id
+        # resolve cleanly.
+        sub_model_resolved = get_subagent_model(self.subagent_model)
+        models = [self.model] + ([sub_model_resolved] if sub_model_resolved else [])
+        self._router = build_router(models)
         if self.search is not None:
             _search_tool.set_provider(self.search)
         if self.log_events and self._stderr_sink is None:
@@ -421,6 +567,16 @@ class SundaeAgent(Agent):
         resolved_model = (
             resolve_model(self.model) if self.model != "auto" else get_default_model()
         )
+        # Resolve the sub-agent model. Empty string means "no override
+        # configured" — sub-LLM tools fall back to ``_model``.
+        resolved_subagent = get_subagent_model(self.subagent_model)
+        if resolved_subagent and resolved_subagent != resolved_model:
+            bus.emit(
+                Event(
+                    "model.split",
+                    {"planner": resolved_model, "subagent": resolved_subagent},
+                )
+            )
 
         tool_names = self.tool_names or _tools_pkg.all_tool_names()
         schemas = _global_registry.get_schemas(tool_names)
@@ -431,6 +587,8 @@ class SundaeAgent(Agent):
             "_router": self._router,
             "_registry": _global_registry,
             "_model": resolved_model,
+            # Empty string = no override; tools should fall back to _model.
+            "_subagent_model": resolved_subagent,
             "_cost_tracker": cost,
         }
 

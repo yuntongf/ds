@@ -880,6 +880,58 @@ def _format_claims(store: SemanticStore, limit: int = 30) -> str:
     return "\n".join(lines)
 
 
+_DELTA_KEYWORDS = (
+    "delta", "change", "increase", "decrease", "rise", "drop",
+    "diff", "gap", "growth", "decline", "shift",
+)
+
+
+def _detect_pending_deltas(store: SemanticStore) -> str:
+    """If the matrix has delta-style conditions whose cells are still
+    open AND the candidate has 2+ raw-value claims at different
+    temporal scopes, return a one-line nudge:
+
+        c1: australia, austria (run python_exec to compute deltas
+        from claims and emit INFER/ELIMINATE)
+
+    The agent should compute arithmetic in python_exec, not by
+    re-reasoning over raw fetch outputs in the LLM."""
+    pending: dict[str, list[str]] = {}
+    for cond in store.conditions:
+        desc = (cond.description or "").lower()
+        if not any(k in desc for k in _DELTA_KEYWORDS):
+            continue
+        # candidates with 2+ claims at different temporal scopes
+        # AND no resolved cell on this condition yet.
+        for cand in store.candidates:
+            if store.is_eliminated(cand.name):
+                continue
+            if store.cell_status(cand.name, cond.id) != "?":
+                continue
+            scopes = {
+                _claim_year(c.temporal_scope)
+                for c in store.claims
+                if c.candidate.lower() == cand.name.lower()
+                and c.value
+                and _claim_year(c.temporal_scope)
+            }
+            scopes.discard("")
+            if len(scopes) >= 2:
+                pending.setdefault(cond.id, []).append(cand.name)
+    if not pending:
+        return ""
+    parts = []
+    for cid, cands in pending.items():
+        names = ", ".join(cands[:5])
+        extra = f" +{len(cands) - 5}" if len(cands) > 5 else ""
+        parts.append(f"{cid}: {names}{extra}")
+    return (
+        "; ".join(parts)
+        + " (run python_exec to compute deltas from claims, print "
+          "INFER/ELIMINATE — don't do arithmetic in your head)"
+    )
+
+
 def project(store: SemanticStore) -> str:
     """Render the store as a compact working-memory block.
 
@@ -927,6 +979,9 @@ def project(store: SemanticStore) -> str:
                 for sc in store.shortcuts[:5]
             )
         )
+    deltas_pending = _detect_pending_deltas(store)
+    if deltas_pending:
+        headline_bits.append("DELTAS PENDING: " + deltas_pending)
     if headline_bits:
         sections.append("\n".join(headline_bits))
 

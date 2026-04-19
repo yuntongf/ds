@@ -28,9 +28,9 @@ flat-history behavior so sub-agents (delegate) keep working unchanged.
 from __future__ import annotations
 
 import json
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from ds.agents.sundae.core import execution_engine
 from ds.agents.sundae.core.cost import CostTracker
 from ds.agents.sundae.core.eventbus import Event, bus
 from ds.agents.sundae.core.store import (
@@ -219,8 +219,13 @@ def agentic_loop(
             final_text = strip_directives(content) if store is not None else content
             return final_text
 
-        # ── Execute tool calls in parallel ──────────────────────────
+        # ── Parse + run tool calls via the execution engine ─────────
+        # The engine inspects the LLM's batch of tool calls, applies
+        # rewrite rules (dedupe, SHORTCUT-coalesce), and dispatches
+        # the optimized plan. Each original tool_call_id still gets
+        # its own ToolResult — the LLM contract is preserved.
         parsed_calls: list[tuple[dict, str, dict]] = []
+        engine_calls: list[execution_engine.ParsedCall] = []
         for tc in tool_calls:
             fn_name = tc.get("function", {}).get("name", "")
             raw_args = tc.get("function", {}).get("arguments", "") or "{}"
@@ -235,18 +240,34 @@ def agentic_loop(
                     )
                 )
             parsed_calls.append((tc, fn_name, args))
+            engine_calls.append(
+                execution_engine.ParsedCall(
+                    tool_call_id=tc.get("id"),
+                    tool_name=fn_name,
+                    args=args,
+                )
+            )
             bus.emit(Event("tool.call", {"caller": caller, "tool": fn_name, "args": args}))
 
-        def _run_one(fn_name: str, args: dict):
-            return registry.execute(fn_name, **tool_extras, **args)
+        plan = execution_engine.optimize(
+            engine_calls, store=store, sandbox=tool_extras.get("_sandbox")
+        )
+        # Always emit so the trace records what the engine considered,
+        # not just when it found something to coalesce. Lets a reader
+        # confirm "engine looked, nothing to do" vs "engine never ran".
+        bus.emit(Event("execution.plan", {"caller": caller, **plan.summary()}))
 
-        workers = min(max_parallel_tools, max(1, len(parsed_calls)))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_run_one, n, a) for (_, n, a) in parsed_calls]
-            results = [f.result() for f in futures]
+        results_by_id = execution_engine.execute(
+            plan,
+            registry=registry,
+            tool_extras=tool_extras,
+            sandbox=tool_extras.get("_sandbox"),
+            max_parallel=max_parallel_tools,
+        )
 
         tool_msgs: list[dict] = []
-        for (tc, fn_name, _), result in zip(parsed_calls, results):
+        for (tc, fn_name, _) in parsed_calls:
+            result = results_by_id[tc.get("id")]
             bus.emit(
                 Event(
                     "tool.result",

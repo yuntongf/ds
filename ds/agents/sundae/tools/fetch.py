@@ -78,12 +78,6 @@ _NOT_FOUND_COUNT: dict[str, list[str]] = {}  # url → [questions tried]
 _NOT_FOUND_LOCK = threading.Lock()
 _NOT_FOUND_THRESHOLD = 2
 
-# Per-shortcut hint counter. After N individual fetches against URLs
-# matching the same store SHORTCUT, the next fetch returns a soft hint
-# steering the agent toward batch. The auto-extract path already runs
-# the deterministic extractor; this just nudges discoverability.
-_SHORTCUT_FETCH_COUNT: dict[str, int] = {}  # shortcut.pattern → count
-_SHORTCUT_HINT_THRESHOLD = 3
 
 
 @tool(
@@ -150,16 +144,16 @@ def fetch(
         if sc and sc.extraction_code:
             extracted = _shortcut_extract(url, sc, _sandbox)
             if extracted is not None:
-                hint = _shortcut_batch_hint(sc)
-                payload = (
-                    json.dumps(extracted, default=str) + (f"\n\n{hint}" if hint else "")
-                )
                 bus.emit(
                     Event(
                         "fetch.shortcut_extract",
                         {"url": url, "pattern": sc.pattern, "yields": list(extracted.keys())},
                     )
                 )
+                payload = json.dumps(extracted, default=str)
+                hint = _batch_opportunity_hint(store, sc, url, question)
+                if hint:
+                    payload = payload + "\n\n" + hint
                 return _cache_put(cache_key, payload)
 
     # ── Pre-flight: HEAD for size + content-type ───────────────────
@@ -496,9 +490,11 @@ def _shortcut_extract(url: str, shortcut: Any, sandbox: Any) -> dict | None:
     """Run the shortcut's extraction code on a fresh download of ``url``.
 
     Returns the extracted dict on success, or None to let the normal
-    fetch routing take over. Bumps the per-shortcut hit counter so the
-    batch-hint can fire after a few individual matches.
-    """
+    fetch routing take over. The execution engine handles the
+    *parallel-batched* case (N matching fetches in one round become
+    one download+extractor run); this path covers truly singleton
+    fetches and the per-call fallback the engine uses on partial
+    coalescing failures."""
     from ds.agents.sundae.tools.batch_ask import _download_one, _run_extractor_one
 
     path = _download_one(url, sandbox)
@@ -507,30 +503,92 @@ def _shortcut_extract(url: str, shortcut: Any, sandbox: Any) -> dict | None:
     extracted = _run_extractor_one(path, shortcut.extraction_code, sandbox)
     if not isinstance(extracted, dict) or not extracted:
         return None
-    # Track that this shortcut handled an individual fetch.
-    with _NOT_FOUND_LOCK:  # reuse the lock; rare contention
-        _SHORTCUT_FETCH_COUNT[shortcut.pattern] = (
-            _SHORTCUT_FETCH_COUNT.get(shortcut.pattern, 0) + 1
-        )
     return extracted
 
 
-def _shortcut_batch_hint(shortcut: Any) -> str:
-    """Once N individual fetches have hit the same shortcut, append a
-    one-line hint suggesting batch. Empty string when below threshold
-    or after the hint has fired (we only want to nag once)."""
-    with _NOT_FOUND_LOCK:
-        count = _SHORTCUT_FETCH_COUNT.get(shortcut.pattern, 0)
-    if count < _SHORTCUT_HINT_THRESHOLD:
+# Per-process tracking: don't re-emit the batch hint for the same
+# shortcut+question once the agent has been told. Resets per turn via
+# reset_cache().
+_BATCH_HINT_SENT: set[tuple[str, str]] = set()
+
+
+def _batch_opportunity_hint(
+    store: Any, shortcut: Any, just_processed_url: str, question: str
+) -> str:
+    """Cross-round nudge: when an individual fetch hits a SHORTCUT and
+    WORKING MEMORY shows other candidates with open cells the same
+    shortcut could fill, return a `[batch_now]` hint with the concrete
+    `batch(...)` invocation pre-filled. Fires once per (pattern, hint
+    bucket) per turn — we don't nag forever."""
+    if not shortcut.extraction_code or not shortcut.pattern:
         return ""
-    if count > _SHORTCUT_HINT_THRESHOLD:
-        return ""  # already hinted last call
+    # Need a callable {c}-templated pattern to derive URLs for the hint.
+    if "{c}" not in shortcut.pattern:
+        return ""
+
+    open_cands = sorted({
+        q.candidate
+        for q in store.open_questions
+        if q.status == "open" and q.candidate
+    })
+    if len(open_cands) < 2:
+        return ""
+
+    # Candidate names already covered by this shortcut (this URL +
+    # anything in verified_on) — exclude them from the suggestion.
+    already = set(shortcut.verified_on or [])
+    for cand in open_cands:
+        try:
+            if shortcut.pattern.format(c=cand) == just_processed_url:
+                already.add(cand)
+        except (KeyError, IndexError):
+            pass
+
+    pending = [c for c in open_cands if c not in already]
+    if len(pending) < 2:
+        return ""
+
+    # Nag once per shortcut per turn. The pending set changes round
+    # over round (newly-extracted candidates drop out), but the agent
+    # only needs the suggestion the first time.
+    bucket = (shortcut.pattern, "")
+    with _NOT_FOUND_LOCK:
+        if bucket in _BATCH_HINT_SENT:
+            return ""
+        _BATCH_HINT_SENT.add(bucket)
+
+    urls_map = {c: shortcut.pattern.format(c=c) for c in pending}
+    urls_repr = ",\n      ".join(
+        f"{c!r}: {u!r}" for c, u in list(urls_map.items())[:8]
+    )
+    if len(pending) > 8:
+        urls_repr += f",\n      # +{len(pending) - 8} more"
+    q_repr = repr(question or "<your question>")
+    yields_str = ", ".join(shortcut.yields) if shortcut.yields else "the data"
+
+    bus.emit(
+        Event(
+            "fetch.batch_opportunity",
+            {
+                "pattern": shortcut.pattern,
+                "pending": pending[:20],
+                "n_pending": len(pending),
+            },
+        )
+    )
+
     return (
-        f"[hint] You've hit shortcut '{shortcut.pattern}' "
-        f"{count} times via individual fetch. Subsequent batches on "
-        f"this shape should use `batch(candidates=..., urls={{...}})` "
-        f"to extract many in one call (still zero LLM cost, but one "
-        f"tool round instead of N)."
+        f"[batch_now] WORKING MEMORY shows {len(pending)} more candidate(s) "
+        f"with open cells that this SHORTCUT can fill ({yields_str}). "
+        f"Don't keep stacking individual fetch calls — each is a "
+        f"main-loop turn. Switch to one batch:\n\n"
+        f"  batch(\n"
+        f"    candidates={pending[:8]!r}{f' + ...' if len(pending) > 8 else ''},\n"
+        f"    question={q_repr},\n"
+        f"    urls={{\n      {urls_repr}\n    }},\n"
+        f"  )\n\n"
+        f"Same zero-LLM-cost extraction per file, but ONE main-loop "
+        f"turn instead of {len(pending)}."
     )
 
 
@@ -607,4 +665,4 @@ def reset_cache() -> None:
         _RESULT_CACHE.clear()
     with _NOT_FOUND_LOCK:
         _NOT_FOUND_COUNT.clear()
-        _SHORTCUT_FETCH_COUNT.clear()
+        _BATCH_HINT_SENT.clear()

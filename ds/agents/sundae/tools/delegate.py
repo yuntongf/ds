@@ -41,6 +41,7 @@ def delegate(
     _state: Any = None,
     _sandbox: Any = None,
     _model: str = "",
+    _subagent_model: str = "",
     _cost_tracker: Any = None,
 ) -> str:
     """task: Detailed task description for the sub-agent
@@ -149,14 +150,26 @@ def delegate(
         {"role": "user", "content": task},
     ]
 
-    bus.emit(Event("sub.dispatch", {"sub_id": sub_id, "role": role, "tools": tools}))
+    # The sub-agent's planning loop is itself sub-LLM work — run it on
+    # the configured sub-agent model when one is set.
+    sub_loop_model = _subagent_model or _model or "auto"
+    bus.emit(
+        Event(
+            "sub.dispatch",
+            {"sub_id": sub_id, "role": role, "tools": tools, "model": sub_loop_model},
+        )
+    )
 
     extras = {
         "_state": _state,
         "_sandbox": _sandbox,
         "_router": _router,
         "_registry": _registry,
-        "_model": _model,
+        # Sub-agents see the sub-agent model as both their planner
+        # (`_model`) and their own sub-LLM override; nested calls keep
+        # using the same cheaper model.
+        "_model": sub_loop_model,
+        "_subagent_model": _subagent_model,
         "_cost_tracker": _cost_tracker,
     }
 
@@ -168,7 +181,7 @@ def delegate(
             tool_schemas=schemas,
             tool_extras=extras,
             max_rounds=max_rounds,
-            model=_model or "auto",
+            model=sub_loop_model,
             caller=sub_id,
             cost_tracker=_cost_tracker,
         )

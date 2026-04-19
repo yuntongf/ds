@@ -187,6 +187,48 @@ class StderrSink(Sink):
             type_str = ", ".join(f"{k}+{v}" for k, v in types.items())
             return f"{ts_col}  {self._c(_MAGENTA, f'@  absorb {n}  ({type_str})')}"
 
+        if cat == "execution.plan":
+            calls = int(d.get("calls", 0) or 0)
+            execs = int(d.get("executions", 0) or 0)
+            saved = int(d.get("calls_saved", 0) or 0)
+            cgroups = int(d.get("coalesced_groups", 0) or 0)
+            dgroups = int(d.get("deduped_groups", 0) or 0)
+            if saved > 0:
+                # An optimization actually fired — make it loud.
+                body = (
+                    f"~  exec  {calls} calls -> {execs} runs  "
+                    f"(saved {saved}; coalesce={cgroups} dedupe={dgroups})"
+                )
+                return f"{ts_col}  {self._c(_BOLD + _CYAN, body)}"
+            # Engine ran, nothing to do — keep the trace honest, dim it.
+            body = f"~  exec  {calls} calls -> {execs} runs  (no opt)"
+            return f"{ts_col}  {self._c(_DIM, body)}"
+
+        if cat == "execution.coalesce_fetch":
+            pat = d.get("pattern", "")
+            n = int(d.get("n_calls", 0) or 0)
+            body = f"~  coalesce {n} fetch -> 1 batch  pat={self._clip(pat, 80)}"
+            return f"{ts_col}  {self._c(_BOLD + _CYAN, body)}"
+
+        if cat == "execution.coalesce_result":
+            pat = d.get("pattern", "")
+            n = int(d.get("n_calls", 0) or 0)
+            ok = int(d.get("via_extractor", 0) or 0)
+            fb = int(d.get("via_fallback", 0) or 0)
+            body = (
+                f"~  coalesce done  {ok}/{n} via extractor"
+                + (f", {fb} fallback" if fb else "")
+                + f"  pat={self._clip(pat, 60)}"
+            )
+            color = _CYAN if fb == 0 else _YELLOW
+            return f"{ts_col}  {self._c(color, body)}"
+
+        if cat == "execution.dedupe":
+            tn = d.get("tool_name", "?")
+            n = int(d.get("n_dupes", 0) or 0)
+            body = f"~  dedupe  {tn} x{n + 1} -> 1"
+            return f"{ts_col}  {self._c(_BOLD + _CYAN, body)}"
+
         # Fallback: compact generic
         return f"{ts_col}  {self._c(_DIM, cat)} {self._c(_DIM, self._fmt_generic(d))}"
 

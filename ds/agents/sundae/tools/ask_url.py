@@ -56,6 +56,7 @@ def ask_url(
     max_fetch_chars: int = _DEFAULT_FETCH_CHARS,
     _router: Any = None,
     _model: str = "",
+    _subagent_model: str = "",
     _cost_tracker: Any = None,
 ) -> str:
     """url: Absolute URL (http/https) to read
@@ -114,7 +115,10 @@ def ask_url(
         f"DOCUMENT (truncated at {len(body)} chars):\n\n{body}"
     )
 
-    model_id = _model or "auto"
+    # Prefer the sub-agent model when one is configured; this is
+    # exactly the kind of single-page Q&A call the sub-agent override
+    # is meant for.
+    model_id = _subagent_model or _model or "auto"
     try:
         resp = _router.completion(
             model=model_id,
