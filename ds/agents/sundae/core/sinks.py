@@ -56,6 +56,11 @@ class StderrSink(Sink):
     _BODY_LINE_MAX = 180
     _BODY_TOTAL_MAX = 800
 
+    # Tools whose result body is pure boilerplate for a human reader —
+    # the headline ("N results") already carries the useful signal, and
+    # the JSON payload just clogs the trace. Suppressed in both sinks.
+    _SUPPRESS_BODY_TOOLS = frozenset({"search"})
+
     def __init__(self, *, color: bool | None = None) -> None:
         if color is None:
             color = sys.stderr.isatty()
@@ -103,8 +108,7 @@ class StderrSink(Sink):
         if cat == "thinking":
             # New question — reset the tool counter.
             self._reset_tool_n()
-            q = self._clip(d.get("question", ""), 140)
-            return f"{ts_col}  {self._c(_BOLD, 'Q:')} {self._c(_WHITE, q)}"
+            return self._render_question(d, ts_col)
 
         if cat == "llm.thought":
             return self._render_thought(d, ts_col)
@@ -232,6 +236,13 @@ class StderrSink(Sink):
         # Fallback: compact generic
         return f"{ts_col}  {self._c(_DIM, cat)} {self._c(_DIM, self._fmt_generic(d))}"
 
+    # ── Question renderer (overridden in TextFileSink) ─────────────
+
+    def _render_question(self, d: dict, ts_col: str) -> str:
+        """One-line question on stderr — clipped to fit the terminal."""
+        q = self._clip(d.get("question", ""), 140)
+        return f"{ts_col}  {self._c(_BOLD, 'Q:')} {self._c(_WHITE, q)}"
+
     # ── Projection renderers (overridden in TextFileSink) ──────────
 
     def _render_projection(self, d: dict, ts_col: str) -> str | None:
@@ -284,6 +295,8 @@ class StderrSink(Sink):
         icon = "ok" if ok else "FAIL"
         output = d.get("output", "") or ""
         summary, body = self._summarize_result(output, ok)
+        if ok and tool in self._SUPPRESS_BODY_TOOLS:
+            body = []
         color = _GREEN if ok else _RED
 
         ts_width = 12
@@ -544,6 +557,26 @@ class TextFileSink(StderrSink):
             self._file.close()
         except Exception:  # noqa: BLE001
             pass
+
+    # ── Full-question dump ─────────────────────────────────────────
+
+    def _render_question(self, d: dict, ts_col: str) -> str:
+        """Dump the full question verbatim across lines on disk."""
+        text = str(d.get("question", ""))
+        if not text.strip():
+            return ""
+        lines = text.splitlines() or [text]
+        while lines and not lines[-1].strip():
+            lines.pop()
+
+        ts_width = 12
+        indent_first = "  "
+        indent_cont = " " * (ts_width + len(indent_first) + 3)
+
+        out = [f"{ts_col}{indent_first}Q: {lines[0]}"]
+        for line in lines[1:]:
+            out.append(f"{indent_cont}{line}")
+        return "\n".join(out)
 
     # ── Verbose projection dump ────────────────────────────────────
 
