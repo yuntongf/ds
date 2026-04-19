@@ -7,13 +7,17 @@ registry).
 
 Intentionally minimal: the agent uses the sandbox (files + extractors
 + extractions) for evidence, not an in-context document collection.
-The state holds only what's cheap to carry — the question string for
-tracing and a keyed scratchpad for the ``scratchpad`` tool.
+The state holds the question, a keyed scratchpad, and a
+:class:`SemanticStore` — the structured working memory that the loop
+projects into each LLM turn instead of accumulating raw conversation
+history.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+
+from ds.agents.sundae.core.store import SemanticStore
 
 
 @dataclass
@@ -21,3 +25,4 @@ class SundaeState:
     question: str = ""
     scratchpad: dict[str, str] = field(default_factory=dict)
     trace: list[dict] = field(default_factory=list)
+    store: SemanticStore = field(default_factory=SemanticStore)

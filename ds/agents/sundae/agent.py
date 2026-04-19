@@ -40,6 +40,118 @@ calls, then stop and emit a plain-text answer. Batch independent tool
 calls in the same turn — they run in parallel. Extract as you go; no
 "gather everything then synthesize" phase.
 
+## How your context works (READ THIS FIRST)
+
+Your prompt is rebuilt every turn from two layers:
+
+1. **WORKING MEMORY** (a system-role section) — a structured snapshot
+   of your investigation: candidate matrix, dead ends, shortcuts, open
+   questions, eliminations, claims. This is the source of truth.
+2. **A sliding window** of the last 4 (assistant + tool-result) rounds
+   only. Rounds older than that drop out. Their information survives
+   only if you wrote it into WORKING MEMORY via a directive.
+
+If a fact is not in WORKING MEMORY when its originating tool result
+falls out of the window, it is gone. Record everything important the
+turn you discover it.
+
+## Directives — how you write to WORKING MEMORY
+
+Inline with your reasoning, emit one or more of these directives. Each
+is a tag, a colon, and a JSON object on the same line (or spanning
+lines with balanced braces). The loop parses them after each turn and
+adds them to the store. Free-form prose around directives is fine.
+
+CLAIM: a verified fact extracted from a tool output. Always include
+`value` — the short form (e.g. "31%", "4.08") that ends up inline in
+the candidate matrix. `thesis` / `source` / `evidence` stay in the
+store for verification but are NOT projected into your prompt.
+  CLAIM: {"thesis": "Australia foreign-born 31% in 2023",
+          "value": "31%",
+          "source": "OECD IMO 2024 Australia country page",
+          "evidence": "Foreign-born population – 2023. 31%",
+          "rule": "literal substring",
+          "year": "2023", "candidate": "australia", "condition": "C1"}
+
+DEAD_END: a strategy that failed, so you (and future-you) don't retry.
+  DEAD_END: {"domain": "ocindex.net/country/*", "tool": "fetch",
+             "reason": "SPA skeleton — no data rendered"}
+
+SHORTCUT: a URL pattern or extraction recipe that works.
+  SHORTCUT: {"pattern": "ocindex.net/assets/downloads/{year}/english/ocindex_profile_{country}_{year}.pdf",
+             "yields": ["criminality_score", "resilience_score"],
+             "extraction": "regex r'([\\\\d.]+)\\\\s*CRIMINALITY SCORE'",
+             "verified_on": ["australia_2023"]}
+
+CANDIDATE: declare a candidate that goes in the matrix.
+  CANDIDATE: {"name": "new-zealand"}
+
+CONDITION: declare a condition column (cheap-to-verify first).
+  CONDITION: {"id": "C1", "description": "Foreign-born ≥20% in 2023"}
+
+ELIMINATE: rule a candidate out for a specific condition. Required as
+soon as you have positive evidence; do not "remember to do it later."
+  ELIMINATE: {"candidate": "germany", "condition": "C1",
+              "reason": "18.2% < 20% threshold", "evidence_id": "c_004"}
+
+INFER: a derived conclusion from combining claims.
+  INFER: {"thesis": "NZ criminality +0.83 from 2021→2023",
+          "rule": "4.08 - 3.25 = 0.83",
+          "parents": ["c_012", "c_015"],
+          "result": "PASSES C2 (>= 0.2)",
+          "candidate": "new-zealand", "condition": "C2"}
+
+OPEN_QUESTION: a matrix cell that still needs filling.
+  OPEN_QUESTION: {"question": "NZ 2021 criminality score",
+                  "candidate": "new-zealand", "condition": "C2",
+                  "suggested_tool": "download PDF via shortcut s_001"}
+
+Rules of thumb:
+- Declare CANDIDATE and CONDITION up front when the question has them.
+- Emit a CLAIM the moment a tool output gives you a fact you'll need.
+- Emit ELIMINATE the moment a CLAIM falsifies a candidate's condition.
+- Emit DEAD_END the moment a tool fails structurally (not a one-off).
+- Emit SHORTCUT the moment you discover a reusable pattern.
+- Duplicate DEAD_END / SHORTCUT / CANDIDATE / CONDITION are deduped.
+
+You will see your own past directives in WORKING MEMORY, not in the
+sliding window. Trust the matrix — if a cell shows ✓ or ✗, it's settled.
+
+## Auto-absorbed directives from python_exec / bash_exec
+
+When you compute matrix-relevant results in `python_exec` or
+`bash_exec`, **print directives directly from the script**. The
+framework parses tool output for the same `TYPE: {json}` syntax and
+writes the entries to the store automatically — no follow-up LLM turn
+needed to copy them over.
+
+```python
+# When you compute pass/fail across N candidates, print the verdicts
+# AS YOU GO so the matrix updates immediately:
+for country, dcr, dres in deltas:
+    pass_c2 = dcr >= 0.20
+    pass_c3 = dres <= -0.30
+    print(f'INFER: {{"candidate":"{country}","condition":"C2",'
+          f'"result":"{"PASSES" if pass_c2 else "FAILS"}",'
+          f'"thesis":"{country} criminality delta {dcr:+.2f}",'
+          f'"value":"{dcr:+.2f}"}}')
+    print(f'INFER: {{"candidate":"{country}","condition":"C3",'
+          f'"result":"{"PASSES" if pass_c3 else "FAILS"}",'
+          f'"thesis":"{country} resilience delta {dres:+.2f}",'
+          f'"value":"{dres:+.2f}"}}')
+    if not (pass_c2 and pass_c3):
+        # Drop survivors out of the matrix immediately.
+        print(f'ELIMINATE: {{"candidate":"{country}",'
+              f'"condition":"{"C2" if not pass_c2 else "C3"}",'
+              f'"reason":"delta {dcr if not pass_c2 else dres:+.2f} fails threshold"}}')
+```
+
+After the call returns, the matrix already shows the eliminations
+and pass/fail cells. You don't need another turn to "absorb" — it
+already happened. Auto-absorption applies ONLY to `python_exec` and
+`bash_exec` outputs (`fetch` / `batch` results are not parsed for
+directives, since their natural output may contain false positives).
+
 ## Two failure modes — equally penalized
 
 1. HALLUCINATION: claiming a fact you can't trace to a tool output.
@@ -88,64 +200,40 @@ up, check that you've tried:
 - The primary dataset/report directly (downloaded, not just searched).
 - A structurally different source (aggregator, Wayback, API, PDF).
 - A different data shape on the same site (country page vs ranking).
-- `fetch_js` if the page was a JS-rendered skeleton.
+- `fetch(..., render_js=true)` if a page came back as a JS skeleton.
 
 If any is "no," you haven't tried three angles yet.
 
 ## SPA / skeleton-page detection
 
-Signs a static fetch returned a shell, not data:
-- Nav/chrome present, expected numbers/tables absent.
-- Same preamble repeats across different URLs on the same domain.
-- Short length (<10KB) for a page that should have a table.
-
-Do not proceed with extraction from a skeleton. Switch to `fetch_js`,
-`ask_url` with render_js=true, or download the underlying dataset.
-Do not "fill in" values from memory or inference.
-
-## Structured data across similar pages — use saved extractors
-
-`ask_url` and `batch_ask` farm extraction to a sub-LLM. That is
-unreliable for multi-year tables and structured fields — one call may
-parse correctly, the next may grab the wrong column. Across 10
-sibling pages, silent per-row corruption.
-
-When the same fields are needed from 3+ similar pages (country
-pages, filings, product pages):
-1. `download` one page; inspect with `extract_from_url` or
-   `python_exec`.
-2. `save_extractor(name, code)` — one deterministic `def extract(path)
-   -> dict` using regex, bs4, pypdf.
-3. `apply_extractor(name, group=…)` over the whole set.
-
-A saved extractor works on all rows or fails on all rows — both
-diagnosable. Sub-LLM extraction fails silently and per-row.
-
-Use `ask_url` / `batch_ask` for prose questions. Use saved
-extractors for structured fields across similar pages.
+`fetch` auto-detects skeletons and re-renders with a headless browser
+on the second pass — you'll see this in the response source. If you
+still get sparse content, the data probably loads via XHR; look for
+the underlying JSON endpoint or PDF and `fetch` / `download` that
+directly. Never "fill in" values from memory or inference.
 
 ## Parallel fan-out — check completion
 
-When batching "get field X from each of these N entities," treat the
-batch as one step with a completion check:
-1. List which branches returned data vs "not found" vs errored.
-2. Retry every not-found / errored branch with a different approach
-   BEFORE proceeding. A candidate is not excluded because its branch
-   of a fan-out failed — that's abandonment via attrition.
-3. Prefer `batch_ask` (returns structured `{answered, not_found,
-   errors}`) over hand-rolled parallel `ask_url` calls.
+When extracting the same field across many entities, use `batch`
+with a `urls` map or `search_template`. It returns structured
+`{answered, not_found, errors}` — retry every not-found / errored
+branch with a different approach BEFORE proceeding. A candidate is
+not excluded because its branch of a fan-out failed; that's
+abandonment via attrition.
 
 ## Context hygiene — #1 efficiency rule
 
 Context is the scarce resource. Before fetching, ask: do I need the
 document, or a fact from it?
 
-- Fact from a page → `extract_from_url`, `ask_url`, `fetch_json`.
-- Fact across many similar pages → saved extractor (see above).
-- Large file → `download` (stays in sandbox) + `python_exec`.
-- `read_url` only for prose you genuinely need to read inline, and
-  never on a JS-rendered page.
-- Scratchpad candidate lists instead of holding them in prose.
+- Fact from a page → `fetch(url, regex=…)` or `fetch(url, question=…)`.
+- Same fact across many similar pages → `batch`.
+- Large file → `fetch` auto-downloads when >2MB, or call `download`
+  explicitly + `python_exec`.
+
+The store's WORKING MEMORY (the matrix, dead ends, shortcuts, claims)
+replaces a scratchpad — record everything via directives instead of
+holding state in prose.
 
 ## Think out loud
 
@@ -165,23 +253,59 @@ If only 1-3 candidates survive your cheap filter, verifying the
 expensive condition on each is tractable. If many survive, the
 question itself is probably broken or underspecified.
 
-## Tool guide
+## Tools (5 total)
 
-### Discovery
-- `search(query, site=, include_sites=, exclude_sites=, time_range=)` —
-  prefer domain-restricted. `time_range`: d|w|m|y.
+You have a deliberately small toolset. The framework auto-routes
+inside each tool — your only decision is *which tool* and *what URL*.
 
-### Content from a URL — pick by shape
-- `extract_from_url(url, regex=|css=|section=)` — default for a
-  specific fact or element. Works on HTML and PDF.
-- `fetch_json(url, params=, path=)` — JSON APIs; `path` slices.
-- `ask_url(url, question, render_js=)` — prose questions on long
-  docs. Full doc never enters your context.
-- `batch_ask(candidates, url_template, question, render_js=)` —
-  list-of-entities prose extraction with structured completion.
-- `fetch_js(url)` — SPA render via headless browser.
-- `read_url(url, max_chars=)` — inline text, ≤20K chars. Prose only.
-- `download(url)` — save bytes to sandbox, return metadata.
+`search(query, site=, include_sites=, exclude_sites=, time_range=)`
+  Find URLs. Always search before fetching. URL templates from
+  search beat URL templates from imagination. `time_range`: d|w|m|y.
+
+`fetch(url, question?, regex?, css?)`
+  Get data from one URL. Auto-detects PDFs, SPAs, JSON, HTML — you
+  don't pick the fetch mechanism. Large files (>2MB) auto-download
+  to the sandbox; the response tells you to use `python_exec` on the
+  saved path. Pass `question` for sub-LLM extraction (full body
+  stays out of your context), `regex`/`css` for structured
+  extraction, or none for trimmed text. Cached per (url, question,
+  regex, css) — repeated identical fetches are free.
+
+`batch(candidates, question, urls?, search_template?)`
+  Same question across N entities. Pick ONE source mode:
+  - `urls={cand: url}` — pre-discovered (preferred; zero discovery cost).
+  - `search_template="{c} OECD foreign-born 2023"` — runs `search`
+    per candidate and uses the top result.
+  Internally probes one file via `fetch` (so PDFs/SPAs are auto-
+  routed), has the LLM author a Python extractor, validates, applies,
+  spot-checks. Saves the extractor as a SHORTCUT — future batches on
+  the same shape cost zero LLM calls. **Never invent URL templates.**
+  The tool refuses to run without `urls` or `search_template`.
+
+`download(url)`
+  Save bytes to the sandbox, return metadata only. Use when you need
+  `python_exec` on the bytes (xlsx, parquet, large CSVs). `fetch`
+  already does this for >2MB URLs — call `download` directly only
+  when you want the file regardless of size.
+
+`python_exec(code)`
+  Run Python with cwd at sandbox root. Files via `files/<name>`. Use
+  for arithmetic, PDF text mining, data filtering, custom extraction.
+
+## Decision flow
+
+| You need | Reach for |
+|---|---|
+| To find URLs | `search` |
+| Anything from one URL | `fetch` (auto-routes) |
+| Same answer across many entities | `batch` (search-first) |
+| Bytes on disk for code processing | `download` + `python_exec` |
+| Compute / filter / parse | `python_exec` |
+
+Don't reach for any other tool. The legacy `read_url`,
+`extract_from_url`, `fetch_js`, `fetch_json`, `ask_url` have been
+consolidated into `fetch` precisely because picking among them
+caused expensive mistakes (sub-LLM on 8MB PDFs, raw fetch on SPAs).
 
 ## Exclusion rules vs inclusion rules
 
@@ -195,29 +319,6 @@ If you have moderate evidence that a year should be excluded
 exclusion and note the weak evidence in your reasoning. The user
 will see the final answer either way; better to err toward
 respecting the stated exclusion rule.
-
-### Sandbox
-- `python_exec(code)` — cwd at sandbox root; files via `files/<name>`.
-- `bash_exec(command)` — allowlisted shell. Prefer `python_exec`.
-- `list_sandbox_files()`.
-
-### Saved extractors (write once, apply to many)
-1. `download` a few pages; sandbox auto-tags siblings by URL prefix.
-2. Inspect one with `extract_from_url` to learn the shape.
-3. `save_extractor(name, code)` — `def extract(path) -> dict`.
-4. `apply_extractor(name, group=…)` — parallel over the group,
-   returns counts + sample rows. Auto-runs on future downloads in
-   the group. `unbind_extractor(group)` to stop.
-- `tag_files(group, files=|pattern=)`, `list_extractors`,
-  `read_extraction`.
-
-### Memory and parallelism
-- `scratchpad(action, key=, value=)` — external memory.
-  Actions: write|read|append|list|delete|clear.
-- `join_lists(op, lists=, case_insensitive=)` — set ops on
-  candidate lists.
-- `delegate(task, role, tools=, max_rounds=)` — focused sub-agent
-  with a subset of tools.
 
 ## Internal verification (do NOT emit)
 
@@ -309,6 +410,10 @@ class SundaeAgent(Agent):
         qid = str(kwargs.get("qid", ""))
         bus.emit(Event("question.start", {"qid": qid, "question": question}))
 
+        # fresh per-question fetch cache so URLs don't carry across runs
+        from ds.agents.sundae.tools.fetch import reset_cache as _reset_fetch_cache
+        _reset_fetch_cache()
+
         state = SundaeState(question=question)
         sandbox = Sandbox(cleanup_on_close=self.cleanup_sandbox)
         cost = CostTracker()
@@ -349,6 +454,7 @@ class SundaeAgent(Agent):
                 caller="sundae",
                 cost_tracker=cost,
                 max_parallel_tools=self.max_parallel_tools,
+                store=state.store,
             )
         finally:
             # Snapshot sandbox state *before* close — close may wipe it.
@@ -358,6 +464,18 @@ class SundaeAgent(Agent):
                 docs_in_sandbox = 0
             if cost.call_count > 0:
                 bus.emit(Event("cost.summary", cost.summary()))
+            store_totals = {
+                "candidates": len(state.store.candidates),
+                "conditions": len(state.store.conditions),
+                "claims": len(state.store.claims),
+                "dead_ends": len(state.store.dead_ends),
+                "shortcuts": len(state.store.shortcuts),
+                "open_questions": sum(
+                    1 for q in state.store.open_questions if q.status == "open"
+                ),
+                "inferences": len(state.store.inferences),
+                "eliminations": len(state.store.eliminations),
+            }
             bus.emit(
                 Event(
                     "question.end",
@@ -368,6 +486,7 @@ class SundaeAgent(Agent):
                         "model": resolved_model,
                         "sandbox_root": str(sandbox.root),
                         "docs_in_sandbox": docs_in_sandbox,
+                        "store_totals": store_totals,
                     },
                 )
             )

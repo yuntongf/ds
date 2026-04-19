@@ -175,8 +175,49 @@ class StderrSink(Sink):
             src = d.get("source", "")
             return f"{ts_col}  {self._c(_DIM + _BLUE, f'.> ask_url fetch [{src}] {url}')}"
 
+        if cat == "store.project":
+            return self._render_projection(d, ts_col)
+
+        if cat == "store.project.delta":
+            return self._render_projection_delta(d, ts_col)
+
+        if cat == "store.absorb":
+            n = int(d.get("count", 0) or 0)
+            types = d.get("types") or {}
+            type_str = ", ".join(f"{k}+{v}" for k, v in types.items())
+            return f"{ts_col}  {self._c(_MAGENTA, f'@  absorb {n}  ({type_str})')}"
+
         # Fallback: compact generic
         return f"{ts_col}  {self._c(_DIM, cat)} {self._c(_DIM, self._fmt_generic(d))}"
+
+    # ── Projection renderers (overridden in TextFileSink) ──────────
+
+    def _render_projection(self, d: dict, ts_col: str) -> str | None:
+        """Compact one-liner for stderr — totals only.
+
+        TextFileSink overrides this to dump the full projection text.
+        """
+        round_n = d.get("round", 0)
+        chars = int(d.get("projection_chars", 0) or 0)
+        win_rounds = int(d.get("window_rounds", 0) or 0)
+        win_chars = int(d.get("window_chars", 0) or 0)
+        msgs = int(d.get("prompt_messages", 0) or 0)
+        totals = d.get("totals") or {}
+        # Drop zero buckets to keep the line readable.
+        compact = {k: v for k, v in totals.items() if v}
+        tstr = " ".join(f"{k}={v}" for k, v in compact.items()) or "(empty)"
+        body = (
+            f"^  state r{round_n}  proj={chars}c  "
+            f"win={win_rounds}r/{win_chars}c  msgs={msgs}  | {tstr}"
+        )
+        return f"{ts_col}  {self._c(_DIM + _MAGENTA, body)}"
+
+    def _render_projection_delta(self, d: dict, ts_col: str) -> str | None:
+        """Compact diff summary for stderr."""
+        round_n = d.get("round", 0)
+        added = int(d.get("added_count", 0) or 0)
+        removed = int(d.get("removed_count", 0) or 0)
+        return f"{ts_col}  {self._c(_DIM + _MAGENTA, f'^  delta r{round_n}  +{added} -{removed}')}"
 
     # ── Per-category renderers ─────────────────────────────────────
 
@@ -461,3 +502,37 @@ class TextFileSink(StderrSink):
             self._file.close()
         except Exception:  # noqa: BLE001
             pass
+
+    # ── Verbose projection dump ────────────────────────────────────
+
+    def _render_projection(self, d: dict, ts_col: str) -> str | None:
+        """Dump the full projection text under a one-line header.
+
+        On disk, context space is cheap and the projection is the
+        single most useful artifact for understanding why the LLM
+        decided what it did on a given turn.
+        """
+        header = super()._render_projection(d, ts_col) or ""
+        proj = str(d.get("projection") or "").rstrip()
+        if not proj:
+            return header or None
+        ts_width = 12
+        indent = " " * (ts_width + 2 + 3)
+        body = "\n".join(indent + ln for ln in proj.splitlines())
+        return f"{header}\n{body}"
+
+    def _render_projection_delta(self, d: dict, ts_col: str) -> str | None:
+        """Show the actual added/removed lines on disk."""
+        header = super()._render_projection_delta(d, ts_col) or ""
+        added = d.get("added") or []
+        removed = d.get("removed") or []
+        if not added and not removed:
+            return header or None
+        ts_width = 12
+        indent = " " * (ts_width + 2 + 3)
+        parts: list[str] = [header]
+        for ln in removed:
+            parts.append(f"{indent}- {ln}")
+        for ln in added:
+            parts.append(f"{indent}+ {ln}")
+        return "\n".join(parts)
