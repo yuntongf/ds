@@ -42,12 +42,32 @@ def _quiet_litellm() -> None:
     setup, then override by clearing handlers + clamping levels +
     disabling propagation. Without the import, we'd be mutating
     loggers that get overwritten seconds later.
+
+    Also disables litellm's async success/failure callbacks. Sundae
+    calls ``router.completion(...)`` from worker threads (parallel
+    tool calls + sub-agent loops), and litellm's default
+    ``Logging.async_success_handler`` schedules a coroutine on an
+    ad-hoc event loop in each worker thread. That coroutine is never
+    awaited before the thread exits, producing ``coroutine ... was
+    never awaited`` warnings and — at GC time — the
+    ``_UnixSelectorEventLoop object has no attribute '_ssock'``
+    AttributeError from asyncio's event-loop destructor. Turning the
+    callbacks off at startup stops the coroutine from being scheduled
+    at all. Cost tracking lives on our ``CostTracker``, not litellm's
+    logger, so nothing evidence-critical is lost.
     """
     try:
         import litellm
 
         litellm.suppress_debug_info = True
         litellm.set_verbose = False
+        litellm.success_callback = []
+        litellm.failure_callback = []
+        litellm._async_success_callback = []
+        litellm._async_failure_callback = []
+        litellm.callbacks = []
+        if hasattr(litellm, "turn_off_message_logging"):
+            litellm.turn_off_message_logging = True
     except Exception:  # noqa: BLE001
         pass
 
@@ -57,6 +77,69 @@ def _quiet_litellm() -> None:
         for h in list(logger.handlers):
             logger.removeHandler(h)
         logger.propagate = False
+
+    # Belt-and-suspenders: if a stray coroutine still gets scheduled
+    # somewhere deeper in litellm, suppress the specific GC warning
+    # rather than scrubbing the class.
+    import warnings
+
+    warnings.filterwarnings(
+        "ignore",
+        message=r".*coroutine '.*async_success_handler.*' was never awaited.*",
+    )
+
+    _install_asyncio_shutdown_hook()
+
+
+def _install_asyncio_shutdown_hook() -> None:
+    """Swallow benign asyncio loop teardown errors at process exit.
+
+    Even with litellm's async callbacks disabled, streaming responses
+    spin up per-thread asyncio loops inside ``router.completion(stream=
+    True)``. At interpreter shutdown those loops are GC'd in arbitrary
+    order; the loop's ``_ssock`` / ``_csock`` self-pipe attrs may
+    already have been collected by the time
+    ``BaseEventLoop.__del__`` fires, producing
+    ``AttributeError: '_UnixSelectorEventLoop' object has no attribute
+    '_ssock'``. Hundreds of these per run flood stderr but represent
+    no real problem — there is no work left to flush.
+
+    ``sys.unraisablehook`` is Python's standard mechanism for handling
+    exceptions raised during ``__del__``; we filter that one specific
+    pattern and pass everything else through untouched.
+    """
+    import sys
+
+    try:
+        import asyncio
+    except Exception:  # noqa: BLE001
+        return
+
+    base_event_loop_cls = getattr(
+        getattr(asyncio, "base_events", None), "BaseEventLoop", None
+    )
+
+    orig_hook = sys.unraisablehook
+
+    def _hook(unraisable):
+        exc = getattr(unraisable, "exc_value", None)
+        obj = getattr(unraisable, "object", None)
+        is_loop_del = (
+            base_event_loop_cls is not None
+            and isinstance(obj, base_event_loop_cls)
+        )
+        if (
+            is_loop_del
+            and isinstance(exc, AttributeError)
+            and any(attr in str(exc) for attr in ("_ssock", "_csock", "_selector"))
+        ):
+            return  # benign GC-time noise — drop it.
+        try:
+            orig_hook(unraisable)
+        except Exception:  # noqa: BLE001
+            pass
+
+    sys.unraisablehook = _hook
 
 
 _quiet_litellm()

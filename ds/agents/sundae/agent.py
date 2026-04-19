@@ -51,14 +51,22 @@ class SundaeAgent(Agent):
     # ``<log_dir>/events.log`` (human-readable, no truncation).
     log_dir: Any = None
 
-    # Post-answer verifier. When enabled, a checker LLM reviews the
-    # final answer against the fact graph; on failure, the agent gets
-    # the verifier's feedback as a system turn and runs again, up to
-    # ``max_verify_retries`` times. Each pass (first + retries) runs
-    # with the full ``max_rounds`` budget — no reservation, no cap on
-    # aggregate round usage. A retry that blows its budget still gets
-    # whatever the loop produced, and the outer loop moves on.
+    # Post-answer verifier. Structural checks (fact-graph shape,
+    # excerpt-is-substring, chain-depth) always run when ``verify`` is
+    # True — they're free, deterministic, and catch real hallucinations.
+    #
+    # The LLM-based semantic checker (traceability + answer sanity) is
+    # OPT-IN via ``verify_semantic``. It's off by default because it
+    # tends to over-reject good single-fact answers with matrix-style
+    # reasoning that doesn't fit simpler questions. Flip to True when
+    # the workload is multi-condition questions where the matrix
+    # completeness check earns its cost.
+    #
+    # On failure the verifier builds a concrete feedback message and
+    # runs the agent loop again, up to ``max_verify_retries`` times.
+    # Each pass (first + retries) gets the full ``max_rounds`` budget.
     verify: bool = True
+    verify_semantic: bool = False
     max_verify_retries: int = 5
 
     # Optional search-provider override (else the search tool auto-picks).
@@ -166,6 +174,7 @@ class SundaeAgent(Agent):
                         fact_store=state.fact_store,
                         router=self._router,
                         model=resolved_model,
+                        skip_llm=not self.verify_semantic,
                     )
                     verify_attempts.append(
                         {
@@ -249,6 +258,9 @@ class SundaeAgent(Agent):
                     facts_dir.mkdir(parents=True, exist_ok=True)
                     state.fact_store.persist(facts_dir / f"{safe_qid}.jsonl")
                     _write_facts_log(facts_dir / f"{safe_qid}.log", state.fact_store)
+                    _write_facts_tree(
+                        facts_dir / f"{safe_qid}.tree.txt", state.fact_store
+                    )
 
                     pad_dir = _P(self.log_dir) / "scratchpad"
                     pad_dir.mkdir(parents=True, exist_ok=True)
@@ -360,3 +372,128 @@ def _write_facts_log(path: Any, fact_store: Any) -> None:
                 fp.write(f"  rule:    {src.get('rule', '')}\n")
                 fp.write(f"  from_:   {src.get('from_') or []}\n")
             fp.write("\n")
+
+
+def _write_facts_tree(path: Any, fact_store: Any) -> None:
+    """Dump the fact graph as an ASCII provenance tree.
+
+    For each derivation (``origin=manual``), render the DAG of
+    ancestors with indented ``└─`` branches so the evidentiary chain
+    is readable at a glance. Tool_result "leaves" get a short excerpt.
+    Tool_result facts that are never cited by any derivation are
+    listed at the bottom as "uncited evidence" so nothing is hidden.
+
+    The fact graph is a DAG, not a tree — a fact may have multiple
+    parents, and a parent may be shared across children. Rendering
+    repeats shared parents under each child rather than trying to
+    collapse them; the repetition reads cleaner than cross-references
+    in a text file.
+    """
+    try:
+        facts = fact_store.all()
+    except Exception:  # noqa: BLE001
+        return
+
+    by_id = {f.id: f for f in facts}
+    derivations = [f for f in facts if (f.source or {}).get("type") == "derivation"]
+    tool_results = [f for f in facts if (f.source or {}).get("type") == "tool_result"]
+
+    # Which tool_result facts are cited somewhere in a derivation's
+    # transitive ancestry? The rest are "uncited evidence."
+    cited: set[str] = set()
+
+    def _walk_ancestors(fid: str, seen: set[str]) -> None:
+        if fid in seen or fid not in by_id:
+            return
+        seen.add(fid)
+        f = by_id[fid]
+        src = f.source or {}
+        if src.get("type") == "tool_result":
+            cited.add(fid)
+            return
+        for p in src.get("from_") or []:
+            _walk_ancestors(str(p), seen)
+
+    for d in derivations:
+        _walk_ancestors(d.id, set())
+
+    def _render_node(
+        fid: str,
+        out: list,
+        prefix: str,
+        is_last: bool,
+        seen: set[str],
+    ) -> None:
+        """Render one fact node and recurse into its parents."""
+        f = by_id.get(fid)
+        connector = "└─ " if is_last else "├─ "
+        if f is None:
+            out.append(f"{prefix}{connector}[{fid}] <missing>")
+            return
+        if fid in seen:
+            out.append(f"{prefix}{connector}[{fid}] (cycle — already shown above)")
+            return
+        seen = seen | {fid}
+
+        src = f.source or {}
+        stype = src.get("type", "?")
+        claim = (f.claim or "").replace("\n", " ")
+        if len(claim) > 160:
+            claim = claim[:159] + "…"
+
+        if stype == "tool_result":
+            tool = src.get("tool", "?")
+            excerpt = (src.get("excerpt") or "").replace("\n", " ")
+            if len(excerpt) > 120:
+                excerpt = excerpt[:119] + "…"
+            out.append(f"{prefix}{connector}[{fid}] tool_result  {tool}  — {claim}")
+            if excerpt:
+                child_prefix = prefix + ("   " if is_last else "│  ")
+                out.append(f"{child_prefix}excerpt: {excerpt}")
+            return
+
+        rule = (src.get("rule") or "").replace("\n", " ")
+        if len(rule) > 140:
+            rule = rule[:139] + "…"
+        parents = list(src.get("from_") or [])
+        out.append(f"{prefix}{connector}[{fid}] derivation  — {claim}")
+        child_prefix = prefix + ("   " if is_last else "│  ")
+        if rule:
+            out.append(f"{child_prefix}rule: {rule}")
+        for i, p in enumerate(parents):
+            _render_node(str(p), out, child_prefix, i == len(parents) - 1, seen)
+
+    with open(path, "w") as fp:
+        header = (
+            f"# Fact provenance tree\n"
+            f"# {len(tool_results)} tool_result facts, {len(derivations)} "
+            f"derivations, {len(facts)} total\n\n"
+        )
+        fp.write(header)
+
+        if not derivations:
+            fp.write(
+                "(no derivations were recorded — the agent cited tool outputs "
+                "directly. All tool_result facts listed below.)\n\n"
+            )
+
+        for d in derivations:
+            lines: list[str] = []
+            _render_node(d.id, lines, "", True, set())
+            fp.write("\n".join(lines))
+            fp.write("\n\n")
+
+        uncited = [t for t in tool_results if t.id not in cited]
+        if uncited:
+            fp.write("# Uncited tool_result facts\n")
+            fp.write(
+                "# (captured by the auto-fact layer but never referenced by "
+                "a derivation — raw evidence the agent didn't build on)\n\n"
+            )
+            for t in uncited:
+                src = t.source or {}
+                tool = src.get("tool", "?")
+                claim = (t.claim or "").replace("\n", " ")
+                if len(claim) > 160:
+                    claim = claim[:159] + "…"
+                fp.write(f"[{t.id}] {tool} — {claim}\n")

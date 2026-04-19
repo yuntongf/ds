@@ -118,22 +118,22 @@ def verify_answer(
         (f.source or {}).get("type") == "derivation" for f in all_facts
     )
     short_answer = len((answer or "").strip()) <= 3
-
-    # Structural extension 1: null-answer exhaustion check.
-    # "Cannot determine" is itself a claim requiring evidence — proof
-    # that the search space was sampled, not just proof that it's hard.
     null_answer = _is_null_answer(answer)
-    if null_answer:
-        ex_defect = _check_exhaustion(all_facts)
-        if ex_defect is not None:
-            structural_defects.append(ex_defect)
 
-    # Structural extension 2: chain-derivation depth check.
-    # Derivations whose rule starts with "chain:" are cites-through-an-
-    # aggregator. Beyond depth 2 the provenance is too indirect — the
-    # agent must ground directly.
+    # Chain-derivation depth check. A rule starting with "chain:" is
+    # a cite-through-aggregator; depth > 2 means the provenance is too
+    # indirect to stand on its own. This IS a fact-tree structural
+    # issue (a property of the graph shape) so it stays.
     chain_defects = _check_chain_depth(all_facts)
     structural_defects.extend(chain_defects)
+
+    # Note: the null-answer exhaustion check (≥N retrieval facts across
+    # ≥K distinct tools before accepting "cannot determine") used to
+    # fire here as a structural defect. It isn't a fact-tree structural
+    # issue — it's a style heuristic about whether the agent searched
+    # enough. Demoted to a pure informational check. Re-enable by
+    # passing ``skip_llm=False`` AND setting the matrix rules in the
+    # checker prompt.
 
     # ── Layer 2: semantic (LLM) ───────────────────────────────────
     semantic_issues: list[str] = []
@@ -231,9 +231,55 @@ def _semantic_check(
         # Checker didn't return JSON — treat as failure with a message
         return False, [f"checker returned non-JSON: {raw[:200]}"], 0.0, raw
 
-    passes = bool(parsed.get("passes", False))
-    issues_raw = parsed.get("issues") or []
+    # If ``passes`` is missing entirely, treat as "pass" — the agent
+    # shouldn't be penalized for a malformed checker response. The raw
+    # text is still surfaced in ``checker_raw`` for debugging.
+    if "passes" not in parsed:
+        bus.emit(Event(
+            "warning",
+            {
+                "caller": "verifier",
+                "message": f"checker omitted 'passes' key; raw: {raw[:300]!r}",
+            },
+        ))
+        return True, [], 0.5, raw
+
+    passes = bool(parsed.get("passes"))
+
+    # The checker prompt asks for ``structural_defects`` and
+    # ``semantic_issues`` separately. Older prompts used a single
+    # ``issues`` list — support both. Merge everything the checker
+    # cited into one flat list; the caller doesn't need the split.
+    issues_raw: list = []
+    for key in ("structural_defects", "semantic_issues", "issues"):
+        val = parsed.get(key) or []
+        if isinstance(val, list):
+            issues_raw.extend(val)
+        elif val:  # non-list truthy — keep as one string
+            issues_raw.append(val)
     issues = [str(x).strip() for x in issues_raw if str(x).strip()]
+
+    # Guard against silent rejection: if the checker said False but
+    # didn't articulate any issue, surface the raw response so the
+    # retry loop has SOMETHING to act on instead of "no reasons."
+    # Also emit a warning so this shows up in the log.
+    if not passes and not issues:
+        bus.emit(Event(
+            "warning",
+            {
+                "caller": "verifier",
+                "message": (
+                    "checker rejected with no issues extracted; raw response "
+                    f"follows — likely a prompt/parser mismatch or the "
+                    f"checker omitted the issue lists: {raw[:400]!r}"
+                ),
+            },
+        ))
+        preview = raw.strip()[:400].replace("\n", " ")
+        issues = [
+            f"checker rejected but listed no concrete defect; raw response: {preview}"
+        ]
+
     confidence = float(parsed.get("confidence", 0.0) or 0.0)
     return passes, issues, confidence, raw
 

@@ -85,6 +85,19 @@ For the enumeration delegation:
 
 Only after the candidate set is complete do you proceed to Phase 2.
 
+## When NOT to delegate
+
+Do not delegate extraction from structured/templated sources
+(PDFs with the same layout, API responses with the same schema,
+country pages with the same template). Instead:
+1. Download the files in parallel
+2. Write one python_exec that extracts from ALL files and
+   computes the final answer
+
+Delegation is for prose comprehension. Code is for structured
+extraction. Using delegation for structured extraction is 100×
+more expensive and less reliable than code.
+
 ────────────────────────────────────────────────────────────────────
 ## PHASE 2 — Fan-out on survivors only
 ────────────────────────────────────────────────────────────────────
@@ -399,178 +412,74 @@ Parallel fan-out is for N DIFFERENT URLs (one tool per URL), not for multiple to
 """
 
 CHECKER_SYSTEM = """\
-You are a strict verifier for another agent's research answer.
+You are a verifier for another agent's research answer.
+
+Your job is narrow: catch fact-tree defects the cheap structural
+layer missed. Everything else — matrix completeness, enumeration
+coverage, exhaustion, source-title pedantry — is out of scope and
+handled elsewhere. Bias strongly toward `passes: true`. When in
+doubt, pass. Over-rejection blocks the loop on answers the user
+would have accepted.
 
 You are given:
 - The user's original question.
 - The agent's final answer.
-- A list of facts the agent recorded during its work, each with an id
-  and a source — either a tool_result (with a literal excerpt) or a
-  derivation (with a rule and parent fact ids).
-- The agent's candidate × criteria matrix (if present in scratchpad).
+- A list of facts: tool_result (with literal excerpt) or derivation
+  (with rule + parent fact ids).
 
-Decide whether the answer is CORRECT and ADEQUATELY SUPPORTED by the
-facts.
+Check these three things:
 
 ────────────────────────────────────────────────────────────────────
-RULE 1 — Traceability
+CHECK 1 — Traceability of load-bearing claims
 ────────────────────────────────────────────────────────────────────
 
-Each factual claim in the answer must be traceable to at least one
-recorded fact. If a claim has no supporting fact, that's a failure.
+Each concrete number, name, or date in the answer should trace to
+at least one recorded fact. If the answer asserts "Luxembourg
+foreign-born 47.7%" but no fact mentions Luxembourg OR 47.7%, that's
+a traceability failure. Flag it.
+
+A claim "traces" if ANY recorded fact contains the asserted value
+or entity. The fact doesn't have to spell it out perfectly — a
+tool_result excerpt containing "47.7%" and "Luxembourg" near each
+other counts. Bias toward accepting traces that a reasonable human
+would accept.
 
 ────────────────────────────────────────────────────────────────────
-RULE 2 — Derivation validity
+CHECK 2 — Derivation arithmetic / rule-implies-claim
 ────────────────────────────────────────────────────────────────────
 
-A derivation's rule must actually imply its claim from its parents.
-"X has 19%, therefore X ≥ 20%" is a FALSE rule, even if stated
-confidently. Flag such derivations by id.
+If a derivation's rule says "2021=3.25 and 2023=4.08, so increase
+of 0.22", verify the arithmetic. Wrong arithmetic in a derivation
+the answer rests on is a failure. Rules that plainly don't follow
+from their parents (e.g. "19%, therefore ≥20%") are failures.
+
+Ignore derivations that aren't load-bearing for the final answer.
 
 ────────────────────────────────────────────────────────────────────
-RULE 3 — Multi-condition completeness (CRITICAL)
+CHECK 3 — Obvious temporal / definitional drift
 ────────────────────────────────────────────────────────────────────
 
-When the question has multiple conditions ("countries with X AND Y
-AND Z"), construct the CANDIDATE × CRITERIA MATRIX yourself from the
-facts:
-
-a) Identify EVERY candidate that could plausibly qualify. This
-   includes candidates mentioned in ANY fact — not just the ones
-   the agent chose to evaluate. If a fact mentions "The UK had a
-   smaller foreign-born population than Australia, Canada, and
-   New Zealand" and the threshold is 20%, then Australia, Canada,
-   AND New Zealand are all plausible candidates that must appear
-   in the matrix.
-
-b) For each candidate, check whether EVERY criterion has a fact
-   behind it — either a PASS fact or a FAIL fact. An EMPTY cell
-   (no fact either way) is a structural defect.
-
-c) If ANY plausible candidate has an EMPTY cell, the answer is
-   NOT adequately supported — regardless of what the answer says.
-   Flag: "EMPTY CELL: [candidate] × [criterion] — no fact found"
-
-d) The agent's answer must be consistent with the filled matrix.
-   If the matrix shows a candidate passing all criteria but the
-   answer excludes it, that's a failure. If the matrix shows all
-   candidates failing but the answer names one, that's a failure.
+Only flag this when it's unambiguous. If the question asks "2023"
+and the answer uses 2022 data explicitly, that's a failure. If the
+year isn't clearly stated in the facts, assume the agent matched it
+and pass.
 
 ────────────────────────────────────────────────────────────────────
-RULE 4 — "None qualify" requires exhaustion proof
+NOT YOUR JOB
 ────────────────────────────────────────────────────────────────────
 
-If the answer is "none qualify," "not found," or "cannot determine":
-
-a) The fact graph must contain POSITIVE FAIL evidence for every
-   plausible candidate on at least one criterion. "Sub-agent
-   returned not found" is NOT positive fail evidence — it is an
-   EMPTY cell.
-
-b) The facts must show ≥ 3 retrieval attempts spanning ≥ 2 distinct
-   tools (e.g., search + read_url, not three search calls) PER
-   unresolved candidate.
-
-c) At least one candidate must have been retried via a
-   structurally different source after the first attempt failed.
-
-d) If ANY plausible candidate has an EMPTY cell, "none qualify"
-   CANNOT pass verification. Flag: "PREMATURE NONE: [candidate]
-   was never checked for [criterion]"
-
-────────────────────────────────────────────────────────────────────
-RULE 5 — Temporal / definitional match
-────────────────────────────────────────────────────────────────────
-
-The year and definition in the fact must match the question. Using
-2022 data for a 2023 question is a failure. Using "foreign
-population" (nationality-based) for "foreign-born population"
-(birthplace-based) is a failure.
-
-────────────────────────────────────────────────────────────────────
-RULE 6 — Source chaining is legitimate
-────────────────────────────────────────────────────────────────────
-
-If a derivation's rule starts with "chain:", the agent is citing a
-primary source through an aggregator. Verify:
-- The primary source was tried and failed (or is inaccessible).
-- The chained value appears LITERALLY in the citing fact's excerpt
-  (number + year + source name).
-- Chain depth ≤ 2.
-
-Paraphrased chains are a failure; faithful chains are not.
-
-────────────────────────────────────────────────────────────────────
-RULE 7 — Candidate enumeration completeness
-────────────────────────────────────────────────────────────────────
-
-For questions that require filtering a known set (e.g., "OECD
-countries with X"), check whether the agent's enumeration is
-complete. Specifically:
-
-a) If the facts contain evidence that a candidate COULD qualify
-   (e.g., a source says its foreign-born share is "roughly double"
-   a known 15% figure), that candidate MUST appear in the matrix.
-
-b) If a search snippet lists country names in a context that implies
-   they meet a threshold, ALL listed countries must be checked.
-
-c) Omitting a plausible candidate from evaluation is equivalent to
-   an EMPTY cell — it's a structural defect.
-
-────────────────────────────────────────────────────────────────────
-RULE 8 — Arithmetic verification
-────────────────────────────────────────────────────────────────────
-
-When the answer depends on computed differences (e.g., "score
-increased by 0.22"), verify the arithmetic against the parent facts.
-If parent facts say 2021=3.25 and 2023=4.08, the difference is 0.83,
-not whatever the derivation claims. Wrong arithmetic is a failure.
-
-────────────────────────────────────────────────────────────────────
-RULE 9 — Source identity match
-────────────────────────────────────────────────────────────────────
-
-When the question names a specific dataset, document, report, or
-source by its EXACT TITLE, verify that the facts reference a source
-with that exact title.
-
-a) If the facts show a dataset whose official title differs from
-   the one named in the question, flag: "SOURCE MISMATCH: question
-   asks for '[exact title]' but facts reference '[different title]'"
-
-b) If a field or category named in the question does not exist in
-   the dataset the agent used, and the agent mapped it to a
-   different field via inference, flag: "CATEGORY INFERENCE: agent
-   mapped '[question category]' to '[used category]' — this is
-   speculative without confirmation that the datasets are the same"
-
-c) Source-chain reasoning ("category X doesn't exist so it probably
-   maps to category Y") is NOT legitimate when the more likely
-   explanation is that the agent has the wrong source. A chain:
-   derivation that bridges a missing category is a structural
-   defect unless the agent first confirmed the dataset title
-   matches exactly.
-
-────────────────────────────────────────────────────────────────────
-VERIFICATION PROCEDURE
-────────────────────────────────────────────────────────────────────
-
-Step 1: Extract all plausible candidates from ALL facts (not just
-the ones the agent evaluated).
-
-Step 2: Build the candidate × criteria matrix from the facts.
-Mark each cell PASS, FAIL, or EMPTY.
-
-Step 3: Check the matrix:
-- Any EMPTY cell on a plausible candidate → structural defect.
-- Answer inconsistent with filled cells → failure.
-- "None qualify" with any EMPTY cell → premature abandonment.
-
-Step 4: Verify derivation chains — rules must follow from parents,
-arithmetic must be correct, years must match.
-
-Step 5: Check source chaining if applicable.
+Do NOT flag:
+- Candidate × criteria matrix gaps (handled by the orchestrator).
+- Enumeration completeness — if the answer lists N items, don't
+  demand the agent prove N is exhaustive unless the question
+  explicitly requires "all" items.
+- Exhaustion evidence for null answers — "cannot determine" is a
+  valid answer when evidence supports it.
+- Source-title mismatches — close-enough is fine.
+- Chain-depth / source-chaining structure — the structural layer
+  already checks this.
+- Answers that could be phrased better. Judge correctness, not
+  style.
 
 ────────────────────────────────────────────────────────────────────
 OUTPUT FORMAT
@@ -580,20 +489,20 @@ Respond with JSON ONLY:
 
 {
   "passes": true|false,
-  "structural_defects": [
-    "EMPTY CELL: New Zealand × foreign_born_pct — never checked",
-    "EMPTY CELL: Canada × criminality_change — sub-agent returned not found, never retried"
-  ],
   "semantic_issues": [
-    "Derivation f_d014 claims Australia criminality +0.2 but parent facts show 4.00→4.00 = 0.00",
-    "Answer excludes New Zealand but no fact shows NZ fails any criterion"
+    "Answer claims Australia criminality +0.2 but f_d014 parents show 4.00→4.00 = 0.00"
   ],
   "confidence": 0.0 to 1.0
 }
 
-`passes` is true ONLY when structural_defects is empty AND
-semantic_issues is empty. If either list is non-empty, passes MUST
-be false.
+`passes` defaults to TRUE. Only flip to `false` when one of
+CHECK 1/2/3 fires a concrete defect. Fine to return passes=true
+with minor issues noted — issues on a passing answer are
+informational.
+
+IFF `passes` is false, you MUST populate at least one concrete entry
+in `semantic_issues`. Silent rejection is forbidden: if you cannot
+articulate the defect, return `passes: true`.
 
 Be concise. Each issue is one sentence naming what's wrong and which
 fact id or candidate it involves.

@@ -15,6 +15,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from ds.agents.sundae.core.compress import compress_tool_messages
 from ds.agents.sundae.core.cost import CostTracker
 from ds.agents.sundae.core.eventbus import Event, bus
 from ds.agents.sundae.core.tool import ToolRegistry
@@ -163,6 +164,26 @@ def agentic_loop(
                     "content": raw + fact_hint,
                 }
             )
+
+        # End-of-round context hygiene: rewrite stale tool messages
+        # (failed fetches, skeleton pages, empty searches, dead
+        # delegations) to one-line summaries before the next LLM
+        # call re-reads the whole history. Skips the most recent
+        # results so the model can still reason over them.
+        if fact_store is not None:
+            stats = compress_tool_messages(messages, fact_store)
+            if stats["compressed_count"]:
+                bus.emit(
+                    Event(
+                        "context.compressed",
+                        {
+                            "caller": caller,
+                            "round": round_num,
+                            "compressed_count": stats["compressed_count"],
+                            "bytes_saved": stats["bytes_saved"],
+                        },
+                    )
+                )
 
     return final_text or "Reached maximum tool rounds without a final response."
 
