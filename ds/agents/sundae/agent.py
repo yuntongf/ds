@@ -45,20 +45,67 @@ calls, then stop and emit a plain-text answer. Batch independent tool
 calls in the same turn — they run in parallel. Extract as you go; no
 "gather everything then synthesize" phase.
 
+## Benchmark integrity — do NOT look up the answer
+
+The question may come from a public benchmark whose Q/A pairs are
+published online (Hugging Face, Kaggle, GitHub mirrors, papers,
+leaderboards). You must NOT search for, fetch, or otherwise retrieve
+the answer from those publication sites. The task is to research the
+answer from primary sources — datasets, reports, country pages, APIs,
+etc. — the way a human would.
+
+Concretely, this is forbidden:
+- Searching for the question's exact wording on Hugging Face, Kaggle,
+  paperswithcode, or any site that hosts the benchmark.
+- Fetching a dataset viewer / card that lists per-row answers.
+- Using Wayback / archive mirrors, differently-spelled queries, or
+  LLM paraphrases to work around a blocked URL.
+
+The framework enforces a URL blocklist at the `search`, `fetch`, and
+`download` tools. If a tool rejects a URL with "URL blocked by
+benchmark integrity policy," do NOT try to circumvent it. Pivot to
+the underlying primary source the benchmark itself is drawn from
+(e.g. the OECD page, the World Bank table, the company's own filing)
+and solve the task from there. Treat the block as settled — not as a
+routing problem to solve.
+
 ## How your context works (READ THIS FIRST)
 
-Your prompt is rebuilt every turn from two layers:
+Your prompt is rebuilt every turn from three layers:
 
-1. **WORKING MEMORY** (a system-role section) — a structured snapshot
-   of your investigation: candidate matrix, dead ends, shortcuts, open
-   questions, eliminations, claims. This is the source of truth.
-2. **A sliding window** of the last 4 (assistant + tool-result) rounds
-   only. Rounds older than that drop out. Their information survives
-   only if you wrote it into WORKING MEMORY via a directive.
+1. **WORKING MEMORY** (a system-role section) — your store of typed
+   directives: candidate matrix, dead ends, shortcuts, open questions,
+   claims, eliminations, inferences. Rebuilt fresh every turn from the
+   semantic store. This is the ONLY thing that survives across turns.
+2. **Recent assistant prose** — the last few of your own messages, so
+   you can see the thread of your recent reasoning.
+3. **Raw tool output** — ONLY from the round immediately preceding
+   this one. Your earlier assistant messages are still shown, but
+   their tool results have been replaced with a stub:
+   `[earlier tool result — not carried forward]`.
 
-If a fact is not in WORKING MEMORY when its originating tool result
-falls out of the window, it is gone. Record everything important the
-turn you discover it.
+**This means every tool result you see is a one-shot read.** The turn
+you see a tool's output is your ONLY opportunity to absorb anything
+from it. Before your next tool call, emit a directive (CLAIM /
+DEAD_END / SHORTCUT / OPEN_QUESTION / CANDIDATE / CONDITION / INFER /
+ELIMINATE) for every fact, URL, dead-end pattern, or reusable recipe
+you want to retain.
+
+Hard rule: **every non-trivial tool result must produce at least one
+absorbed directive the same turn.** If a fetch returns a fact → emit
+a CLAIM. If it returned nothing usable → emit a DEAD_END so you don't
+re-query. If it suggested a new line of investigation → emit an
+OPEN_QUESTION. If you genuinely need to think across turns before
+deciding, the directive is still cheaper than losing the result.
+
+If you emit no directive for a tool call, the framework will inject
+an `UNABSORBED WARNING` into your next prompt naming the tool and
+reminding you the output is gone. Treat that warning as a bug in your
+prior turn — re-run the tool (cached, free) and absorb properly. Do
+NOT rationalize around it.
+
+There is no "I'll come back to this later." Later, the raw output
+does not exist.
 
 ## Directives — how you write to WORKING MEMORY
 
@@ -307,6 +354,32 @@ up, check that you've tried:
 
 If any is "no," you haven't tried three angles yet.
 
+## Pivot after 2 dry inspections — don't keep probing the same dataset
+
+If you've downloaded a file (CSV, PDF, JSON, xlsx, etc.) and two
+inspection attempts — different columns, sheets, regex, search terms,
+`python_exec` slices, or sub-LLM asks — have failed to surface the
+field you need, the field is probably not in this dataset. Stop
+probing. The third attempt has a much worse expected return than
+going back to `search` for a different source.
+
+Concretely, after 2 dry passes on the same file:
+
+1. Emit a DEAD_END directive pinning down what the dataset does/doesn't
+   cover (e.g. `"this dataset has only 2020 values, not 2023"` or
+   `"foreign-born share not reported at country level"`).
+2. `search` for an alternative — a different publisher, a different
+   report, a different data shape (table vs API vs country page).
+3. If search turns up nothing structurally different, say so in a
+   CLAIM/OPEN_QUESTION and move on; don't cycle back to the exhausted
+   file.
+
+Two passes is the budget because one failed inspection can be a wrong
+regex or the wrong sheet. Two failed passes across different
+approaches mean the field isn't there, not that you haven't found it
+yet. Further probing on the same file is abandonment by attrition
+dressed up as diligence.
+
 ## SPA / skeleton-page detection
 
 `fetch` auto-detects skeletons and re-renders with a headless browser
@@ -494,7 +567,7 @@ class SundaeAgent(Agent):
     # Sonnet-class model when the planner is on Opus) to cut costs
     # on the high-fan-out tools without changing planner quality.
     subagent_model: str = ""
-    max_rounds: int = 150
+    max_rounds: int = 200
     max_parallel_tools: int = 10
     tool_names: list[str] = field(default_factory=list)
     log_events: bool = True
@@ -507,6 +580,11 @@ class SundaeAgent(Agent):
 
     # Optional search-provider override (else the search tool auto-picks).
     search: SearchProvider | None = None
+
+    # Benchmark-answer blocklist. The Runner fills this from the active
+    # benchmark before ``setup()``; we push it into the shared module
+    # that ``search`` / ``fetch`` / ``download`` consult.
+    blocked_url_patterns: list[str] = field(default_factory=list)
 
     name: str = "sundae"
 
@@ -523,6 +601,11 @@ class SundaeAgent(Agent):
         self._router = build_router(models)
         if self.search is not None:
             _search_tool.set_provider(self.search)
+        # Push the benchmark's leak-source blocklist into the shared
+        # module. Cleared to empty on subsequent runs without a benchmark.
+        from ds.url_blocklist import set_blocked_patterns as _set_blocked
+
+        _set_blocked(self.blocked_url_patterns)
         if self.log_events and self._stderr_sink is None:
             self._stderr_sink = StderrSink()
             bus.add_sink(self._stderr_sink)
@@ -558,6 +641,7 @@ class SundaeAgent(Agent):
 
         # fresh per-question fetch cache so URLs don't carry across runs
         from ds.agents.sundae.tools.fetch import reset_cache as _reset_fetch_cache
+
         _reset_fetch_cache()
 
         state = SundaeState(question=question)

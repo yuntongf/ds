@@ -13,9 +13,8 @@ from typing import Any
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
-from ds.agents.sundae.core.tool import tool
 from ds.agents.sundae.core.eventbus import Event, bus
-
+from ds.agents.sundae.core.tool import tool
 
 _MAX_BYTES = 100 * 1024 * 1024  # 100 MB hard cap per download
 
@@ -37,17 +36,26 @@ def download(
     suggested_name: Optional filename hint; otherwise derived from the URL
     max_bytes: Cap on bytes to download (default 100 MB)
     """
-    if _sandbox is None:
-        return "Error: sandbox not wired."
     if not url or not url.startswith(("http://", "https://")):
         return "Error: absolute http/https URL required."
+
+    from ds.url_blocklist import block_reason, is_blocked
+
+    blocked, matched = is_blocked(url)
+    if blocked:
+        return block_reason(matched)
+
+    if _sandbox is None:
+        return "Error: sandbox not wired."
 
     # URL cache — if we've already downloaded this URL, return the cached record.
     for existing in _sandbox.read_manifest():
         if existing.get("source_url") == url:
             result = dict(existing)
             result["cached"] = True
-            bus.emit(Event("sandbox.cache_hit", {"url": url, "path": result.get("path")}))
+            bus.emit(
+                Event("sandbox.cache_hit", {"url": url, "path": result.get("path")})
+            )
             return json.dumps(result, indent=1)
 
     try:
@@ -78,11 +86,16 @@ def download(
         source_url=url,
         content_type=content_type.split(";")[0].strip() or None,
     )
-    bus.emit(Event("sandbox.write", {
-        "path": record["path"],
-        "bytes": record["bytes"],
-        "source_url": url,
-    }))
+    bus.emit(
+        Event(
+            "sandbox.write",
+            {
+                "path": record["path"],
+                "bytes": record["bytes"],
+                "source_url": url,
+            },
+        )
+    )
     if truncated:
         record["truncated_at"] = cap
     return json.dumps(record, indent=1)

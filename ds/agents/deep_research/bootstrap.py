@@ -134,6 +134,13 @@ Given the original question, the goal predicate, the current bindings (with
 confidences), and a sample of supporting facts, produce a concise natural-
 language answer. Cite source URLs inline as [<n>] where they appear in the
 provided source list. Be honest about uncertainty if confidence is low.
+
+Benchmark integrity: do not fill in the answer from recalled benchmark Q/A
+pairs. Draw only from the bindings and facts the research loop actually
+collected. If the belief store lacks the evidence to answer, say so
+honestly — an empty or hedged answer is correct when the evidence is
+missing; a confident answer sourced from memory of a benchmark publication
+is not.
 """
 
 

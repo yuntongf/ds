@@ -11,6 +11,12 @@ from ds.question import BenchmarkQuestion
 @runtime_checkable
 class Benchmark(Protocol):
     name: str
+    # URL patterns the agent must not fetch or surface via search during
+    # this benchmark — typically the dataset's answer-key sources (HF,
+    # Kaggle, GitHub mirrors, papers that list per-question answers).
+    # Empty/absent means no blocking. See :mod:`ds.url_blocklist` for
+    # pattern semantics.
+    blocked_url_patterns: list[str]
 
     def load(
         self,

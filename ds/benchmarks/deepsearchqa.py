@@ -378,6 +378,26 @@ class DeepSearchQAEvaluator:
 class DeepSearchQABenchmark:
     name = "deepsearchqa"
 
+    # Sources that publish the benchmark's question/answer pairs. The
+    # agent would score artificially high by retrieving these directly,
+    # so `search`, `fetch`, and `download` refuse matching URLs during
+    # a run. See :mod:`ds.url_blocklist` for pattern semantics.
+    blocked_url_patterns = [
+        "huggingface.co/datasets/google/deepsearchqa",
+        "huggingface.co/datasets/*/deepsearchqa*",
+        "huggingface.co/datasets/*/deep-search-qa*",
+        "kaggle.com/*deepsearchqa*",
+        "kaggle.com/*deep-search-qa*",
+        "kaggle.com/competitions/google-deepsearch*",
+        "paperswithcode.com/*deepsearchqa*",
+        "paperswithcode.com/*deep-search-qa*",
+        "github.com/google*/deepsearchqa*",
+        "github.com/google*/deep-search-qa*",
+        # Web-archive mirrors that could stash any of the above.
+        "web.archive.org/*huggingface.co/datasets/google/deepsearchqa*",
+        "web.archive.org/*kaggle.com/*deepsearchqa*",
+    ]
+
     def load(
         self,
         *,

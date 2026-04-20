@@ -116,6 +116,12 @@ def fetch(
             "use python_exec or bash_exec on the relative path."
         )
 
+    from ds.url_blocklist import is_blocked, block_reason
+
+    blocked, matched = is_blocked(url)
+    if blocked:
+        return block_reason(matched)
+
     cache_key = _cache_key(url, question, regex, css, render_js)
     cached = _cache_get(cache_key)
     if cached is not None:

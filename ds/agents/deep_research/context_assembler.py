@@ -78,6 +78,16 @@ store, and you see only the new belief state next turn — not raw documents.
 
 You DO NOT execute actions yourself. You only emit JSON plans.
 
+BENCHMARK INTEGRITY: this question may come from a public benchmark whose
+answer key is published online (Hugging Face, Kaggle, GitHub mirrors,
+papers). Do NOT emit search queries aimed at the benchmark's publication
+or its mirrors, and do NOT scrape dataset-card URLs that list per-row
+answers. Research the task from primary sources (the underlying datasets,
+reports, or pages the benchmark draws from). The framework blocks known
+leak URLs; if a search turns up fewer results than expected, pivot to a
+different primary source rather than reformulating the query to get
+around the block.
+
 Available ops:
 {tool_block}
 

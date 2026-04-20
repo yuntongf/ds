@@ -42,11 +42,22 @@ from ds.agents.sundae.core.store import (
 )
 from ds.agents.sundae.core.tool import ToolRegistry
 
-
 DEFAULT_WINDOW_SIZE = 4
-"""Rounds of recent (assistant+tools) kept in prompt. 4 ≈ recent reasoning
-continuity without unbounded growth. Per the design doc, 3-5 is the
-sweet spot — under 3 the LLM loses momentum, over 5 wastes context."""
+"""Rounds of recent assistant prose kept in prompt. Raw tool output is
+kept for ONLY the most recent round — older rounds' tool messages get
+collapsed to a stub (see :func:`_build_messages`). This enforces the
+one-turn-absorption rule: the agent sees each tool result exactly once
+and must emit a directive to retain any fact."""
+
+
+_STALE_TOOL_STUB = (
+    "[earlier tool result — not carried forward. Facts from this call "
+    "survive only if you absorbed them into WORKING MEMORY via a "
+    "directive (CLAIM / DEAD_END / SHORTCUT / OPEN_QUESTION / etc.).]"
+)
+"""Replaces the body of tool messages from older rounds. The role and
+``tool_call_id`` are preserved so the OpenAI/LiteLLM assistant/tool
+message-pairing contract still holds; only the content is dropped."""
 
 
 # Tool outputs that are allowed to write directly to the store via
@@ -90,6 +101,11 @@ def agentic_loop(
 
     last_projection: str | None = None
     answer_only_armed = False  # set true once we've already inserted the directive
+    # One-shot audit note, injected into the next turn only. Populated
+    # when a round produced substantial tool output but the following
+    # assistant message absorbed zero directives — i.e. the agent let a
+    # tool result drop without recording anything.
+    pending_audit_note: str | None = None
 
     for round_num in range(max_rounds):
         rounds_left = max_rounds - round_num
@@ -100,9 +116,7 @@ def agentic_loop(
         # This prevents leaked directives in the user-visible output
         # and saves tokens on the final turn.
         answer_only = (
-            store is not None
-            and not answer_only_armed
-            and is_answerable(store)
+            store is not None and not answer_only_armed and is_answerable(store)
         )
         if answer_only and store is not None:
             seed_messages.append(_answer_only_directive())
@@ -128,6 +142,12 @@ def agentic_loop(
             current_messages = _build_messages(
                 seed_messages, store, rounds, effective_window
             )
+            # Inject the one-shot audit note from the prior turn if any.
+            if pending_audit_note and not answer_only_armed:
+                current_messages.append(
+                    {"role": "system", "content": pending_audit_note}
+                )
+                pending_audit_note = None
             last_projection = _emit_projection_event(
                 store=store,
                 rounds=rounds,
@@ -181,7 +201,9 @@ def agentic_loop(
                 stream_id=stream_id,
             )
         except Exception as e:  # noqa: BLE001
-            bus.emit(Event("error", {"caller": caller, "message": f"LLM call failed: {e}"}))
+            bus.emit(
+                Event("error", {"caller": caller, "message": f"LLM call failed: {e}"})
+            )
             return f"LLM call failed: {e}"
 
         if cost_tracker and usage_resp is not None:
@@ -194,6 +216,7 @@ def agentic_loop(
         content = assistant_msg.get("content") or ""
 
         # ── Absorb directives from the assistant's prose ────────────
+        new_entries: list[Any] = []
         if store is not None and content.strip():
             new_entries = absorb(store, content)
             if new_entries:
@@ -205,6 +228,52 @@ def agentic_loop(
                             "count": len(new_entries),
                             "types": _summarize_entries(new_entries),
                             "totals": _store_totals(store),
+                        },
+                    )
+                )
+
+        # ── Unabsorbed-result audit ──────────────────────────────────
+        # If the previous round produced substantial tool output and
+        # this turn's assistant absorbed nothing, those results are
+        # about to drop (they were in this turn's prompt, but the next
+        # turn will stub them). Ping the agent with a one-shot note
+        # for the very next turn so it can recover or explicitly
+        # acknowledge.
+        if store is not None and rounds and not answer_only_armed:
+            prev_round = rounds[-1]
+            prev_tool_chars = sum(
+                len(t.get("content") or "") for t in prev_round["tool_msgs"]
+            )
+            # >500 chars of real output is the threshold for "worth
+            # capturing." Shorter results are plausibly one-liners
+            # (errors, "0 results", cache hits) where no directive is
+            # expected.
+            if prev_tool_chars > 500 and not new_entries:
+                tool_names = sorted(
+                    {
+                        _tool_name_from_call(tc)
+                        for tc in (prev_round["assistant"].get("tool_calls") or [])
+                    }
+                )
+                pending_audit_note = (
+                    f"UNABSORBED WARNING: last turn your tool calls "
+                    f"({', '.join(tool_names) or 'unknown'}) returned "
+                    f"{prev_tool_chars:,} characters of output and you emitted "
+                    f"no directive this turn. Those results are no longer in "
+                    f"your context. If you still need a fact from them, "
+                    f"re-call the tool now (cached — no cost) and emit a "
+                    f"CLAIM / DEAD_END / OPEN_QUESTION the SAME turn. If the "
+                    f"output was genuinely irrelevant, emit a DEAD_END for "
+                    f"that source so you don't repeat the query."
+                )
+                bus.emit(
+                    Event(
+                        "store.unabsorbed",
+                        {
+                            "caller": caller,
+                            "round": round_num - 1,
+                            "tool_chars": prev_tool_chars,
+                            "tools": tool_names,
                         },
                     )
                 )
@@ -236,7 +305,10 @@ def agentic_loop(
                 bus.emit(
                     Event(
                         "warning",
-                        {"caller": caller, "message": f"Failed to parse args for {fn_name}"},
+                        {
+                            "caller": caller,
+                            "message": f"Failed to parse args for {fn_name}",
+                        },
                     )
                 )
             parsed_calls.append((tc, fn_name, args))
@@ -247,7 +319,9 @@ def agentic_loop(
                     args=args,
                 )
             )
-            bus.emit(Event("tool.call", {"caller": caller, "tool": fn_name, "args": args}))
+            bus.emit(
+                Event("tool.call", {"caller": caller, "tool": fn_name, "args": args})
+            )
 
         plan = execution_engine.optimize(
             engine_calls, store=store, sandbox=tool_extras.get("_sandbox")
@@ -266,7 +340,7 @@ def agentic_loop(
         )
 
         tool_msgs: list[dict] = []
-        for (tc, fn_name, _) in parsed_calls:
+        for tc, fn_name, _ in parsed_calls:
             result = results_by_id[tc.get("id")]
             bus.emit(
                 Event(
@@ -310,7 +384,9 @@ def agentic_loop(
                 {
                     "role": "tool",
                     "tool_call_id": tc.get("id"),
-                    "content": result.output if result.success else f"ERROR: {result.error}",
+                    "content": result.output
+                    if result.success
+                    else f"ERROR: {result.error}",
                 }
             )
 
@@ -354,9 +430,29 @@ def _build_messages(
             }
         )
 
-    for r in rounds[-window_size:]:
+    visible = rounds[-window_size:] if window_size > 0 else []
+    # Older rounds: keep the assistant message (the agent's own
+    # reasoning thread) but collapse tool results to a stub. The
+    # assistant/tool pairing is preserved — required by the OpenAI /
+    # LiteLLM message-format contract — while raw tool output is only
+    # ever shown once.
+    for r in visible[:-1]:
         msgs.append(r["assistant"])
-        msgs.extend(r["tool_msgs"])
+        for t in r["tool_msgs"]:
+            msgs.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": t.get("tool_call_id"),
+                    "content": _STALE_TOOL_STUB,
+                }
+            )
+    # Most recent round: the one-shot absorption window. The model sees
+    # raw tool output exactly once, right after the tool runs, and must
+    # emit directives this turn to retain anything.
+    if visible:
+        last = visible[-1]
+        msgs.append(last["assistant"])
+        msgs.extend(last["tool_msgs"])
 
     return msgs
 
@@ -457,6 +553,10 @@ def _summarize_entries(entries: list[Any]) -> dict[str, int]:
     return counts
 
 
+def _tool_name_from_call(tc: dict) -> str:
+    return (tc.get("function") or {}).get("name", "?") or "?"
+
+
 def _store_totals(store: SemanticStore) -> dict[str, int]:
     return {
         "candidates": len(store.candidates),
@@ -516,7 +616,11 @@ def _consume_stream(
             idx = getattr(tc, "index", 0) or 0
             slot = tool_calls_by_index.setdefault(
                 idx,
-                {"id": None, "type": "function", "function": {"name": "", "arguments": ""}},
+                {
+                    "id": None,
+                    "type": "function",
+                    "function": {"name": "", "arguments": ""},
+                },
             )
             if getattr(tc, "id", None):
                 slot["id"] = tc.id

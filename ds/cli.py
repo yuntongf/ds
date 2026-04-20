@@ -79,9 +79,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
     agent = factory()
 
     benchmark = get_benchmark(args.benchmark)
+    qids = _parse_qids(args.qids)
+    if args.choose is not None:
+        if qids is not None:
+            print("--choose and --qids are mutually exclusive.", file=sys.stderr)
+            return 2
+        qids = [str(args.choose)]
     questions = benchmark.load(
         limit=args.limit,
-        qids=_parse_qids(args.qids),
+        qids=qids,
         data_path=args.data,
     )
     if not questions:
@@ -117,6 +123,12 @@ def main(argv: list[str] | None = None) -> int:
     sp_run.add_argument("--benchmark", required=True, help="Benchmark name")
     sp_run.add_argument("-n", "--limit", type=int, default=None)
     sp_run.add_argument("-q", "--qids", default=None, help="Comma-separated qids")
+    sp_run.add_argument(
+        "--choose",
+        type=int,
+        default=None,
+        help="Run only the question with this qid (shortcut for --qids <id>)",
+    )
     sp_run.add_argument("-o", "--output", default=None, help="Save JSON run")
     sp_run.add_argument("--data", default=None, help="Override dataset path")
     sp_run.add_argument("--quiet", action="store_true")

@@ -13,9 +13,19 @@ def _anthropic(**kw):
     return AnthropicAgent(**kw)
 
 
+def _anthropic_ptc(**kw):
+    from ds.agents.anthropic_agent import AnthropicPTCAgent
+    return AnthropicPTCAgent(**kw)
+
+
 def _openai(**kw):
     from ds.agents.openai_agent import OpenAIAgent
     return OpenAIAgent(**kw)
+
+
+def _openai_code(**kw):
+    from ds.agents.openai_agent import OpenAICodeExecAgent
+    return OpenAICodeExecAgent(**kw)
 
 
 def _dummy(**kw):
@@ -63,7 +73,9 @@ def _pick_search_provider():
 
 register_agent("gemini-search", _gemini_search)
 register_agent("anthropic", _anthropic)
+register_agent("anthropic-ptc", _anthropic_ptc)
 register_agent("openai", _openai)
+register_agent("openai-code", _openai_code)
 register_agent("dummy", _dummy)
 register_agent("deep-research", _deep_research)
 register_agent("sundae", _sundae)

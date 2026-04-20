@@ -242,6 +242,15 @@ class Runner:
                 setattr(self.agent, "log_dir", self.log_dir)
             except Exception:  # noqa: BLE001
                 pass
+        # Forward the benchmark's URL blocklist to the agent if it
+        # exposes a matching slot. Agents read this in ``setup()`` and
+        # push it into their tool layer.
+        patterns = list(getattr(self.benchmark, "blocked_url_patterns", None) or [])
+        if patterns and hasattr(self.agent, "blocked_url_patterns"):
+            try:
+                setattr(self.agent, "blocked_url_patterns", patterns)
+            except Exception:  # noqa: BLE001
+                pass
 
     def run(self) -> BenchmarkRun:
         self.agent.setup()
@@ -267,6 +276,14 @@ class Runner:
                     )
 
         total = len(self.questions)
+        running_tokens = sum(
+            int(((r.metadata or {}).get("cost") or {}).get("total_tokens", 0) or 0)
+            for r in results
+        )
+        running_cost = sum(
+            float(((r.metadata or {}).get("cost") or {}).get("total_cost", 0.0) or 0.0)
+            for r in results
+        )
         for i, q in enumerate(self.questions, 1):
             if q.qid in done_qids:
                 if self.verbose:
@@ -288,9 +305,23 @@ class Runner:
                 error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
             latency = time.time() - t0
 
+            # Aggregate this question's cost into the running totals and
+            # surface a one-line summary per question.
+            q_cost = (metadata or {}).get("cost") or {}
+            q_tokens = int(q_cost.get("total_tokens", 0) or 0)
+            q_dollars = float(q_cost.get("total_cost", 0.0) or 0.0)
+            running_tokens += q_tokens
+            running_cost += q_dollars
+
             if self.verbose:
                 status = "OK" if error is None else f"ERR: {error.splitlines()[0][:60]}"
-                print(f"    ({latency:.1f}s) [{status}]")
+                cost_line = ""
+                if q_tokens or q_dollars:
+                    cost_line = (
+                        f"  tokens={q_tokens:,}  cost=${q_dollars:.4f}  "
+                        f"(run total: {running_tokens:,} tok / ${running_cost:.4f})"
+                    )
+                print(f"    ({latency:.1f}s) [{status}]{cost_line}")
                 _print_qa_block(answer_text, q.gold_answers)
 
             # ── Grade immediately ─────────────────────────────────────

@@ -290,13 +290,41 @@ def search(
 
     provider = _get_provider()
     results = _dispatch(provider, q, k, time_range)
+    results, blocked = _drop_blocked(results)
+    if not results and blocked:
+        return (
+            f"0 usable results for '{q[:80]}' — {blocked} result(s) were "
+            f"dropped by the benchmark-integrity blocklist (answer-key "
+            f"sources). Search for a structurally different source (the "
+            f"underlying primary data, not the benchmark publication)."
+        )
     if not results:
         return f"0 results for '{q[:80]}'. Try different terms."
     payload = [
         {"title": r.title, "url": r.url, "snippet": (r.snippet or "")[:300]}
         for r in results
     ]
-    return f"{len(results)} results\n" + json.dumps(payload, indent=1)
+    suffix = (
+        f" ({blocked} additional result(s) hidden by integrity blocklist)"
+        if blocked
+        else ""
+    )
+    return f"{len(results)} results{suffix}\n" + json.dumps(payload, indent=1)
+
+
+def _drop_blocked(results: list[SearchResult]) -> tuple[list[SearchResult], int]:
+    """Remove results whose URL is on the benchmark-integrity blocklist."""
+    from ds.url_blocklist import is_blocked
+
+    kept: list[SearchResult] = []
+    dropped = 0
+    for r in results:
+        blocked, _ = is_blocked(r.url or "")
+        if blocked:
+            dropped += 1
+            continue
+        kept.append(r)
+    return kept, dropped
 
 
 def _build_query(
