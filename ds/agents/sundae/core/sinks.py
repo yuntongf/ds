@@ -109,6 +109,9 @@ class StderrSink(Sink):
         if cat == "llm.thought":
             return self._render_thought(d, ts_col)
 
+        if cat == "turn.state":
+            return self._render_turn_state(d, ts_col)
+
         if cat == "llm.call":
             p = int(d.get("prompt_tokens", 0) or 0)
             c = int(d.get("completion_tokens", 0) or 0)
@@ -212,6 +215,28 @@ class StderrSink(Sink):
         for line in body:
             lines.append(f"{indent_cont}{self._c(_DIM, line)}")
         return "\n".join(lines)
+
+    def _render_turn_state(self, d: dict, ts_col: str) -> str:
+        """Render applied state commands + snapshot."""
+        cmds = d.get("commands") or []
+        snapshot = str(d.get("snapshot") or "")
+        ts_width = 12
+        indent_first = "  "
+        indent_cont = " " * (ts_width + len(indent_first) + 3)
+
+        out: list[str] = []
+        for i, cmd in enumerate(cmds):
+            op = cmd.get("op", "?")
+            args = cmd.get("args") or []
+            name = args[0] if args else ""
+            reason = args[1] if len(args) > 1 else ""
+            reason_tail = f"  {self._c(_DIM, self._clip(reason, 120))}" if reason else ""
+            body = self._c(_MAGENTA, f"~  {op} {name}") + reason_tail
+            prefix = f"{ts_col}{indent_first}" if i == 0 else indent_cont
+            out.append(f"{prefix}{body}")
+        for line in snapshot.splitlines():
+            out.append(f"{indent_cont}{self._c(_DIM + _WHITE, line) if line else ''}")
+        return "\n".join(out)
 
     def _render_thought(self, d: dict, ts_col: str) -> str:
         """Render the model's mid-turn reasoning verbatim across lines."""

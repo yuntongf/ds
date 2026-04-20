@@ -2,15 +2,13 @@
 
 Workflow per call to :meth:`answer`:
 
-1. Spin up a fresh :class:`SundaeState` (documents, trace, finished flag)
-   and :class:`Sandbox` (tmpdir + subprocess runner).
+1. Spin up a fresh :class:`SundaeState` and :class:`Sandbox` (tmpdir +
+   subprocess runner).
 2. Seed ``messages`` with a system prompt and the user's question.
 3. Run :func:`agentic_loop` with sundae's tool schemas and state plumbing
-   injected as ``_state`` / ``_sandbox`` / ``_backend`` / ``_router`` /
-   ``_registry`` / ``_model`` / ``_cost_tracker`` private kwargs.
+   injected as ``_state`` / ``_sandbox`` / ``_router`` / ``_registry`` /
+   ``_model`` / ``_cost_tracker`` private kwargs.
 4. When the loop finishes, return the final text as an :class:`AgentResult`.
-   If the loop gathered documents but the model didn't synthesize an
-   answer, do a one-shot synthesis call from the collection.
 5. Optionally tear down the sandbox.
 """
 
@@ -30,6 +28,7 @@ from ds.agents.sundae.core.llm import build_router, get_default_model, resolve_m
 from ds.agents.sundae.core.loop import agentic_loop
 from ds.agents.sundae.core.sinks import StderrSink, TextFileSink
 from ds.agents.sundae.core.state import SundaeState
+from ds.agents.sundae.core.turn_state import TurnState
 from ds.agents.sundae.core.tool import registry as _global_registry
 from ds.agents.sundae.sandbox import Sandbox
 from ds.agents.sundae.tools import search as _search_tool
@@ -103,7 +102,7 @@ Do not proceed with extraction from a skeleton. Switch to `fetch_js`,
 `ask_url` with render_js=true, or download the underlying dataset.
 Do not "fill in" values from memory or inference.
 
-## Structured data across similar pages — use saved extractors
+## Structured data across similar pages — use python_exec
 
 `ask_url` and `batch_ask` farm extraction to a sub-LLM. That is
 unreliable for multi-year tables and structured fields — one call may
@@ -111,18 +110,13 @@ parse correctly, the next may grab the wrong column. Across 10
 sibling pages, silent per-row corruption.
 
 When the same fields are needed from 3+ similar pages (country
-pages, filings, product pages):
-1. `download` one page; inspect with `extract_from_url` or
-   `python_exec`.
-2. `save_extractor(name, code)` — one deterministic `def extract(path)
-   -> dict` using regex, bs4, pypdf.
-3. `apply_extractor(name, group=…)` over the whole set.
-
-A saved extractor works on all rows or fails on all rows — both
+pages, filings, product pages), `download` them and write a
+deterministic `python_exec` script using regex, bs4, or pypdf. A
+deterministic script works on all rows or fails on all rows — both
 diagnosable. Sub-LLM extraction fails silently and per-row.
 
-Use `ask_url` / `batch_ask` for prose questions. Use saved
-extractors for structured fields across similar pages.
+Use `ask_url` / `batch_ask` for prose questions. Use `python_exec`
+for structured fields across similar pages.
 
 ## Parallel fan-out — check completion
 
@@ -141,17 +135,48 @@ Context is the scarce resource. Before fetching, ask: do I need the
 document, or a fact from it?
 
 - Fact from a page → `extract_from_url`, `ask_url`, `fetch_json`.
-- Fact across many similar pages → saved extractor (see above).
+- Fact across many similar pages → `download` + `python_exec` (see
+  above).
 - Large file → `download` (stays in sandbox) + `python_exec`.
 - `read_url` only for prose you genuinely need to read inline, and
   never on a JS-rendered page.
-- Scratchpad candidate lists instead of holding them in prose.
 
-## Think out loud
+## Turn state — runtime-maintained
 
-Before every tool call or batch, write a 1–3 sentence explanation in
-the same message: what you're doing and why. For parallel fan-outs,
-name what each branch is for. Silent tool-calling is a bug.
+The runtime maintains the candidate list. You do NOT re-emit the
+full block — you mutate it with one-line commands. Each turn, the
+runtime injects a fresh snapshot at the top of your context; read
+it, then act.
+
+Commands (each on its own line; wrap any arg containing a comma in
+double quotes):
+
+    requirement(C1, "resilience > 0 per OECD 2023")
+    preliminary(Iceland, "WPR 0.04, need C2 verification")
+    finalize(Singapore, "WPR 2023 = 0.02/100k per OECD")
+    reject(Switzerland, "resilience -0.09, fails C1")
+    drop(Austria)
+
+Semantics:
+- `requirement(Ck, text)` — declare or update condition Ck.
+- `preliminary(name, reason)` — at least one C verified, not all.
+  Reason should name what's still unverified.
+- `finalize(name, evidence)` — every C has a specific tool-call
+  behind it.
+- `reject(name, reason)` — POSITIVE evidence of failure on a
+  specific C. "Tool returned nothing" is a gap, not a rejection —
+  leave the name in preliminary with the gap noted.
+- `drop(name)` — candidate is out of scope entirely (not rejected
+  by evidence, just not applicable).
+
+A command moves the name to the named bucket; it cannot appear in
+two buckets. Rejection reasons are logged but NOT persisted — the
+maintained ``Rejected`` row is a comma-separated name list. Do not
+restate rejected candidates' reasons on later turns.
+
+After any commands, in 1-3 sentences say what tool call(s) you're
+about to make and why. For parallel fan-outs, name each branch.
+Silent tool-calling is a bug.
 
 ## Filter order discipline
 
@@ -201,24 +226,6 @@ respecting the stated exclusion rule.
 - `bash_exec(command)` — allowlisted shell. Prefer `python_exec`.
 - `list_sandbox_files()`.
 
-### Saved extractors (write once, apply to many)
-1. `download` a few pages; sandbox auto-tags siblings by URL prefix.
-2. Inspect one with `extract_from_url` to learn the shape.
-3. `save_extractor(name, code)` — `def extract(path) -> dict`.
-4. `apply_extractor(name, group=…)` — parallel over the group,
-   returns counts + sample rows. Auto-runs on future downloads in
-   the group. `unbind_extractor(group)` to stop.
-- `tag_files(group, files=|pattern=)`, `list_extractors`,
-  `read_extraction`.
-
-### Memory and parallelism
-- `scratchpad(action, key=, value=)` — external memory.
-  Actions: write|read|append|list|delete|clear.
-- `join_lists(op, lists=, case_insensitive=)` — set ops on
-  candidate lists.
-- `delegate(task, role, tools=, max_rounds=)` — focused sub-agent
-  with a subset of tools.
-
 ## Internal verification (do NOT emit)
 
 Silently, before you write the final answer:
@@ -233,6 +240,7 @@ None of this appears in the final answer.
 ## Output
 
 When verified, stop calling tools and emit the answer — nothing else.
+State-mutation commands do NOT appear in the final answer.
 
 Format matches the question exactly:
 - Lists: one item per line, no bullets or numbering.
@@ -310,6 +318,7 @@ class SundaeAgent(Agent):
         bus.emit(Event("question.start", {"qid": qid, "question": question}))
 
         state = SundaeState(question=question)
+        turn_state = TurnState()
         sandbox = Sandbox(cleanup_on_close=self.cleanup_sandbox)
         cost = CostTracker()
 
@@ -349,6 +358,7 @@ class SundaeAgent(Agent):
                 caller="sundae",
                 cost_tracker=cost,
                 max_parallel_tools=self.max_parallel_tools,
+                turn_state=turn_state,
             )
         finally:
             # Snapshot sandbox state *before* close — close may wipe it.

@@ -18,6 +18,9 @@ from typing import Any
 from ds.agents.sundae.core.cost import CostTracker
 from ds.agents.sundae.core.eventbus import Event, bus
 from ds.agents.sundae.core.tool import ToolRegistry
+from ds.agents.sundae.core.turn_state import TurnState, parse_commands
+
+_STATE_MARKER = "[STATE_BLOCK]"
 
 
 def agentic_loop(
@@ -33,10 +36,12 @@ def agentic_loop(
     stream_id: str | None = None,
     cost_tracker: CostTracker | None = None,
     max_parallel_tools: int = 8,
+    turn_state: TurnState | None = None,
 ) -> str:
     """Drive a ReAct loop. Returns the final assistant text."""
     tool_extras = dict(tool_extras or {})
     final_text = ""
+    state = turn_state if turn_state is not None else TurnState()
 
     for round_num in range(max_rounds):
         rounds_left = max_rounds - round_num
@@ -83,15 +88,33 @@ def agentic_loop(
             bus.emit(Event("llm.call", info))
 
         tool_calls = assistant_msg.get("tool_calls") or []
+        content = assistant_msg.get("content") or ""
+
+        # Parse state-mutation commands from the assistant content and
+        # apply them before anything else. The commands stay in the
+        # agent's visible prose (for transparency) but state lives here.
+        applied = state.apply(parse_commands(content))
+        if applied:
+            bus.emit(
+                Event(
+                    "turn.state",
+                    {
+                        "caller": caller,
+                        "commands": [
+                            {"op": c.op, "args": list(c.args)} for c in applied
+                        ],
+                        "snapshot": state.render(),
+                    },
+                )
+            )
 
         if not tool_calls:
-            final_text = assistant_msg.get("content") or ""
+            final_text = content
             return final_text
 
         # Mid-turn prose — the LLM said something BEFORE deciding to use
         # tools. That's its reasoning; surface it so the user can follow
         # along without needing to reread the transcript.
-        content = assistant_msg.get("content") or ""
         if content.strip():
             bus.emit(Event("llm.thought", {"caller": caller, "text": content}))
 
@@ -142,7 +165,30 @@ def agentic_loop(
                 }
             )
 
+        # Replace (or clear) the injected state-block system message so
+        # the next LLM turn sees only the latest snapshot, not a
+        # history of them.
+        _replace_state_message(messages, state.render())
+
     return final_text or "Reached maximum tool rounds without a final response."
+
+
+def _replace_state_message(messages: list[dict], block: str) -> None:
+    """Keep at most one ``[STATE_BLOCK]`` system message in the list."""
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        if m.get("role") != "system":
+            continue
+        content = m.get("content")
+        if isinstance(content, str) and content.startswith(_STATE_MARKER):
+            del messages[i]
+    if block:
+        messages.append(
+            {
+                "role": "system",
+                "content": f"{_STATE_MARKER}\nRuntime-maintained state:\n\n{block}",
+            }
+        )
 
 
 def _consume_stream(
