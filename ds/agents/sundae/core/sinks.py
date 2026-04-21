@@ -119,7 +119,13 @@ class StderrSink(Sink):
             cost = float(d.get("cost", 0.0) or 0.0)
             n = int(d.get("call_number", 0) or 0)
             body = f"llm  in={p:,} out={c:,}  ${cost:.4f}  [call #{n}]"
-            return f"{ts_col}  {self._c(_YELLOW, body)}"
+            caller = d.get("caller", "")
+            tag = (
+                f" {self._c(_DIM, '[' + caller + ']')}"
+                if caller and caller != "sundae"
+                else ""
+            )
+            return f"{ts_col}  {self._c(_YELLOW, body)}{tag}"
 
         if cat == "tool.call":
             return self._render_tool_call(d, ts_col)
@@ -233,8 +239,175 @@ class StderrSink(Sink):
             body = f"~  dedupe  {tn} x{n + 1} -> 1"
             return f"{ts_col}  {self._c(_BOLD + _CYAN, body)}"
 
+        # ── Ensemble pipeline events ───────────────────────────────
+        if cat == "ensemble.start":
+            n = int(d.get("n_actors", 0) or 0)
+            q = self._clip(d.get("question", ""), 140)
+            body = f"E> ensemble start  n_actors={n}  q={q}"
+            return f"{ts_col}  {self._c(_BOLD + _MAGENTA, body)}"
+
+        if cat == "ensemble.synthesis":
+            return self._render_synthesis(d, ts_col)
+
+        if cat == "ensemble.rewrites":
+            return self._render_rewrites(d, ts_col)
+
+        if cat == "ensemble.actor.start":
+            idx = d.get("index", "?")
+            q = self._clip(d.get("query", ""), 140)
+            body = f">> actor_{idx} start  q={q}"
+            return f"{ts_col}  {self._c(_MAGENTA, body)}"
+
+        if cat == "ensemble.actor.end":
+            idx = d.get("index", "?")
+            err = d.get("error", "")
+            if err:
+                return f"{ts_col}  {self._c(_RED, f'<< actor_{idx} FAIL  {self._clip(err, 200)}')}"
+            preview = self._clip(d.get("answer_preview", ""), 160)
+            cost = (d.get("cost") or {}).get("total_cost", 0.0)
+            toks = (d.get("cost") or {}).get("total_tokens", 0)
+            body = (
+                f"<< actor_{idx} done  ${float(cost):.4f}  "
+                f"{int(toks):,} tok  ans={preview}"
+            )
+            return f"{ts_col}  {self._c(_MAGENTA, body)}"
+
+        if cat == "ensemble.critique":
+            return self._render_critique(d, ts_col)
+
+        if cat == "ensemble.cost.summary":
+            return self._render_cost_summary(d, ts_col)
+
+        if cat == "ensemble.end":
+            n = int(d.get("n_actors", 0) or 0)
+            errs = int(d.get("n_errored", 0) or 0)
+            total = d.get("total_cost") or {}
+            cost = float(total.get("total_cost", 0.0) or 0.0)
+            toks = int(total.get("total_tokens", 0) or 0)
+            ans = self._clip(d.get("answer_preview", ""), 120)
+            body = (
+                f"E< ensemble done  n={n} err={errs}  "
+                f"${cost:.4f}  {toks:,} tok  ans={ans}"
+            )
+            return f"{ts_col}  {self._c(_BOLD + _MAGENTA, body)}"
+
         # Fallback: compact generic
         return f"{ts_col}  {self._c(_DIM, cat)} {self._c(_DIM, self._fmt_generic(d))}"
+
+    # ── Ensemble event renderers ───────────────────────────────────
+
+    def _render_rewrites(self, d: dict, ts_col: str) -> str:
+        """Compact list of the N queries the rewriter emitted."""
+        queries = d.get("queries") or []
+        ts_width = 12
+        indent_first = "  "
+        indent_cont = " " * (ts_width + len(indent_first) + 3)
+        header = self._c(_MAGENTA, f"E> rewrites ({len(queries)})")
+        lines = [f"{ts_col}{indent_first}{header}"]
+        for i, q in enumerate(queries):
+            qtxt = self._clip(q, 180)
+            lines.append(f"{indent_cont}{self._c(_DIM, f'[{i}] {qtxt}')}")
+        return "\n".join(lines)
+
+    def _render_critique(self, d: dict, ts_col: str) -> str:
+        """Print the critic's assessment — per-actor scores, failed
+        verifications, and cross-actor inconsistencies.
+
+        The critic no longer emits a recommendation (the synthesizer
+        makes that call). Successful verifications are also suppressed
+        — ``concerns`` lists only FAILED verifications, and empty
+        ``concerns`` is the positive signal.
+        """
+        crit = d.get("critique") or {}
+        ts_width = 12
+        indent_first = "  "
+        indent_cont = " " * (ts_width + len(indent_first) + 3)
+        header = self._c(_BOLD + _MAGENTA, "E> critique")
+        lines = [f"{ts_col}{indent_first}{header}"]
+
+        per_actor = crit.get("per_actor") or []
+        for row in per_actor:
+            idx = row.get("index", "?")
+            score = row.get("score", "?")
+            answer = str(row.get("answer", "") or "").strip()
+            strengths = str(row.get("strengths", "") or "").strip()
+            concerns = str(row.get("concerns", "") or "").strip()
+            head = self._c(_MAGENTA, f"actor_{idx}  score={score}")
+            lines.append(f"{indent_cont}{head}")
+            # Inline the actor's answer under the score so a reader
+            # can see, in one scan, WHAT each actor said AND how the
+            # critic judged it. Clipped on stderr; TextFileSink shows
+            # it in full (no clip budget there).
+            if answer:
+                answer_lines = answer.splitlines() or [answer]
+                if len(answer_lines) == 1:
+                    shown = self._clip(answer_lines[0], 200)
+                    lines.append(f"{indent_cont}  {self._c(_WHITE, f'A: {shown}')}")
+                else:
+                    lines.append(f"{indent_cont}  {self._c(_WHITE, 'A:')}")
+                    for ln in answer_lines:
+                        lines.append(
+                            f"{indent_cont}    {self._c(_WHITE, self._clip(ln, 200))}"
+                        )
+            if strengths:
+                for ln in strengths.splitlines() or [strengths]:
+                    lines.append(f"{indent_cont}  {self._c(_GREEN, '+ ' + ln)}")
+            if concerns:
+                for ln in concerns.splitlines() or [concerns]:
+                    lines.append(f"{indent_cont}  {self._c(_YELLOW, '- ' + ln)}")
+
+        inconsistencies = crit.get("inconsistencies") or []
+        if inconsistencies:
+            lines.append(f"{indent_cont}{self._c(_YELLOW, 'inconsistencies:')}")
+            for inc in inconsistencies:
+                for ln in str(inc).splitlines() or [str(inc)]:
+                    lines.append(f"{indent_cont}  {self._c(_YELLOW, '! ' + ln)}")
+
+        return "\n".join(lines)
+
+    def _render_synthesis(self, d: dict, ts_col: str) -> str:
+        """Print the synthesizer's final answer + one-line reasoning."""
+        reasoning = str(d.get("reasoning", "") or "").strip()
+        ans = self._clip(d.get("answer_preview", ""), 200)
+
+        ts_width = 12
+        indent_first = "  "
+        indent_cont = " " * (ts_width + len(indent_first) + 3)
+
+        header = self._c(_BOLD + _GREEN, "E> synthesis EMIT")
+        lines = [f"{ts_col}{indent_first}{header}"]
+        if reasoning:
+            for ln in reasoning.splitlines() or [reasoning]:
+                lines.append(f"{indent_cont}{self._c(_DIM, '~ ' + ln)}")
+        if ans:
+            lines.append(f"{indent_cont}{self._c(_WHITE, f'A: {ans}')}")
+        return "\n".join(lines)
+
+    def _render_cost_summary(self, d: dict, ts_col: str) -> str:
+        """Roll-up of actors + aux token/cost totals for the ensemble turn."""
+        total = d.get("total") or {}
+        actors = d.get("actors") or {}
+        aux = d.get("aux") or {}
+        ts_width = 12
+        indent_first = "  "
+        indent_cont = " " * (ts_width + len(indent_first) + 3)
+        t_cost = float(total.get("total_cost", 0.0) or 0.0)
+        t_tok = int(total.get("total_tokens", 0) or 0)
+        t_calls = int(total.get("calls", 0) or 0)
+        a_cost = float(actors.get("total_cost", 0.0) or 0.0)
+        a_tok = int(actors.get("total_tokens", 0) or 0)
+        x_cost = float(aux.get("total_cost", 0.0) or 0.0)
+        x_tok = int(aux.get("total_tokens", 0) or 0)
+        header = self._c(
+            _BOLD + _YELLOW,
+            f"=  ensemble cost  {t_calls} calls * {t_tok:,} tok * ${t_cost:.4f}",
+        )
+        det = self._c(
+            _DIM,
+            f"actors: {a_tok:,} tok / ${a_cost:.4f}    "
+            f"aux: {x_tok:,} tok / ${x_cost:.4f}",
+        )
+        return f"{ts_col}{indent_first}{header}\n{indent_cont}{det}"
 
     # ── Question renderer (overridden in TextFileSink) ─────────────
 
@@ -303,7 +476,13 @@ class StderrSink(Sink):
         indent_first = "  "
         indent_cont = " " * (ts_width + len(indent_first) + 3)
 
-        headline = self._c(color, f"<  {tool} {icon}  {summary}")
+        caller = d.get("caller", "")
+        tag = (
+            f" {self._c(_DIM, '[' + caller + ']')}"
+            if caller and caller != "sundae"
+            else ""
+        )
+        headline = self._c(color, f"<  {tool} {icon}  {summary}") + tag
         lines = [f"{ts_col}{indent_first}{headline}"]
         for line in body:
             lines.append(f"{indent_cont}{self._c(_DIM, line)}")

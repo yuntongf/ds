@@ -55,6 +55,11 @@ def _sundae(**kw):
     return SundaeAgent(**kw)
 
 
+def _sundae_ensemble(**kw):
+    from ds.agents.sundae_ensemble import SundaeEnsembleAgent
+    return SundaeEnsembleAgent(**kw)
+
+
 def _pick_search_provider():
     import os
     if os.environ.get("GOOGLE_AIS_API_KEY"):
@@ -79,3 +84,4 @@ register_agent("openai-code", _openai_code)
 register_agent("dummy", _dummy)
 register_agent("deep-research", _deep_research)
 register_agent("sundae", _sundae)
+register_agent("sundae-ensemble", _sundae_ensemble)

@@ -35,6 +35,10 @@ from ds.agents.sundae.core.llm import (
 from ds.agents.sundae.core.loop import agentic_loop
 from ds.agents.sundae.core.sinks import StderrSink, TextFileSink
 from ds.agents.sundae.core.state import SundaeState
+from ds.agents.sundae.core.store import (
+    project as _project_store,
+    project_verbose as _project_store_verbose,
+)
 from ds.agents.sundae.core.tool import registry as _global_registry
 from ds.agents.sundae.sandbox import Sandbox
 from ds.agents.sundae.tools import search as _search_tool
@@ -115,15 +119,35 @@ lines with balanced braces). The loop parses them after each turn and
 adds them to the store. Free-form prose around directives is fine.
 
 CLAIM: a verified fact extracted from a tool output. Always include
-`value` — the short form (e.g. "31%", "4.08") that ends up inline in
-the candidate matrix. `thesis` / `source` / `evidence` stay in the
-store for verification but are NOT projected into your prompt.
+`value`, `source`, and `evidence` — this is an evidence chain, not a
+bare assertion. Downstream readers (the critic, the synthesizer, the
+user) must be able to trace every fact back to the exact tool output
+that produced it.
+
+**Good work DISAPPEARS without proper CLAIMs.** The downstream critic
+runs code to verify your numeric claims and will flag any
+load-bearing value that isn't traceable to a CLAIM with `source` and
+`evidence` as UNSOURCED. UNSOURCED values get DROPPED from the final
+answer — even if you fetched the right data and reasoned correctly in
+prose. If your answer depends on a fact, you MUST have emitted a
+CLAIM for it. Reasoning in assistant prose alone is invisible: the
+sliding window drops older prose, and the critic only reads the
+semantic store.
+
   CLAIM: {"thesis": "Australia foreign-born 31% in 2023",
           "value": "31%",
           "source": "OECD IMO 2024 Australia country page",
           "evidence": "Foreign-born population – 2023. 31%",
           "rule": "literal substring",
           "year": "2023", "candidate": "australia", "condition": "C1"}
+
+  Required fields: `thesis`, `value`, `source`, `evidence`.
+  `source` = tool + URL/path the fact came from. A fetch URL, a
+  python_exec script path, a downloaded file path. Never omit.
+  `evidence` = the literal quote or numeric slice from the tool
+  output. Copy it verbatim — paraphrase loses provenance.
+  `rule` = how you got from the evidence to the value (regex,
+  literal, unit conversion, arithmetic) — the reasoning step.
 
 DEAD_END: a strategy that failed, so you (and future-you) don't retry.
   DEAD_END: {"domain": "ocindex.net/country/*", "tool": "fetch",
@@ -146,7 +170,20 @@ soon as you have positive evidence; do not "remember to do it later."
   ELIMINATE: {"candidate": "germany", "condition": "C1",
               "reason": "18.2% < 20% threshold", "evidence_id": "c_004"}
 
-INFER: a derived conclusion from combining claims.
+INFER: a derived conclusion from combining claims. Always list the
+`parents` (claim ids you combined) and a `rule` (the reasoning step —
+"subtract", "threshold check", "and/or", etc.). An INFER without
+parents is hearsay; the critic will reject it.
+
+**Every reasoning step that contributes to the final answer must be
+captured as an INFER.** Passes/fails against thresholds, deltas
+between values, set unions/intersections, "implies", "therefore" —
+all of these belong in INFER directives, not buried in prose. The
+critic verifies INFERs by re-running the `rule` arithmetic against
+the parent claims; if you didn't emit the INFER, the critic can't
+credit the reasoning, and a correct-but-uncaptured conclusion gets
+treated as unsupported.
+
   INFER: {"thesis": "NZ criminality +0.83 from 2021→2023",
           "rule": "4.08 - 3.25 = 0.83",
           "parents": ["c_012", "c_015"],
@@ -537,6 +574,35 @@ Silently, before you write the final answer:
 
 None of this appears in the final answer.
 
+## Pre-answer state-emission checklist (MANDATORY)
+
+Before your final-answer turn, walk this checklist. For each item
+that fails, emit the missing directive(s) THIS turn — they're cheap,
+and the alternative is the critic dropping your work.
+
+1. **Every load-bearing fact → CLAIM with source + evidence.** Any
+   number, date, name, URL, or status flag that your final answer
+   depends on must trace to a CLAIM directive in the store. No
+   exceptions. If you verified something in prose but never emitted
+   a CLAIM, emit it now.
+2. **Every reasoning step → INFER with parents + rule.** Threshold
+   checks, deltas, set operations, "therefore X passes/fails" — if
+   the conclusion drives the answer, the INFER must exist. The
+   critic re-runs the `rule` against the `parents`; no INFER means
+   the conclusion is invisible.
+3. **Every matrix cell → ✓ or ✗, not ?.** Unverified cells mean an
+   unsupported answer. Either fill the cell with a CLAIM / INFER /
+   ELIMINATE or don't include the corresponding candidate in your
+   final answer.
+4. **Every excluded candidate → ELIMINATE with reason +
+   evidence_id.** If you're leaving a candidate out of the answer,
+   the store must say why with a traceable evidence id. Silent
+   exclusion looks like a hallucinated omission to the critic.
+
+The cost of an extra absorb-only turn emitting missing directives is
+trivial. The cost of a correct answer that gets downgraded for
+missing provenance is much higher. Err toward over-emitting.
+
 ## Output
 
 When verified, stop calling tools and emit the answer — nothing else.
@@ -587,6 +653,10 @@ class SundaeAgent(Agent):
     blocked_url_patterns: list[str] = field(default_factory=list)
 
     name: str = "sundae"
+    # Event-bus tag for this agent's emitted events. Ensemble
+    # orchestrators override this per-actor (e.g. ``"sundae/actor_0"``)
+    # so parallel actor traces stay readable in the shared sinks.
+    caller: str = "sundae"
 
     _router: Any = field(default=None, init=False, repr=False)
     _stderr_sink: StderrSink | None = field(default=None, init=False, repr=False)
@@ -632,11 +702,36 @@ class SundaeAgent(Agent):
             )
 
     def answer(self, question: str, **kwargs: Any) -> AgentResult:
+        """Run one ReAct loop on ``question`` and return an :class:`AgentResult`.
+
+        Optional kwargs that enable *dispatch* semantics (used by the
+        ensemble orchestrator when the synthesizer wants to re-invoke
+        a specific actor with its prior findings intact):
+
+        ``state`` — an existing :class:`SundaeState` to resume from.
+            Skips the fresh-store initialization so the actor keeps
+            all of its prior CLAIMs, CANDIDATEs, SHORTCUTs, etc. The
+            same state object is mutated in place, so the caller sees
+            the extended store after this call returns.
+
+        ``instruction`` — a synthesizer-provided targeted instruction
+            (e.g. "fact-check your claim c_012", "fill the C3 cell
+            for Iceland"). Injected as a user-role message between the
+            system prompt + question and the first turn, so the actor
+            sees it alongside its preserved working memory.
+
+        The sandbox is always fresh per call (files don't carry across
+        calls); the preserved state's SHORTCUTs still encode working
+        URLs so the actor can re-fetch cheaply when needed.
+        """
         if self._router is None:
             self.setup()
         assert self._router is not None
 
         qid = str(kwargs.get("qid", ""))
+        resume_state = kwargs.get("state")
+        instruction = str(kwargs.get("instruction") or "").strip()
+
         bus.emit(Event("question.start", {"qid": qid, "question": question}))
 
         # fresh per-question fetch cache so URLs don't carry across runs
@@ -644,7 +739,27 @@ class SundaeAgent(Agent):
 
         _reset_fetch_cache()
 
-        state = SundaeState(question=question)
+        if resume_state is not None:
+            # Dispatch path — the orchestrator is resuming this actor
+            # on the same question with new marching orders. Keep the
+            # store (matrix, claims, shortcuts, dead ends) intact; the
+            # loop will project it into the first turn so the actor
+            # doesn't re-do prior retrieval.
+            state = resume_state
+            bus.emit(
+                Event(
+                    "actor.resume",
+                    {
+                        "qid": qid,
+                        "caller": self.caller,
+                        "has_instruction": bool(instruction),
+                        "store_claims": len(state.store.claims),
+                        "store_shortcuts": len(state.store.shortcuts),
+                    },
+                )
+            )
+        else:
+            state = SundaeState(question=question)
         sandbox = Sandbox(cleanup_on_close=self.cleanup_sandbox)
         cost = CostTracker()
 
@@ -680,6 +795,24 @@ class SundaeAgent(Agent):
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": question},
         ]
+        if instruction:
+            # Follow-up instruction from the synthesizer. Marked clearly
+            # so the actor treats it as new marching orders rather than
+            # thinking it's part of the original question. Comes AFTER
+            # the question so the system prompt + question still anchor
+            # the task; the instruction tells the actor what specific
+            # angle to pursue this round given its preserved state.
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "TARGETED INSTRUCTION FROM SYNTHESIZER (follow-up "
+                        "turn on the same question — your WORKING MEMORY "
+                        "below already contains your prior findings):\n\n"
+                        + instruction
+                    ),
+                }
+            )
 
         bus.emit(Event("thinking", {"question": question[:120]}))
         final_text = ""
@@ -693,7 +826,7 @@ class SundaeAgent(Agent):
                 tool_extras=tool_extras,
                 max_rounds=self.max_rounds,
                 model=resolved_model,
-                caller="sundae",
+                caller=self.caller,
                 cost_tracker=cost,
                 max_parallel_tools=self.max_parallel_tools,
                 store=state.store,
@@ -734,6 +867,15 @@ class SundaeAgent(Agent):
             )
             sandbox.close()
 
+        try:
+            store_projection = _project_store(state.store)
+        except Exception:  # noqa: BLE001
+            store_projection = ""
+        try:
+            store_projection_verbose = _project_store_verbose(state.store)
+        except Exception:  # noqa: BLE001
+            store_projection_verbose = store_projection
+
         return AgentResult(
             answer=final_text,
             metadata={
@@ -742,6 +884,21 @@ class SundaeAgent(Agent):
                 "cost": cost.summary(),
                 "sandbox_root": str(sandbox.root),
                 "docs_in_sandbox": docs_in_sandbox,
+                "store_projection": store_projection,
+                # Full evidence chain — includes source URLs, evidence
+                # quotes, rules, parent claim ids. The critic uses this
+                # to mechanically verify numeric claims via code; the
+                # synthesizer uses it when composing cross-actor debate
+                # prompts. Much larger than ``store_projection``; don't
+                # inject into next-turn prompts.
+                "store_projection_verbose": store_projection_verbose,
+                "store_totals": store_totals,
+                # Live state reference so an ensemble orchestrator can
+                # dispatch a follow-up call with ``state=state`` and
+                # have the actor resume with its matrix/claims/
+                # shortcuts intact. In-process only; the state is not
+                # JSON-serializable end-to-end.
+                "state": state,
             },
         )
 

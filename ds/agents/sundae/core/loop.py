@@ -132,13 +132,23 @@ def agentic_loop(
                 )
             )
 
+        # A "final-answer turn" is one where tools are stripped and
+        # the LLM should emit plain text. Two triggers: (a) the matrix
+        # just became fully answerable and we armed answer-only mode
+        # above; (b) we're on the last allowed round, so tools are no
+        # longer productive anyway.
+        is_final_turn = answer_only_armed or rounds_left <= 1
+
         if store is not None:
-            # In answer-only mode, drop the sliding window entirely.
-            # The matrix is the source of truth; recent assistant prose
-            # often contains "the answer" mid-thought, and including it
-            # primes the LLM to echo or duplicate it. We only want the
-            # model to consult the matrix, not its own past wording.
-            effective_window = 0 if answer_only_armed else window_size
+            # On the final-answer turn, drop the sliding window
+            # entirely. The matrix is the source of truth; recent
+            # assistant prose in the window contains the model's
+            # *drafts* of the answer, and including them primes the
+            # LLM to echo or restate them — sometimes twice back-to-
+            # back, which looks like a formatting bug in the final
+            # output. Only the matrix + the question should be visible
+            # when the model is asked to emit the bare answer.
+            effective_window = 0 if is_final_turn else window_size
             current_messages = _build_messages(
                 seed_messages, store, rounds, effective_window
             )
@@ -168,8 +178,7 @@ def agentic_loop(
             "stream_options": {"include_usage": True},
         }
 
-        no_tools = rounds_left <= 1 or answer_only_armed
-        if no_tools:
+        if is_final_turn:
             # Strip tools so the model produces final text and stops.
             pass
         elif tool_schemas:

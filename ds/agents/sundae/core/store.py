@@ -458,7 +458,70 @@ def strip_directives(text: str) -> str:
             if not blank:
                 out_lines.append("")
             blank = True
+
+    # Block-level dedup: catches the stronger failure mode where the
+    # LLM restates a whole list back-to-back — e.g.
+    # ``"2019\n2022\n2023\n2019\n2022\n2023"`` — which the per-line
+    # pass above leaves untouched because no two *consecutive* lines
+    # are equal. If the non-empty lines form a perfect k-fold
+    # repetition of a shorter period, collapse to one period. Blank
+    # lines are preserved only up to the end of the kept block.
+    out_lines = _collapse_block_repetition(out_lines)
     return "\n".join(out_lines).strip()
+
+
+def _collapse_block_repetition(lines: list[str]) -> list[str]:
+    """Return ``lines`` with any whole-block repetition collapsed once.
+
+    Looks at the non-empty lines only: if their count is ``N`` and they
+    form ``k`` identical blocks of length ``P`` (``N = k * P``, ``k >=
+    2``), keep only the first block — plus any leading/within blanks
+    up through that block. Returns the input unchanged if no such
+    period exists.
+
+    Conservative by design: the smallest period that tiles ``N`` wins,
+    and we only collapse when tiling is EXACT. A near-match ("2019\\n
+    2022\\n2023\\n2019\\n2022") where the tail doesn't complete a
+    period is left alone — that's likely a half-failure worth seeing.
+    """
+    nonempty = [ln for ln in lines if ln.strip()]
+    n = len(nonempty)
+    if n < 2:
+        return lines
+
+    period = _smallest_period(nonempty)
+    if period >= n:
+        return lines
+
+    kept: list[str] = []
+    kept_nonempty = 0
+    for line in lines:
+        if line.strip():
+            if kept_nonempty < period:
+                kept.append(line)
+                kept_nonempty += 1
+            # else: drop — belongs to a duplicate block.
+        else:
+            # Blanks inside/around the first block are preserved;
+            # blanks sitting between duplicate blocks get dropped
+            # alongside the duplicates.
+            if kept_nonempty < period:
+                kept.append(line)
+    return kept
+
+
+def _smallest_period(items: list[str]) -> int:
+    """Smallest ``p`` in ``[1, n]`` such that ``items`` is ``n//p`` copies
+    of ``items[:p]``. Returns ``n`` if no proper period divides the list.
+    """
+    n = len(items)
+    for p in range(1, n):
+        if n % p != 0:
+            continue
+        block = items[:p]
+        if all(items[i : i + p] == block for i in range(0, n, p)):
+            return p
+    return n
 
 
 def parse_directives(text: str) -> list[tuple[str, dict]]:
@@ -996,6 +1059,120 @@ def project(store: SemanticStore) -> str:
         sections.append("### Claims\n" + _format_claims(store))
 
     return "\n\n".join(sections)
+
+
+def project_verbose(store: SemanticStore) -> str:
+    """Render the store with full evidence chains for external consumers.
+
+    Unlike :func:`project` (which is tuned for the LLM's next-action
+    decision and deliberately omits source URLs + evidence quotes to
+    save tokens), this function includes every traceability field the
+    store captured: source, evidence quote, rule, parent claim ids.
+
+    Used by the ensemble's critic and synthesizer, which need to
+    verify that stated answers actually derive from what the actor
+    fetched — not just that a short value made it into the matrix.
+    """
+    sections: list[str] = []
+
+    if store.conditions:
+        sections.append("### Conditions\n" + _format_conditions(store))
+
+    matrix = _format_matrix(store)
+    if matrix:
+        sections.append(matrix)
+
+    if store.claims:
+        sections.append("### Claims (with sources)\n" + _format_claims_verbose(store))
+
+    if store.inferences:
+        sections.append("### Inferences (with parents)\n" + _format_inferences_verbose(store))
+
+    if store.eliminations:
+        sections.append("### Eliminations\n" + _format_eliminations_verbose(store))
+
+    if store.dead_ends:
+        sections.append(
+            "### Dead ends\n"
+            + "\n".join(
+                f"- {de.domain}"
+                + (f" via {de.tool}" if de.tool else "")
+                + (f" — {de.reason}" if de.reason else "")
+                for de in store.dead_ends
+            )
+        )
+
+    if store.shortcuts:
+        sections.append(
+            "### Shortcuts\n"
+            + "\n".join(
+                f"- {sc.pattern}"
+                + (f" → {', '.join(sc.yields)}" if sc.yields else "")
+                + (f"  [{sc.extraction}]" if sc.extraction else "")
+                for sc in store.shortcuts
+            )
+        )
+
+    return "\n\n".join(sections)
+
+
+def _format_claims_verbose(store: SemanticStore) -> str:
+    """One block per claim: id, header, value, source, evidence, rule."""
+    lines: list[str] = []
+    for c in store.claims:
+        header_bits = [f"[{c.id}]"]
+        if c.candidate:
+            header_bits.append(c.candidate)
+        if c.condition:
+            header_bits.append(c.condition)
+        scope = _claim_year(c.temporal_scope) or c.temporal_scope
+        if scope:
+            header_bits.append(scope)
+        lines.append("- " + " ".join(header_bits) + f": {c.value or c.thesis}")
+        if c.thesis and c.thesis != c.value:
+            lines.append(f"    thesis: {c.thesis}")
+        if c.source:
+            lines.append(f"    source: {c.source}")
+        if c.evidence:
+            ev = c.evidence if len(c.evidence) <= 300 else c.evidence[:300] + "…"
+            lines.append(f"    evidence: {ev}")
+        if c.rule:
+            lines.append(f"    rule: {c.rule}")
+        if c.parent_ids:
+            lines.append(f"    parents: {', '.join(c.parent_ids)}")
+    return "\n".join(lines)
+
+
+def _format_inferences_verbose(store: SemanticStore) -> str:
+    lines: list[str] = []
+    for i in store.inferences:
+        head = [f"[{i.id}]"]
+        if i.candidate:
+            head.append(i.candidate)
+        if i.condition:
+            head.append(i.condition)
+        lines.append("- " + " ".join(head) + f": {i.thesis}")
+        if i.rule:
+            lines.append(f"    rule: {i.rule}")
+        if i.parent_ids:
+            lines.append(f"    parents: {', '.join(i.parent_ids)}")
+        if i.result:
+            lines.append(f"    result: {i.result}")
+    return "\n".join(lines)
+
+
+def _format_eliminations_verbose(store: SemanticStore) -> str:
+    lines: list[str] = []
+    for e in store.eliminations:
+        head = f"- {e.candidate}"
+        if e.condition:
+            head += f" × {e.condition}"
+        lines.append(head)
+        if e.reason:
+            lines.append(f"    reason: {e.reason}")
+        if e.evidence_id:
+            lines.append(f"    evidence: {e.evidence_id}")
+    return "\n".join(lines)
 
 
 def is_answerable(store: SemanticStore) -> bool:
