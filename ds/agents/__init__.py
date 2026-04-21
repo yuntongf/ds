@@ -45,6 +45,35 @@ def _sundae(**kw):
     return SundaeAgent(**kw)
 
 
+def _sundae_pipeline(**kw):
+    from ds.agents.sundae import SundaePipelineAgent
+    if "search" not in kw:
+        kw["search"] = _pick_sundae_search_provider()
+    return SundaePipelineAgent(**kw)
+
+
+def _pick_sundae_search_provider():
+    """Prefer Firecrawl when its API key is set — it has per-call timeouts
+    and handles concurrency server-side, unlike DDG which rate-limits
+    aggressively when multiple actors run in parallel.
+
+    Order: Firecrawl → DDG → None (sundae search tool will fall back to Mock).
+    """
+    import os
+    if os.environ.get("FIRECRAWL_API_KEY"):
+        try:
+            from ds.agents.sundae.tools.search import _FirecrawlSearchProvider
+            return _FirecrawlSearchProvider()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        from ds.agents.deep_research.acquisition import DuckDuckGoSearchProvider
+        return DuckDuckGoSearchProvider()
+    except ImportError:
+        pass
+    return None
+
+
 def _pick_search_provider():
     import os
     if os.environ.get("GOOGLE_AIS_API_KEY"):
@@ -67,3 +96,4 @@ register_agent("openai", _openai)
 register_agent("dummy", _dummy)
 register_agent("deep-research", _deep_research)
 register_agent("sundae", _sundae)
+register_agent("sundae-pipeline", _sundae_pipeline)

@@ -7,7 +7,7 @@ defines one tool class via the ``@tool`` decorator from
 Tools are grouped by concern:
 - **retrieval**: search, read_url, extract_from_url, fetch_js, fetch_json,
   ask_url, download
-- **sandbox**: python_exec, bash_exec, list_sandbox_files
+- **sandbox**: python_exec, bash_exec, list_sandbox_files, glob, grep
 - **extractors**: tag_files, save_extractor, apply_extractor,
   read_extraction, list_extractors
 - **utilities**: scratchpad, join_lists
@@ -30,6 +30,8 @@ from ds.agents.sundae.tools import (
     python_exec as _py_mod,
     bash_exec as _bash_mod,
     list_sandbox_files as _lsb_mod,
+    glob as _glob_mod,
+    grep as _grep_mod,
     save_extractor as _save_ext_mod,
     apply_extractor as _apply_ext_mod,
     read_extraction as _read_ext_mod,
@@ -56,6 +58,8 @@ _TOOLS = [
     (_py_mod.python_exec, "sandbox/python_exec"),
     (_bash_mod.bash_exec, "sandbox/bash_exec"),
     (_lsb_mod.list_sandbox_files, "sandbox/list_sandbox_files"),
+    (_glob_mod.glob, "sandbox/glob"),
+    (_grep_mod.grep, "sandbox/grep"),
     # Extractors — write once, apply to many
     (_tag_mod.tag_files, "extractors/tag_files"),
     (_save_ext_mod.save_extractor, "extractors/save_extractor"),

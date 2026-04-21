@@ -13,5 +13,6 @@ Public surface:
 import ds.config  # noqa: F401
 
 from ds.agents.sundae.agent import SundaeAgent
+from ds.agents.sundae.pipeline import SundaePipelineAgent
 
-__all__ = ["SundaeAgent"]
+__all__ = ["SundaeAgent", "SundaePipelineAgent"]

@@ -158,6 +158,71 @@ class StderrSink(Sink):
             color = _MAGENTA if ok else _RED
             return f"{ts_col}  {self._c(color, body)}"
 
+        if cat == "pipeline.question.start":
+            self._reset_tool_n()
+            q = self._clip(d.get("question", ""), 140)
+            qid = d.get("qid", "")
+            tag = f" {self._c(_DIM, '[' + qid + ']')}" if qid else ""
+            return f"{ts_col}  {self._c(_BOLD + _MAGENTA, '== pipeline Q:')} {self._c(_WHITE, q)}{tag}"
+
+        if cat == "pipeline.plan.start":
+            n = d.get("n", 0)
+            return f"{ts_col}  {self._c(_MAGENTA, f'-- planner: expanding into {n} sub-queries --')}"
+
+        if cat == "pipeline.plan.end":
+            queries = d.get("queries") or []
+            head = self._c(_MAGENTA, f"-- planner produced {len(queries)} sub-queries --")
+            lines = [f"{ts_col}  {head}"]
+            indent = " " * 15
+            for i, q in enumerate(queries, start=1):
+                lines.append(f"{indent}{self._c(_DIM + _MAGENTA, f'   [{i}] ')}{self._c(_WHITE, self._clip(q, 160))}")
+            return "\n".join(lines)
+
+        if cat == "pipeline.actor.start":
+            idx = d.get("index", "?")
+            angle = d.get("angle", "")
+            sub = self._clip(d.get("sub_query", ""), 140)
+            angle_tag = f" {self._c(_DIM, '[' + angle + ']')}" if angle else ""
+            return f"{ts_col}  {self._c(_BOLD + _CYAN, f'>> actor {idx} START')} {self._c(_WHITE, sub)}{angle_tag}"
+
+        if cat == "pipeline.actor.end":
+            idx = d.get("index", "?")
+            err = d.get("error") or ""
+            if err:
+                return f"{ts_col}  {self._c(_RED, f'<< actor {idx} FAIL ')}{self._clip(err, 160)}"
+            chars = int(d.get("chars", 0) or 0)
+            return f"{ts_col}  {self._c(_BOLD + _CYAN, f'<< actor {idx} done')}  {self._c(_DIM, f'({chars:,} chars)')}"
+
+        if cat == "pipeline.critic.start":
+            sub = self._clip(d.get("sub_query", ""), 140)
+            return f"{ts_col}  {self._c(_YELLOW, '?? critic scoring:')} {self._c(_DIM, sub)}"
+
+        if cat == "pipeline.critic.end":
+            overall = d.get("overall", 0.0)
+            trust = d.get("trust", "")
+            try:
+                overall_s = f"{float(overall):.2f}"
+            except (TypeError, ValueError):
+                overall_s = str(overall)
+            return f"{ts_col}  {self._c(_YELLOW, f'?? critic: overall={overall_s} trust={trust}')}"
+
+        if cat == "pipeline.synth.start":
+            n = d.get("actors", 0)
+            return f"{ts_col}  {self._c(_BOLD + _GREEN, f'** synthesizer: merging {n} actor answer(s) --')}"
+
+        if cat == "pipeline.synth.end":
+            chars = int(d.get("chars", 0) or 0)
+            return f"{ts_col}  {self._c(_BOLD + _GREEN, f'** synthesizer done ({chars:,} chars)')}"
+
+        if cat == "pipeline.question.end":
+            actors = d.get("actors", 0)
+            chars = int(d.get("chars", 0) or 0)
+            cost = d.get("cost") or {}
+            total_cost = cost.get("total_cost", 0.0)
+            calls = cost.get("calls", 0)
+            body = f"== pipeline done: {actors} actors, {chars:,} chars, {calls} LLM calls, ${total_cost:.4f}"
+            return f"{ts_col}  {self._c(_BOLD + _MAGENTA, body)}"
+
         if cat == "sub.dispatch":
             sub = d.get("sub_id", "")
             role = d.get("role", "")
