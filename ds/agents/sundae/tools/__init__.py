@@ -34,6 +34,8 @@ from ds.agents.sundae.tools import (
     python_exec as _py_mod,
     bash_exec as _bash_mod,
     list_sandbox_files as _lsb_mod,
+    glob as _glob_mod,
+    grep as _grep_mod,
     save_extractor as _save_ext_mod,
     apply_extractor as _apply_ext_mod,
     read_extraction as _read_ext_mod,
@@ -63,6 +65,8 @@ _TOOLS = [
     # Sandbox extras
     (_bash_mod.bash_exec, "sandbox/bash_exec"),
     (_lsb_mod.list_sandbox_files, "sandbox/list_sandbox_files"),
+    (_glob_mod.glob, "sandbox/glob"),
+    (_grep_mod.grep, "sandbox/grep"),
     # Extractor primitives (used internally by batch)
     (_tag_mod.tag_files, "extractors/tag_files"),
     (_save_ext_mod.save_extractor, "extractors/save_extractor"),
