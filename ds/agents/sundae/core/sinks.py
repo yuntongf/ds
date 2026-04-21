@@ -241,33 +241,57 @@ class StderrSink(Sink):
 
         # ── Ensemble pipeline events ───────────────────────────────
         if cat == "ensemble.start":
-            n = int(d.get("n_actors", 0) or 0)
+            n = int(d.get("n_workers", 0) or 0)
             q = self._clip(d.get("question", ""), 140)
-            body = f"E> ensemble start  n_actors={n}  q={q}"
+            body = f"E> ensemble start  n_workers={n}  q={q}"
             return f"{ts_col}  {self._c(_BOLD + _MAGENTA, body)}"
+
+        if cat == "ensemble.scout.start":
+            return f"{ts_col}  {self._c(_BOLD + _CYAN, 'E> scout start')}"
+
+        if cat == "ensemble.scout.end":
+            err = d.get("error", "")
+            if err:
+                return f"{ts_col}  {self._c(_RED, f'E< scout FAIL  {self._clip(err, 200)}')}"
+            preview = self._clip(d.get("answer_preview", ""), 200)
+            body = f"E< scout done  draft={preview}"
+            return f"{ts_col}  {self._c(_BOLD + _CYAN, body)}"
+
+        if cat == "ensemble.planner.start":
+            return f"{ts_col}  {self._c(_BOLD + _CYAN, 'E> planner start')}"
+
+        if cat == "ensemble.planner.end":
+            return self._render_planner_end(d, ts_col)
 
         if cat == "ensemble.synthesis":
             return self._render_synthesis(d, ts_col)
 
-        if cat == "ensemble.rewrites":
-            return self._render_rewrites(d, ts_col)
-
         if cat == "ensemble.actor.start":
             idx = d.get("index", "?")
+            label = str(d.get("label") or f"actor_{idx}")
             q = self._clip(d.get("query", ""), 140)
-            body = f">> actor_{idx} start  q={q}"
-            return f"{ts_col}  {self._c(_MAGENTA, body)}"
+            instruction = self._clip(d.get("instruction", "") or "", 140)
+            resumed = bool(d.get("resumed"))
+            tag = " (RESUMED from scout)" if resumed else ""
+            body = f">> {label} start{tag}  q={q}"
+            lines = [f"{ts_col}  {self._c(_MAGENTA, body)}"]
+            if instruction:
+                indent = " " * (12 + 2 + 3)
+                lines.append(f"{indent}{self._c(_CYAN, f'instruction: {instruction}')}")
+            return "\n".join(lines)
 
         if cat == "ensemble.actor.end":
             idx = d.get("index", "?")
+            label = str(d.get("label") or f"actor_{idx}")
             err = d.get("error", "")
             if err:
-                return f"{ts_col}  {self._c(_RED, f'<< actor_{idx} FAIL  {self._clip(err, 200)}')}"
+                return f"{ts_col}  {self._c(_RED, f'<< {label} FAIL  {self._clip(err, 200)}')}"
             preview = self._clip(d.get("answer_preview", ""), 160)
             cost = (d.get("cost") or {}).get("total_cost", 0.0)
             toks = (d.get("cost") or {}).get("total_tokens", 0)
+            resumed_tag = " (resumed)" if d.get("resumed") else ""
             body = (
-                f"<< actor_{idx} done  ${float(cost):.4f}  "
+                f"<< {label} done{resumed_tag}  ${float(cost):.4f}  "
                 f"{int(toks):,} tok  ans={preview}"
             )
             return f"{ts_col}  {self._c(_MAGENTA, body)}"
@@ -279,14 +303,16 @@ class StderrSink(Sink):
             return self._render_cost_summary(d, ts_col)
 
         if cat == "ensemble.end":
-            n = int(d.get("n_actors", 0) or 0)
+            # ``n`` is the worker count; the scout is always there so
+            # the actor total is worker_count + 1. We report both.
+            workers = int(d.get("n_workers", 0) or 0)
             errs = int(d.get("n_errored", 0) or 0)
             total = d.get("total_cost") or {}
             cost = float(total.get("total_cost", 0.0) or 0.0)
             toks = int(total.get("total_tokens", 0) or 0)
             ans = self._clip(d.get("answer_preview", ""), 120)
             body = (
-                f"E< ensemble done  n={n} err={errs}  "
+                f"E< ensemble done  scout+workers={1 + workers} err={errs}  "
                 f"${cost:.4f}  {toks:,} tok  ans={ans}"
             )
             return f"{ts_col}  {self._c(_BOLD + _MAGENTA, body)}"
@@ -296,17 +322,41 @@ class StderrSink(Sink):
 
     # ── Ensemble event renderers ───────────────────────────────────
 
-    def _render_rewrites(self, d: dict, ts_col: str) -> str:
-        """Compact list of the N queries the rewriter emitted."""
-        queries = d.get("queries") or []
+    def _render_planner_end(self, d: dict, ts_col: str) -> str:
+        """Print the planner's strategy + each worker assignment.
+
+        Full text — no clipping — because this drives the rest of the
+        run. Readers need to see exactly what each worker was asked.
+        """
+        strategy = str(d.get("strategy", "") or "").strip()
+        workers = d.get("workers") or []
         ts_width = 12
         indent_first = "  "
         indent_cont = " " * (ts_width + len(indent_first) + 3)
-        header = self._c(_MAGENTA, f"E> rewrites ({len(queries)})")
+        header = self._c(
+            _BOLD + _CYAN,
+            f"E< planner done  n_workers_planned={len(workers)}",
+        )
         lines = [f"{ts_col}{indent_first}{header}"]
-        for i, q in enumerate(queries):
-            qtxt = self._clip(q, 180)
-            lines.append(f"{indent_cont}{self._c(_DIM, f'[{i}] {qtxt}')}")
+        if strategy:
+            for ln in strategy.splitlines() or [strategy]:
+                lines.append(f"{indent_cont}{self._c(_DIM, '~ ' + ln)}")
+        for w in workers:
+            slot = w.get("slot", "?")
+            sub = str(w.get("sub_question", "") or "").strip()
+            rat = str(w.get("rationale", "") or "").strip()
+            crit = str(w.get("success_criteria", "") or "").strip()
+            lines.append(
+                f"{indent_cont}{self._c(_BOLD + _CYAN, f'→ worker_{slot}:')}"
+            )
+            if sub:
+                lines.append(f"{indent_cont}    {self._c(_CYAN, 'Q: ' + sub)}")
+            if rat:
+                lines.append(f"{indent_cont}    {self._c(_DIM, 'why: ' + rat)}")
+            if crit:
+                lines.append(
+                    f"{indent_cont}    {self._c(_DIM, 'done when: ' + crit)}"
+                )
         return "\n".join(lines)
 
     def _render_critique(self, d: dict, ts_col: str) -> str:

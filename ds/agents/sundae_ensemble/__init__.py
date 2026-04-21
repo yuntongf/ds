@@ -1,12 +1,17 @@
-"""Sundae-ensemble — query-rewrite + multi-actor + critic + synthesize.
+"""Sundae-ensemble — scout → planner → workers → verify → synthesize.
 
-Wraps N :class:`SundaeAgent` actors behind an orchestrator:
+Four-phase pipeline wrapping :class:`SundaeAgent`:
 
-1. A **rewriter** produces N equivalent queries from the user's question.
-2. **N sundae actors** run in parallel, each on one rewrite, returning an
-   answer + semantic-store projection (the structured evidence trail).
-3. A **critic** evaluates the answers against the question and traces.
-4. A **synthesizer** emits the final answer, informed by the critique.
+1. **Scout** — one actor runs a broad investigation on the question
+   and flags open questions with uncertainty markers.
+2. **Planner** — one LLM call turns the scout's open questions into
+   targeted sub-questions for specialist workers.
+3. **Workers** — ``n_workers`` actors run in parallel, each assigned
+   one sub-question and each inheriting a deep-copied scout state so
+   they skip entity identification.
+4. **Verify + synthesize** — the critic runs code to sanity-check the
+   union of claims; the synthesizer merges scout + workers into the
+   final answer.
 
 Public surface: :class:`SundaeEnsembleAgent` (implements ``ds.Agent``).
 """

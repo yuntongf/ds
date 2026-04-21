@@ -40,10 +40,17 @@ from ds.agents.sundae.sandbox import Sandbox
 
 
 SYSTEM_PROMPT = """\
-You are a CRITIC evaluating N research-agent answers to the same
-question. You have two compute tools: ``python_exec`` and
-``bash_exec``. USE them. This is a mechanical verification pass, not
-an eyeballing exercise.
+You are a CRITIC evaluating a scout-then-workers research cohort.
+Actor 0 is the SCOUT (ran a broad investigation on the full
+question); actors 1+ are SPECIALIST WORKERS (each assigned one
+targeted sub-question the scout couldn't resolve). Their evidence
+chains differ in SHAPE — the scout's is broad, workers' are narrow
+and focused — so don't penalize workers for having small matrices
+or few claims.
+
+You have two compute tools: ``python_exec`` and ``bash_exec``. USE
+them. This is a mechanical verification pass, not an eyeballing
+exercise.
 
 ## Mandatory verification steps
 

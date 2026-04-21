@@ -36,8 +36,10 @@ from ds.agents.sundae.core.loop import agentic_loop
 from ds.agents.sundae.core.sinks import StderrSink, TextFileSink
 from ds.agents.sundae.core.state import SundaeState
 from ds.agents.sundae.core.store import (
+    SemanticStore,
     project as _project_store,
     project_verbose as _project_store_verbose,
+    strip_directives as _strip_directives,
 )
 from ds.agents.sundae.core.tool import registry as _global_registry
 from ds.agents.sundae.sandbox import Sandbox
@@ -791,8 +793,21 @@ class SundaeAgent(Agent):
             "_cost_tracker": cost,
         }
 
+        # Injected fresh each call so "today" stays accurate across
+        # long-running processes. Kept as a separate system message so
+        # the main SYSTEM_PROMPT stays stable (prompt-cache-friendly).
+        from datetime import date as _date
+
+        today_msg = (
+            f"Today's date is {_date.today().isoformat()}. Use it when "
+            f"the question refers to \"current\", \"recent\", or an "
+            f"unspecified time window, and be mindful that data for the "
+            f"current year may be partial or unpublished."
+        )
+
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": today_msg},
             {"role": "user", "content": question},
         ]
         if instruction:
@@ -831,6 +846,24 @@ class SundaeAgent(Agent):
                 max_parallel_tools=self.max_parallel_tools,
                 store=state.store,
             )
+            # Fallback: loop ended without emitting text, but the store
+            # has content (claims / candidates / inferences). Usually
+            # means the model ran out of rounds mid-synthesis or
+            # emitted tool calls that returned nothing on the last
+            # turn. Rather than returning an empty answer when a valid
+            # one is sitting in the matrix, do a one-shot synthesis
+            # call from the store projection.
+            if not (final_text and final_text.strip()) and _store_has_content(
+                state.store
+            ):
+                final_text = _synthesize_from_store(
+                    router=self._router,
+                    model=resolved_model,
+                    question=question,
+                    store=state.store,
+                    caller=self.caller,
+                    cost_tracker=cost,
+                )
         finally:
             # Snapshot sandbox state *before* close — close may wipe it.
             try:
@@ -916,3 +949,118 @@ class SundaeAgent(Agent):
             bus.remove_sink(self._stderr_sink)
             self._stderr_sink = None
         self._router = None
+
+
+# ── Empty-answer fallback helpers ─────────────────────────────────────
+
+
+_STORE_SYNTH_SYSTEM = """\
+You are drafting a FINAL ANSWER from an already-populated research
+working memory. You cannot call tools. Read the WORKING MEMORY block
+and emit the answer to the user's question — ONLY the answer, no
+methodology, no preamble, no caveats.
+
+Format matches the question exactly:
+- Lists: one item per line, no bullets or numbering.
+- Numbers: the bare number. Units only if the question asked.
+- Pairs: "Name, Value" per line.
+- Use exact spellings, identifiers, and formatting from the claims.
+- Use FULL canonical names (``United States``, not ``US``;
+  ``New York City``, not ``NYC``; ``University``, not ``Univ.``)
+  unless the abbreviation IS the canonical name (OECD, UN, NASA).
+- Do NOT transform identifiers (roll numbers, case numbers, CIKs,
+  URLs, ids). Copy them verbatim from the claims.
+
+Always commit to the best answer the store supports. If the matrix
+has surviving candidates after eliminations, emit the survivors. If
+the store has claims but no candidate matrix, synthesize the answer
+from the claims directly. Even if the evidence is weak, emit the
+best-supported candidate / value / list — DO NOT emit canned defeat
+phrases like ``Insufficient evidence`` or ``Unable to determine``.
+"""
+
+
+def _store_has_content(store: "SemanticStore") -> bool:
+    """True if the store has any factual content worth synthesizing from.
+
+    Used as the gate for the empty-answer fallback: if the loop
+    returned nothing but the store has claims / candidates /
+    inferences, a one-shot synthesis from the store usually recovers
+    the answer.
+    """
+    return bool(
+        store.claims
+        or store.inferences
+        or store.candidates
+        or store.eliminations
+    )
+
+
+def _synthesize_from_store(
+    *,
+    router: Any,
+    model: str,
+    question: str,
+    store: "SemanticStore",
+    caller: str,
+    cost_tracker: CostTracker,
+) -> str:
+    """One-shot answer synthesis from the store's verbose projection.
+
+    Called when the main loop exits without emitting text but the
+    store has content (usually: scout ran out of rounds mid-synthesis,
+    or the final-answer turn generated an empty completion). Fires one
+    LLM call with no tools + the full evidence chain as context;
+    returns the scrubbed final text. Cost is folded into the caller's
+    tracker so the aggregate accounting stays correct.
+
+    Falls back to a best-effort programmatic extraction (surviving
+    candidates, one per line) if the LLM call itself fails.
+    """
+    projection = _project_store_verbose(store) or _project_store(store) or ""
+    user_prompt = (
+        f"Question:\n{question}\n\n"
+        f"WORKING MEMORY (populated store, no tools available):\n"
+        f"{projection}\n\n"
+        f"Emit the final answer now. Nothing else."
+    )
+    messages = [
+        {"role": "system", "content": _STORE_SYNTH_SYSTEM},
+        {"role": "user", "content": user_prompt},
+    ]
+    bus.emit(
+        Event(
+            "loop.empty_answer_fallback",
+            {
+                "caller": caller,
+                "store_claims": len(store.claims),
+                "store_candidates": len(store.candidates),
+                "store_eliminations": len(store.eliminations),
+            },
+        )
+    )
+    try:
+        resp = router.completion(
+            model=model,
+            messages=messages,
+            timeout=120,
+            stream=False,
+        )
+        if cost_tracker is not None:
+            info = cost_tracker.record(resp, model)
+            info["caller"] = caller + "-store-synth"
+            bus.emit(Event("llm.call", info))
+        text = (resp.choices[0].message.content or "").strip()
+        if text:
+            return _strip_directives(text)
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Programmatic fallback: list surviving candidates (not
+    # eliminated). Not always correct, but avoids returning empty when
+    # the matrix has an obvious answer.
+    eliminated = {e.candidate.lower() for e in store.eliminations}
+    survivors = [c.name for c in store.candidates if c.name.lower() not in eliminated]
+    if survivors:
+        return "\n".join(survivors)
+    return ""

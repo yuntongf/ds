@@ -264,16 +264,26 @@ def agentic_loop(
                         for tc in (prev_round["assistant"].get("tool_calls") or [])
                     }
                 )
+                # Grace period: keep the unabsorbed round's raw tool
+                # results visible ONE extra turn instead of stubbing
+                # them. Without this, the sliding window would drop
+                # those results next turn even though the LLM hasn't
+                # extracted anything from them — a reliable source of
+                # silently-lost work. The flag is consumed on the
+                # next ``_build_messages`` call (see the builder).
+                prev_round["unabsorbed_grace"] = True
                 pending_audit_note = (
                     f"UNABSORBED WARNING: last turn your tool calls "
                     f"({', '.join(tool_names) or 'unknown'}) returned "
                     f"{prev_tool_chars:,} characters of output and you emitted "
-                    f"no directive this turn. Those results are no longer in "
-                    f"your context. If you still need a fact from them, "
-                    f"re-call the tool now (cached — no cost) and emit a "
-                    f"CLAIM / DEAD_END / OPEN_QUESTION the SAME turn. If the "
-                    f"output was genuinely irrelevant, emit a DEAD_END for "
-                    f"that source so you don't repeat the query."
+                    f"no directive this turn. To avoid losing them, their raw "
+                    f"content is STILL visible in the most recent tool "
+                    f"messages for ONE more turn — absorb NOW with CLAIM / "
+                    f"DEAD_END / OPEN_QUESTION / INFER directives. After this "
+                    f"turn the content is gone; if you still need a fact, "
+                    f"re-call the tool (cached — no cost) and absorb the "
+                    f"same turn. If the output was genuinely irrelevant, "
+                    f"emit a DEAD_END so you don't repeat the query."
                 )
                 bus.emit(
                     Event(
@@ -283,6 +293,7 @@ def agentic_loop(
                             "round": round_num - 1,
                             "tool_chars": prev_tool_chars,
                             "tools": tool_names,
+                            "grace": True,
                         },
                     )
                 )
@@ -445,16 +456,26 @@ def _build_messages(
     # assistant/tool pairing is preserved — required by the OpenAI /
     # LiteLLM message-format contract — while raw tool output is only
     # ever shown once.
+    #
+    # Grace-period exception: if a round was flagged ``unabsorbed_grace``
+    # by the prior turn's audit (big tool output that the LLM didn't
+    # extract any directive from), keep its raw tool messages visible
+    # this one extra turn so the absorption warning has a real target
+    # to absorb from. Consume the flag inline so it only fires once.
     for r in visible[:-1]:
         msgs.append(r["assistant"])
-        for t in r["tool_msgs"]:
-            msgs.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": t.get("tool_call_id"),
-                    "content": _STALE_TOOL_STUB,
-                }
-            )
+        if r.get("unabsorbed_grace"):
+            msgs.extend(r["tool_msgs"])
+            r["unabsorbed_grace"] = False
+        else:
+            for t in r["tool_msgs"]:
+                msgs.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": t.get("tool_call_id"),
+                        "content": _STALE_TOOL_STUB,
+                    }
+                )
     # Most recent round: the one-shot absorption window. The model sees
     # raw tool output exactly once, right after the tool runs, and must
     # emit directives this turn to retain anything.
