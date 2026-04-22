@@ -658,6 +658,21 @@ class SundaeAgent(Agent):
     # so parallel actor traces stay readable in the shared sinks.
     caller: str = "sundae"
 
+    # The system prompt that seeds every answer() call. Subclasses
+    # (e.g. ``SundaeStateAgent``) override this with a tighter prompt
+    # that matches their reduced tool surface. Left as a regular
+    # field so a caller can also swap it at construction time
+    # without subclassing.
+    system_prompt: str = SYSTEM_PROMPT
+
+    # Whether to pass the :class:`SemanticStore` into the loop.
+    # ``True`` (default) gives every turn a WORKING MEMORY projection
+    # and activates directive absorption (CLAIM / INFER / etc.).
+    # ``False`` falls back to the loop's flat-history mode — no
+    # projection, no directives, messages just accumulate. Used by
+    # ``SundaeBareAgent`` to get a raw ReAct baseline for ablation.
+    use_state_store: bool = True
+
     _router: Any = field(default=None, init=False, repr=False)
     _stderr_sink: StderrSink | None = field(default=None, init=False, repr=False)
     _file_sinks: list = field(default_factory=list, init=False, repr=False)
@@ -792,7 +807,7 @@ class SundaeAgent(Agent):
         }
 
         messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": self.system_prompt},
             {"role": "user", "content": question},
         ]
         if instruction:
@@ -817,6 +832,12 @@ class SundaeAgent(Agent):
         bus.emit(Event("thinking", {"question": question[:120]}))
         final_text = ""
         docs_in_sandbox = 0
+        # ``store=state.store`` → projection + directives + sliding
+        # window (the "with-state" flavor). ``store=None`` → flat
+        # message history, no projection (the truly-bare flavor
+        # used by ``SundaeBareAgent``). Toggled via the
+        # ``use_state_store`` field.
+        loop_store = state.store if self.use_state_store else None
         try:
             final_text = agentic_loop(
                 router=self._router,
@@ -829,7 +850,7 @@ class SundaeAgent(Agent):
                 caller=self.caller,
                 cost_tracker=cost,
                 max_parallel_tools=self.max_parallel_tools,
-                store=state.store,
+                store=loop_store,
             )
         finally:
             # Snapshot sandbox state *before* close — close may wipe it.

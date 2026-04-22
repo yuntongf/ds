@@ -55,6 +55,21 @@ def _sundae(**kw):
     return SundaeAgent(**kw)
 
 
+def _sundae_bare(**kw):
+    from ds.agents.sundae_bare import SundaeBareAgent
+    return SundaeBareAgent(**kw)
+
+
+def _sundae_state(**kw):
+    from ds.agents.sundae_state import SundaeStateAgent
+    return SundaeStateAgent(**kw)
+
+
+def _sundae_sandbox(**kw):
+    from ds.agents.sundae_sandbox import SundaeSandboxAgent
+    return SundaeSandboxAgent(**kw)
+
+
 def _sundae_ensemble(**kw):
     from ds.agents.sundae_ensemble import SundaeEnsembleAgent
     return SundaeEnsembleAgent(**kw)
@@ -84,4 +99,7 @@ register_agent("openai-code", _openai_code)
 register_agent("dummy", _dummy)
 register_agent("deep-research", _deep_research)
 register_agent("sundae", _sundae)
+register_agent("sundae-bare", _sundae_bare)
+register_agent("sundae-state", _sundae_state)
+register_agent("sundae-sandbox", _sundae_sandbox)
 register_agent("sundae-ensemble", _sundae_ensemble)

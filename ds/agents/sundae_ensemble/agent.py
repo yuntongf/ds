@@ -38,13 +38,13 @@ class SundaeEnsembleAgent(Agent):
     model: str = "auto"
     subagent_model: str = ""
     rewriter_model: str = ""  # empty → use ``model``
-    critic_model: str = ""    # empty → use ``model``
+    critic_model: str = ""  # empty → use ``model``
     synthesizer_model: str = ""  # empty → use ``model``
 
     n_actors: int = 3
     parallel: bool = True
-    # Per-actor ReAct round cap. Tight by design: even at n_actors=3 the
-    # pipeline does 3 × 35 = 105 actor rounds per question, enough for
+    # Per-actor ReAct round cap. Tight by design: even at n_actors=4 the
+    # pipeline does 4 × 35 = 140 actor rounds per question, enough for
     # real work but bounded enough that a stuck actor can't torch the
     # cost budget on its own.
     max_rounds: int = 35

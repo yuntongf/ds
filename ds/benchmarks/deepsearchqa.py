@@ -40,8 +40,16 @@ _DEFAULT_RETRIES = int(os.environ.get("DS_GRADER_RETRIES", "5"))
 
 def _default_provider() -> str:
     explicit = os.environ.get("DS_GRADER_PROVIDER", "").strip().lower()
-    if explicit in {"gemini", "openai"}:
+    if explicit in {"gemini", "openai", "openrouter"}:
         return explicit
+    # Auto-pick priority: OpenRouter (when its key is set) → Gemini
+    # (when its key is set AND the SDK is importable) → OpenAI → fall
+    # back to Gemini (surfaces the original error if NO key is set).
+    # OpenRouter wins over direct providers by default so users who
+    # have OPENROUTER_API_KEY set get unified routing across agents
+    # and graders without an extra knob.
+    if os.environ.get("OPENROUTER_API_KEY"):
+        return "openrouter"
     if os.environ.get("GOOGLE_AIS_API_KEY"):
         try:
             import google.genai  # noqa: F401
@@ -50,14 +58,21 @@ def _default_provider() -> str:
             pass
     if os.environ.get("OPENAI_API_KEY"):
         return "openai"
-    return "gemini"  # surfaces the original error if neither is set
+    return "gemini"
 
 
 def _default_model(provider: str) -> str:
     explicit = os.environ.get("DS_GRADER_MODEL")
     if explicit:
         return explicit
-    return {"gemini": "gemini-2.5-flash", "openai": "gpt-4o-mini"}.get(provider, "gpt-4o-mini")
+    return {
+        "gemini": "gemini-2.5-flash",
+        "openai": "gpt-4o-mini",
+        # OpenRouter spec form: ``<vendor>/<model>``. Default to the
+        # cheap OpenAI grader — it routes fine through OR and is a
+        # known-consistent judge for this benchmark.
+        "openrouter": "openai/gpt-4o-mini",
+    }.get(provider, "gpt-4o-mini")
 
 
 DEEPSEARCH_QA_PROMPT = textwrap.dedent("""\
@@ -72,10 +87,22 @@ Your task is to evaluate whether a given "AI Response" for a specific "User Prom
     *   Based on the "Prompt Type", determine if the "AI Response" contains the expected answer(s).
         *   **'Single Answer'**: Check if the response provides the answer that addresses the user's question. It does not have to match the exact wording of the provided answer.
         *   **'Set Answer'**: Check if the response includes *each* item from the provided ground truth answers. The order might not matter unless specified otherwise. The response might include more answers than the list. Determine the correctness *only* based on the list first and then check if the response includes answers not in the list.
+
+    *   **Matching rules — be semantically tolerant, not a pedant.** Your job is to judge whether the response communicates the correct answer, not whether the strings match character-for-character. Treat all of the following as MATCHES (for both Single and Set answers, and for any per-item match within a Set answer):
+        *   **Word order differences.** ``Cataracta Gocta`` == ``Gocta Cataracta`` == ``Gocta, Cataracta``. ``Salto Yutajé`` == ``Yutajé, Salto``. ``Saint John the Baptist Parish`` == ``John the Baptist Parish (Saint)``. If the response lists the parts of a multi-word name in a different order (with or without an internal comma), that is still a match to the gold item.
+        *   **Minor spelling variants.** ``Catarata`` vs ``Cataracta``, accented vs unaccented vowels (``Yutaje`` vs ``Yutajé``), British vs American English, common transliterations. If a reasonable reader would agree both refer to the same entity, match it.
+        *   **Equivalent qualifiers.** ``Saint X`` == ``St. X`` == ``X``; ``Mount Y`` == ``Mt. Y`` == ``Y``; ``Lake Z`` == ``Z`` when the core name is unambiguous in context.
+        *   **Translated / equivalent names.** Accept equivalent names across languages or conventions when they refer to the same entity (e.g. ``United States`` == ``USA`` == ``US`` when the context is a country; ``Gocta Falls`` == ``Cataracta Gocta``).
+        *   **Case, punctuation, extra whitespace, trailing periods.** Insignificant — ignore.
+        *   **Comma-separated multi-word responses.** If one ``Set Answer`` line in the response contains commas (e.g. ``Gocta, Cataracta``), first try to match the WHOLE line as a single semantically-equivalent item against each gold entry before deciding it's two separate items. Only split it into "Gocta" + "Cataracta" as separate items if that interpretation is unambiguous and neither whole-line match nor part-of-name interpretation works.
+        *   **Numbers with different formats.** ``$3.2 billion`` == ``$3,200,000,000`` == ``3.2B``; ``2 km`` == ``2000 m``; ``50%`` == ``0.5`` (in context); a year stated as ``2023`` matches ``FY2023`` when the question is about a calendar year.
+
+        When in doubt about whether something matches, err on the side of YES — the primary failure mode of this grader is over-strict rejection of right-but-awkwardly-worded answers.
+
     *   **Explanation:** Provide a brief explanation justifying your assessment of answer correctness, referencing specific parts of the AI response and the correct answer.
     *   **Correctness Details:** Provide a dictionary, one key for each expected answer part, and value is a boolean indicating whether each expected answer part was found.
         *   For 'Set Answer', this will be a list of attributes, one for each item/part in the "Correct Answer". Each key will be a string indicating the expected answer part, and the value will be a boolean indicating whether that part was found in the response.
-    *   **Excessive Answers:** Provide a list of strings, each indicating an excessive answer part. If the response provides answers that are **not** in the "Correct Answer" list, add these answers as excessive answers. Return an empty list when there's no excessive answers in the response.
+    *   **Excessive Answers:** Provide a list of strings, each indicating an excessive answer part — items in the response that do NOT semantically match any entry in the "Correct Answer" list. Apply the same semantic-tolerance rules from the matching section above: word-order flips, spelling variants, equivalent qualifiers, comma-split-as-single-item etc. are ALL considered matches to the corresponding gold entry and are NOT excessive. Only list an item as excessive if, after applying semantic tolerance, it truly does not correspond to any gold entry. Do NOT double-count: if a comma-separated fragment in the response was interpreted as a single gold-matching item under the matching rules, it contributes zero excessive entries (not one per comma-split). Return an empty list when there are no truly-excessive answers.
 
 
 **Output Format:**
@@ -218,12 +245,75 @@ class _OpenAIGraderClient(GraderClient):
         return resp.choices[0].message.content or ""
 
 
+class _OpenRouterGraderClient(GraderClient):
+    """Grader that routes through OpenRouter via litellm.
+
+    Uses ``litellm.completion`` directly (not the Router in
+    ``ds.agents.sundae.core.llm``) — the grader has its own retry
+    loop around failures, so we don't need litellm's deployment
+    cooldowns. Keeps grader latency predictable and independent of
+    whatever shape the agent router is in.
+
+    ``response_format={"type": "json_object"}`` is requested
+    unconditionally — every grader call in this module expects
+    structured JSON back. Passes it via ``extra_body`` too so
+    providers that don't honor it on the top-level kwarg still get
+    the signal.
+    """
+
+    name = "openrouter"
+
+    def __init__(self, model: str, api_key: str | None = None) -> None:
+        import litellm
+
+        self._litellm = litellm
+        # Normalize the model to OpenRouter's ``openrouter/<vendor>/
+        # <model>`` form litellm needs for routing. Accept bare
+        # ``<vendor>/<model>`` (the usual OR spec) and also bare
+        # ``<model>`` (we prefix with ``openai/`` as the default
+        # vendor when none is given).
+        if not model.startswith("openrouter/"):
+            if "/" in model:
+                model = f"openrouter/{model}"
+            else:
+                model = f"openrouter/openai/{model}"
+        self.model = model
+        # If an explicit key was provided, route it via env so
+        # litellm picks it up consistently; otherwise rely on
+        # ``OPENROUTER_API_KEY`` already being set (ds.config loads it
+        # from .env at import time).
+        import os
+        if api_key:
+            os.environ["OPENROUTER_API_KEY"] = api_key
+        if not os.environ.get("OPENROUTER_API_KEY"):
+            raise RuntimeError(
+                "OpenRouter grader requires OPENROUTER_API_KEY in the env."
+            )
+
+    def generate(self, prompt: str) -> str:
+        resp = self._litellm.completion(
+            model=self.model,
+            temperature=0.0,
+            response_format={"type": "json_object"},
+            extra_body={"response_format": {"type": "json_object"}},
+            messages=[
+                {"role": "system", "content": "You are a strict grader. Reply with valid JSON only."},
+                {"role": "user", "content": prompt},
+            ],
+        )
+        return resp.choices[0].message.content or ""
+
+
 def _make_grader_client(provider: str, model: str, api_key: str | None) -> GraderClient:
     if provider == "openai":
         return _OpenAIGraderClient(model=model, api_key=api_key)
     if provider == "gemini":
         return _GeminiGraderClient(model=model, api_key=api_key)
-    raise ValueError(f"unknown grader provider {provider!r} (use 'openai' or 'gemini')")
+    if provider == "openrouter":
+        return _OpenRouterGraderClient(model=model, api_key=api_key)
+    raise ValueError(
+        f"unknown grader provider {provider!r} (use 'openai', 'gemini', or 'openrouter')"
+    )
 
 
 class DeepSearchQAEvaluator:

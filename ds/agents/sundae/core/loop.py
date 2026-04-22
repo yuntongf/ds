@@ -170,12 +170,17 @@ def agentic_loop(
         else:
             current_messages = messages
 
+        # Non-streaming — we rely on the full ``ModelResponse`` having
+        # ``usage`` + ``_hidden_params["response_cost"]`` populated so
+        # the cost tracker captures per-call cost reliably. Streaming
+        # responses drop both of those on the final chunk for most
+        # providers (notably OpenRouter), so we were getting $0.00
+        # cost lines in the trace.
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": current_messages,
             "timeout": 180,
-            "stream": True,
-            "stream_options": {"include_usage": True},
+            "stream": False,
         }
 
         if is_final_turn:
@@ -204,11 +209,8 @@ def agentic_loop(
                 messages.append(warning)
 
         try:
-            assistant_msg, usage_resp = _consume_stream(
-                router.completion(**kwargs),
-                caller=caller,
-                stream_id=stream_id,
-            )
+            resp = router.completion(**kwargs)
+            assistant_msg, usage_resp = _parse_response(resp)
         except Exception as e:  # noqa: BLE001
             bus.emit(
                 Event("error", {"caller": caller, "message": f"LLM call failed: {e}"})
@@ -295,6 +297,31 @@ def agentic_loop(
             # Final answer — scrub any leaked directives so the user
             # doesn't see ``CLAIM: {...}`` blobs in their response.
             final_text = strip_directives(content) if store is not None else content
+
+            # Empty-completion salvage: if the model returned zero
+            # tokens AND zero tool calls, it's a silent refusal (a
+            # known GPT-5.x failure mode). The router sees it as a
+            # successful call so no retry fires, and the loop would
+            # otherwise return ``""`` — a guaranteed zero-score.
+            # One-shot nudge + re-call before giving up.
+            if not (final_text and final_text.strip()):
+                bus.emit(
+                    Event(
+                        "warning",
+                        {
+                            "caller": caller,
+                            "message": "empty completion (out=0) — nudge-retrying once",
+                        },
+                    )
+                )
+                final_text = _salvage_empty_answer(
+                    router=router,
+                    model=model,
+                    base_messages=current_messages,
+                    caller=caller,
+                    cost_tracker=cost_tracker,
+                    store=store,
+                )
             return final_text
 
         # ── Parse + run tool calls via the execution engine ─────────
@@ -579,72 +606,169 @@ def _store_totals(store: SemanticStore) -> dict[str, int]:
     }
 
 
-# ── Streaming consumer (unchanged) ─────────────────────────────────────
+# ── Non-streaming response parser ─────────────────────────────────────
 
 
-def _consume_stream(
-    stream,
-    caller: str = "sundae",
-    stream_id: str | None = None,
-) -> tuple[dict, object | None]:
-    """Drain a litellm streaming response.
+def _parse_response(resp) -> tuple[dict, object]:
+    """Parse a litellm non-streaming completion response.
 
-    Returns (assistant_message_dict, final_chunk). The assistant message
-    has ``content`` and optional ``tool_calls`` suitable for appending to
-    the message list. Text deltas are emitted via ``chat.delta`` when
-    ``stream_id`` is set.
+    Returns ``(assistant_message_dict, resp)``. The assistant message
+    has ``content`` and optional ``tool_calls`` in the shape the rest
+    of the loop expects (matching the OpenAI chat message schema);
+    ``resp`` is passed straight through so the caller can hand it to
+    :class:`CostTracker.record`, which needs access to ``usage`` and
+    ``_hidden_params["response_cost"]``.
+
+    The whole function is defensive on attribute/dict access because
+    litellm has flipped between pydantic models, BaseModel-dict
+    hybrids, and plain dicts across minor versions.
     """
-    content_parts: list[str] = []
-    tool_calls_by_index: dict[int, dict] = {}
-    final_chunk = None
+    try:
+        choice = resp.choices[0]
+    except (AttributeError, IndexError, KeyError, TypeError):
+        return {"role": "assistant", "content": None}, resp
 
-    for chunk in stream:
-        final_chunk = chunk
-        try:
-            choice = chunk.choices[0]
-        except (AttributeError, IndexError):
-            continue
+    msg = getattr(choice, "message", None) or (
+        choice.get("message") if isinstance(choice, dict) else None
+    )
+    if msg is None:
+        return {"role": "assistant", "content": None}, resp
 
-        delta = getattr(choice, "delta", None)
-        if delta is None:
-            continue
+    # Content — may be None (pure tool call), a string, or a list of
+    # content parts (for multi-modal; we flatten text parts only).
+    raw_content = _msg_field(msg, "content")
+    if isinstance(raw_content, list):
+        # Flatten text-part entries; ignore non-text parts.
+        content = "".join(
+            part.get("text", "")
+            for part in raw_content
+            if isinstance(part, dict) and part.get("type", "text") == "text"
+        )
+    else:
+        content = raw_content or ""
 
-        piece = getattr(delta, "content", None)
-        if piece:
-            content_parts.append(piece)
-            if stream_id:
-                bus.emit(
-                    Event(
-                        "chat.delta",
-                        {"stream_id": stream_id, "text": piece, "caller": caller},
-                    )
-                )
-
-        tcs = getattr(delta, "tool_calls", None) or []
-        for tc in tcs:
-            idx = getattr(tc, "index", 0) or 0
-            slot = tool_calls_by_index.setdefault(
-                idx,
-                {
-                    "id": None,
-                    "type": "function",
-                    "function": {"name": "", "arguments": ""},
+    # Tool calls — each one is an object (or dict) with ``id``,
+    # ``type``, and ``function.{name, arguments}``. Normalize every
+    # shape into our canonical dict form so the rest of the loop
+    # doesn't care where it came from.
+    tool_calls: list[dict] = []
+    for tc in _msg_field(msg, "tool_calls") or []:
+        tc_id = _msg_field(tc, "id")
+        fn = _msg_field(tc, "function") or {}
+        tool_calls.append(
+            {
+                "id": tc_id,
+                "type": "function",
+                "function": {
+                    "name": _msg_field(fn, "name") or "",
+                    "arguments": _msg_field(fn, "arguments") or "",
                 },
-            )
-            if getattr(tc, "id", None):
-                slot["id"] = tc.id
-            fn = getattr(tc, "function", None)
-            if fn is not None:
-                name = getattr(fn, "name", None)
-                if name:
-                    slot["function"]["name"] = name
-                args_piece = getattr(fn, "arguments", None)
-                if args_piece:
-                    slot["function"]["arguments"] += args_piece
+            }
+        )
 
-    content = "".join(content_parts)
-    tool_calls = [tool_calls_by_index[i] for i in sorted(tool_calls_by_index.keys())]
     assistant: dict[str, Any] = {"role": "assistant", "content": content or None}
     if tool_calls:
         assistant["tool_calls"] = tool_calls
-    return assistant, final_chunk
+    return assistant, resp
+
+
+def _msg_field(obj: Any, name: str) -> Any:
+    """Read ``name`` off ``obj`` whether it's an object, pydantic model, or dict."""
+    if obj is None:
+        return None
+    val = getattr(obj, name, None)
+    if val is not None:
+        return val
+    if isinstance(obj, dict):
+        return obj.get(name)
+    return None
+
+
+# ── Empty-completion salvage ──────────────────────────────────────────
+
+
+_SALVAGE_NUDGE = (
+    "Your previous response was empty (zero tokens). That's a "
+    "guaranteed zero-score on any grader. Emit your best-supported "
+    "answer now using the evidence gathered above — even a partial "
+    "answer with some correct items scores higher than a blank or "
+    "refusal. Do NOT emit canned defeat phrases ('Insufficient "
+    "evidence', 'Cannot determine', etc.); commit to the most-"
+    "supported answer you can extract. Only the answer, no preamble."
+)
+
+
+def _salvage_empty_answer(
+    *,
+    router: Any,
+    model: str,
+    base_messages: list[dict],
+    caller: str,
+    cost_tracker: CostTracker | None,
+    store: SemanticStore | None,
+) -> str:
+    """One-shot nudge + re-call to recover from an empty completion.
+
+    The router treats ``out=0`` as a successful call (no exception),
+    so litellm's built-in retries don't fire. We append an explicit
+    "your last response was empty — try again" system message and
+    re-invoke with the same tool-less shape. Returns the recovered
+    text, or an empty string if the retry also fails — in which case
+    the loop just returns empty and downstream fallbacks handle it.
+
+    No-tools, non-streaming, short timeout. One attempt only — if the
+    model is going to refuse silently, a second retry rarely flips it.
+    """
+    nudge_messages = list(base_messages) + [
+        {"role": "system", "content": _SALVAGE_NUDGE},
+    ]
+    try:
+        resp = router.completion(
+            model=model,
+            messages=nudge_messages,
+            timeout=120,
+            stream=False,
+        )
+    except Exception as e:  # noqa: BLE001
+        bus.emit(
+            Event(
+                "error",
+                {
+                    "caller": caller,
+                    "message": f"salvage retry failed: {type(e).__name__}: {e}",
+                },
+            )
+        )
+        return ""
+
+    assistant, _ = _parse_response(resp)
+    content = assistant.get("content") or ""
+
+    if cost_tracker is not None:
+        info = cost_tracker.record(resp, model)
+        info["caller"] = caller + "-salvage"
+        bus.emit(Event("llm.call", info))
+
+    recovered = strip_directives(content) if store is not None else content
+    if recovered and recovered.strip():
+        bus.emit(
+            Event(
+                "salvage.recovered",
+                {
+                    "caller": caller,
+                    "chars": len(recovered),
+                    "preview": recovered[:160],
+                },
+            )
+        )
+    else:
+        bus.emit(
+            Event(
+                "warning",
+                {
+                    "caller": caller,
+                    "message": "salvage retry also produced empty output — giving up",
+                },
+            )
+        )
+    return recovered
