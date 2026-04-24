@@ -45,6 +45,11 @@ def _sundae(**kw):
     return SundaeAgent(**kw)
 
 
+def _dsql(**kw):
+    from ds.agents.dsql import DsqlAgent
+    return DsqlAgent(**kw)
+
+
 def _pick_search_provider():
     import os
     if os.environ.get("GOOGLE_AIS_API_KEY"):
@@ -67,3 +72,4 @@ register_agent("openai", _openai)
 register_agent("dummy", _dummy)
 register_agent("deep-research", _deep_research)
 register_agent("sundae", _sundae)
+register_agent("dsql", _dsql)

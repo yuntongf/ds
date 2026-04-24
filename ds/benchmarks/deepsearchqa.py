@@ -40,7 +40,7 @@ _DEFAULT_RETRIES = int(os.environ.get("DS_GRADER_RETRIES", "5"))
 
 def _default_provider() -> str:
     explicit = os.environ.get("DS_GRADER_PROVIDER", "").strip().lower()
-    if explicit in {"gemini", "openai"}:
+    if explicit in {"gemini", "openai", "openrouter"}:
         return explicit
     if os.environ.get("GOOGLE_AIS_API_KEY"):
         try:
@@ -50,14 +50,20 @@ def _default_provider() -> str:
             pass
     if os.environ.get("OPENAI_API_KEY"):
         return "openai"
-    return "gemini"  # surfaces the original error if neither is set
+    if os.environ.get("OPENROUTER_API_KEY"):
+        return "openrouter"
+    return "gemini"  # surfaces the original error if none is set
 
 
 def _default_model(provider: str) -> str:
     explicit = os.environ.get("DS_GRADER_MODEL")
     if explicit:
         return explicit
-    return {"gemini": "gemini-2.5-flash", "openai": "gpt-4o-mini"}.get(provider, "gpt-4o-mini")
+    return {
+        "gemini": "gemini-2.5-flash",
+        "openai": "gpt-4o-mini",
+        "openrouter": "openai/gpt-4o-mini",
+    }.get(provider, "gpt-4o-mini")
 
 
 DEEPSEARCH_QA_PROMPT = textwrap.dedent("""\
@@ -218,12 +224,72 @@ class _OpenAIGraderClient(GraderClient):
         return resp.choices[0].message.content or ""
 
 
+class _OpenRouterGraderClient(GraderClient):
+    name = "openrouter"
+
+    def __init__(self, model: str, api_key: str | None = None) -> None:
+        _quiet_litellm_loggers()
+        import litellm
+        self.model = model if model.startswith("openrouter/") else f"openrouter/{model}"
+        self.api_key = api_key or os.environ.get("OPENROUTER_API_KEY")
+        if not self.api_key:
+            raise RuntimeError("OPENROUTER_API_KEY is not set")
+        self._completion = litellm.completion
+
+    def generate(self, prompt: str) -> str:
+        resp = self._completion(
+            model=self.model,
+            api_key=self.api_key,
+            messages=[
+                {"role": "system", "content": "You are a strict grader. Reply with valid JSON only."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.0,
+            response_format={"type": "json_object"},
+        )
+        return resp.choices[0].message.content or ""
+
+
+_LITELLM_QUIETED = False
+
+
+def _quiet_litellm_loggers() -> None:
+    global _LITELLM_QUIETED
+    if _LITELLM_QUIETED:
+        return
+    try:
+        import litellm
+        litellm.suppress_debug_info = True
+        litellm.set_verbose = False
+    except Exception:  # noqa: BLE001
+        pass
+    for name in (
+        "LiteLLM",
+        "LiteLLM Router",
+        "litellm",
+        "litellm.router",
+        "litellm.utils",
+        "httpx",
+        "httpcore",
+    ):
+        logger = logging.getLogger(name)
+        logger.setLevel(logging.WARNING)
+        for handler in list(logger.handlers):
+            logger.removeHandler(handler)
+        logger.propagate = False
+    _LITELLM_QUIETED = True
+
+
 def _make_grader_client(provider: str, model: str, api_key: str | None) -> GraderClient:
     if provider == "openai":
         return _OpenAIGraderClient(model=model, api_key=api_key)
     if provider == "gemini":
         return _GeminiGraderClient(model=model, api_key=api_key)
-    raise ValueError(f"unknown grader provider {provider!r} (use 'openai' or 'gemini')")
+    if provider == "openrouter":
+        return _OpenRouterGraderClient(model=model, api_key=api_key)
+    raise ValueError(
+        f"unknown grader provider {provider!r} (use 'openai', 'gemini', or 'openrouter')"
+    )
 
 
 class DeepSearchQAEvaluator:
