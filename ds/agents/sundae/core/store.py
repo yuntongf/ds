@@ -23,7 +23,6 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-
 # ── Entry types ────────────────────────────────────────────────────────
 
 
@@ -434,7 +433,7 @@ def strip_directives(text: str) -> str:
         brace_start = m.end() - 1
         brace_end = _find_matching_brace(text, brace_start)
         if brace_end == -1:
-            pieces.append(text[m.start():])
+            pieces.append(text[m.start() :])
             break
         pos = brace_end + 1
     cleaned = "".join(pieces)
@@ -771,9 +770,7 @@ def _claim_year(claim_scope: str) -> str:
     return m.group(1) if m else ""
 
 
-def _row_warning(
-    store: SemanticStore, candidate: str, cond_ids: list[str]
-) -> str:
+def _row_warning(store: SemanticStore, candidate: str, cond_ids: list[str]) -> str:
     """Look for cells whose evidence year doesn't match the condition's
     target year. Returns a short hint or ``""`` when clean."""
     nm = candidate.lower()
@@ -892,9 +889,10 @@ def _format_matrix(store: SemanticStore) -> str:
         for el in store.eliminations:
             per_cond.setdefault(el.condition or "?", []).append(el)
         for cid, items in per_cond.items():
-            names = ", ".join(f"{e.candidate}({_truncate(e.reason, 24)})"
-                              if e.reason else e.candidate
-                              for e in items[:5])
+            names = ", ".join(
+                f"{e.candidate}({_truncate(e.reason, 24)})" if e.reason else e.candidate
+                for e in items[:5]
+            )
             extra = f", +{len(items) - 5} more" if len(items) > 5 else ""
             rows.append(f"⛔ {len(items)} eliminated on {cid}: {names}{extra}")
 
@@ -944,8 +942,17 @@ def _format_claims(store: SemanticStore, limit: int = 30) -> str:
 
 
 _DELTA_KEYWORDS = (
-    "delta", "change", "increase", "decrease", "rise", "drop",
-    "diff", "gap", "growth", "decline", "shift",
+    "delta",
+    "change",
+    "increase",
+    "decrease",
+    "rise",
+    "drop",
+    "diff",
+    "gap",
+    "growth",
+    "decline",
+    "shift",
 )
 
 
@@ -989,9 +996,8 @@ def _detect_pending_deltas(store: SemanticStore) -> str:
         extra = f" +{len(cands) - 5}" if len(cands) > 5 else ""
         parts.append(f"{cid}: {names}{extra}")
     return (
-        "; ".join(parts)
-        + " (run python_exec to compute deltas from claims, print "
-          "INFER/ELIMINATE — don't do arithmetic in your head)"
+        "; ".join(parts) + " (run python_exec to compute deltas from claims, print "
+        "INFER/ELIMINATE — don't do arithmetic in your head)"
     )
 
 
@@ -1030,15 +1036,13 @@ def project(store: SemanticStore) -> str:
                 de.domain + (f" → {_truncate(de.reason, 40)}" if de.reason else "")
                 for de in store.dead_ends[:5]
             )
-            + (f" (+{len(store.dead_ends)-5})" if len(store.dead_ends) > 5 else "")
+            + (f" (+{len(store.dead_ends) - 5})" if len(store.dead_ends) > 5 else "")
         )
     if store.shortcuts:
         headline_bits.append(
             "SHORTCUTS: "
             + "; ".join(
-                sc.pattern + (
-                    f" → {', '.join(sc.yields)}" if sc.yields else ""
-                )
+                sc.pattern + (f" → {', '.join(sc.yields)}" if sc.yields else "")
                 for sc in store.shortcuts[:5]
             )
         )
@@ -1086,7 +1090,9 @@ def project_verbose(store: SemanticStore) -> str:
         sections.append("### Claims (with sources)\n" + _format_claims_verbose(store))
 
     if store.inferences:
-        sections.append("### Inferences (with parents)\n" + _format_inferences_verbose(store))
+        sections.append(
+            "### Inferences (with parents)\n" + _format_inferences_verbose(store)
+        )
 
     if store.eliminations:
         sections.append("### Eliminations\n" + _format_eliminations_verbose(store))
