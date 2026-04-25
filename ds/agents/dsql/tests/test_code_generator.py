@@ -60,26 +60,60 @@ def test_parses_dsql_block_with_inline_comments():
     assert len(out.lines) == 1
 
 
-def test_parses_multi_line_code_block():
-    response = (
+def test_multi_statement_response_is_rejected():
+    multi = (
         "```dsql\n"
-        "# do the whole pipeline in one go\n"
+        "# the LLM tried to do the whole pipeline in one go\n"
         'urls = web_search("q")\n'
         'page = fetch(urls[0])\n'
-        'answer = sem_extract("q?", page)\n'
-        "return answer\n"
+        "```"
+    )
+    good = '```dsql\n# one statement is OK\nurls = web_search("q")\n```'
+    gen = _gen_from_responses([multi, good])
+    out = gen.generate(_ctx())
+    assert len(out.lines) == 1
+    assert "web_search" in out.code
+
+
+def test_multi_statement_response_exhausts_retries():
+    multi = '```dsql\nurls = web_search("q")\nreturn urls\n```'
+    gen = _gen_from_responses([multi, multi, multi, multi])
+    try:
+        gen.generate(_ctx())
+    except CodeGenerationError as e:
+        assert "EXACTLY ONE" in str(e) or "one DSQL" in str(e).lower()
+        return
+    raise AssertionError("expected CodeGenerationError")
+
+
+def test_bare_code_without_fence_also_works():
+    # Single statement, no fence — should still parse.
+    response = 'x = web_search("q")'
+    gen = _gen_from_responses([response])
+    out = gen.generate(_ctx())
+    assert len(out.lines) == 1
+
+
+def test_comments_do_not_count_toward_one_statement_cap():
+    response = (
+        "```dsql\n"
+        "# reasoning line one\n"
+        "# reasoning line two\n"
+        "# reasoning line three\n"
+        'urls = web_search("q")  # trailing comment also fine\n'
+        "# trailing comment after the statement\n"
         "```"
     )
     gen = _gen_from_responses([response])
     out = gen.generate(_ctx())
-    assert len(out.lines) == 4
+    assert len(out.lines) == 1
 
 
-def test_bare_code_without_fence_also_works():
-    response = 'x = web_search("q")\nreturn x'
+def test_return_alone_is_a_valid_one_statement_turn():
+    response = "```dsql\nreturn x\n```"
     gen = _gen_from_responses([response])
     out = gen.generate(_ctx())
-    assert len(out.lines) == 2
+    assert len(out.lines) == 1
 
 
 def test_retries_on_bad_output_then_succeeds():

@@ -17,7 +17,7 @@ gemini = ["google-genai>=0.3"]
 anthropic = ["anthropic>=0.30"]
 firecrawl = ["firecrawl-py>=1.0"]
 sundae = ["litellm>=1.50"]
-dsql = ["litellm>=1.50", "firecrawl-py>=1.0"]
+dsql = ["litellm>=1.50", "firecrawl-py>=1.0", "trafilatura>=1.6", "pypdf>=4.0"]
 deepsearchqa = ["google-genai>=0.3", "pandas>=2.0"]
 all = ["google-genai>=0.3", "anthropic>=0.30", "firecrawl-py>=1.0", "litellm>=1.50", "pandas>=2.0"]
 

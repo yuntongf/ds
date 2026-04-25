@@ -13,9 +13,116 @@ def test_parses_sub_and_return():
     assert len(program.lines) == 2
     assert isinstance(program.lines[0], SubLine)
     assert program.lines[0].variable == "band"
+    assert program.lines[0].goals == [
+        "the band that won Best Holy Local Band 2006"
+    ]
+    # Single-goal sub: instruction property still works for legacy callers.
     assert "won Best" in program.lines[0].instruction
+    assert program.lines[0].is_diversified is False
     assert isinstance(program.lines[1], ReturnLine)
     assert program.lines[1].variable == "band"
+
+
+def test_parses_diversified_sub_with_multiple_goals():
+    source = (
+        'qual = sub "find via wiki", "find via UNODC", "find via news"'
+    )
+    program = Parser().parse(source)
+    assert len(program.lines) == 1
+    line = program.lines[0]
+    assert isinstance(line, SubLine)
+    assert line.goals == [
+        "find via wiki",
+        "find via UNODC",
+        "find via news",
+    ]
+    assert line.is_diversified is True
+
+
+def test_diversified_sub_folds_across_multiple_lines():
+    # The LLM commonly wraps comma-separated goals across raw lines. The
+    # parser folds them via the trailing-comma continuation rule.
+    source = (
+        'qual = sub "find via wiki",\n'
+        '            "find via UNODC",\n'
+        '            "find via news"'
+    )
+    program = Parser().parse(source)
+    line = program.lines[0]
+    assert isinstance(line, SubLine)
+    assert line.goals == ["find via wiki", "find via UNODC", "find via news"]
+
+
+def test_primitive_args_can_wrap_across_lines():
+    # web_search("q",\n   5) should parse as one statement.
+    source = (
+        'urls = web_search("query",\n'
+        '                  5)'
+    )
+    program = Parser().parse(source)
+    line = program.lines[0]
+    assert isinstance(line, PrimitiveLine)
+    assert line.function_name == "web_search"
+    assert len(line.args) == 2
+
+
+def test_blank_line_terminates_continuation():
+    # A blank line between continued segments stops the fold; the second
+    # segment then fails as its own statement (with the new clearer error).
+    source = (
+        'q = sub "goal A",\n'
+        '\n'
+        '"goal B"'
+    )
+    with pytest.raises(ParseError, match="starts with a string literal"):
+        Parser().parse(source)
+
+
+def test_orphan_string_line_gives_actionable_error():
+    with pytest.raises(ParseError, match="starts with a string literal"):
+        Parser().parse('"orphan string"')
+
+
+def test_orphan_comma_line_gives_actionable_error():
+    with pytest.raises(ParseError, match="starts with `,`"):
+        Parser().parse(", 5)")
+
+
+def test_diversified_sub_preserves_asserts():
+    source = (
+        'q = sub "goal A", "goal B" @assert(q.is_nonempty)'
+    )
+    program = Parser().parse(source)
+    line = program.lines[0]
+    assert isinstance(line, SubLine)
+    assert line.goals == ["goal A", "goal B"]
+    assert len(line.asserts) == 1
+
+
+def test_for_body_sub_remains_single_goal():
+    # `for x in xs: sub "..."` — only the FIRST string after `sub` is
+    # picked up here; diversification is a top-level affordance.
+    source = 'qs = for u in urls: sub "find for ${u}"'
+    program = Parser().parse(source)
+    line = program.lines[0]
+    body = line.body
+    assert isinstance(body, SubLine)
+    assert body.goals == ["find for ${u}"]
+
+
+def test_return_rejects_multi_word_literal():
+    with pytest.raises(ParseError, match="Trailing content"):
+        Parser().parse("return New Zealand")
+
+
+def test_return_rejects_string_literal():
+    with pytest.raises(ParseError, match="expects a single bound"):
+        Parser().parse('return "Iceland"')
+
+
+def test_return_rejects_call_expression():
+    with pytest.raises(ParseError, match="Trailing content"):
+        Parser().parse("return foo(bar)")
 
 
 def test_parses_primitive_with_args():

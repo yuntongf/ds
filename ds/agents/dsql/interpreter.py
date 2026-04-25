@@ -21,9 +21,16 @@ from .code_generator import (
     GenerationOutput,
 )
 from .binding import bind_auto
+from .predicates import evaluate as evaluate_predicate
 from .cost import CostTracker
 from .interfaces.llm import is_unknown
 from .primitives import PrimitiveError, PrimitiveSet, run_sem_filter
+from .reconciliation import (
+    BranchRecord,
+    ReconciliationContext,
+    TraceEvent,
+    reconcile as reconcile_branches,
+)
 from .sinks import LogEvent, LogSink, NullSink
 from .static_pool import StaticPool
 from .symbol_table import SymbolTable
@@ -132,6 +139,7 @@ class Scope:
     depth: int
     name: str = ""
     call_count: int = 0
+    events: list[TraceEvent] = field(default_factory=list)
 
 
 @dataclass
@@ -157,6 +165,9 @@ class Interpreter:
         self.cost_tracker = cost_tracker
         self.static_pool = StaticPool()
         self.call_stack: list[Scope] = []
+        self._fetch_cache: dict[tuple[str, int], ExecutionResult] = {}
+        self._unknown_extract_counts: dict[tuple[str, frozenset[str]], int] = {}
+        self._max_unknown_per_source = 3
 
     def run(self, question: str) -> ExecutionTrace:
         self.sink.emit(LogEvent(kind="run_start", data={"question": question}))
@@ -316,6 +327,7 @@ class Interpreter:
             scope.history.record(line, result)
             if isinstance(result.child_history, ExecutionHistory):
                 scope.history.attach_child(result.child_history)
+            scope.events.append(_event_for(line, result, binding))
             self.sink.emit(
                 LogEvent(
                     kind="bind",
@@ -400,10 +412,20 @@ class Interpreter:
 
     def _execute_for(self, line: ForLine, scope: Scope) -> ExecutionResult:
         binding = scope.symbol_table.lookup(line.list_name)
+        if binding is None:
+            binding = self.static_pool.lookup(line.list_name)
+        if binding is None:
+            return ExecutionResult(
+                success=False,
+                error=f"for: {line.list_name!r} is not bound (check spelling)",
+            )
         if not isinstance(binding, list):
             return ExecutionResult(
                 success=False,
-                error=f"for: {line.list_name!r} is not a list",
+                error=(
+                    f"for: {line.list_name!r} is a scalar, not a list — "
+                    f"only list-typed variables can be iterated"
+                ),
             )
         if not binding:
             return ExecutionResult(
@@ -459,17 +481,28 @@ class Interpreter:
         return ExecutionResult(success=True, value=results, content_summary=summary)
 
     def _execute_sub(self, line: SubLine, scope: Scope) -> ExecutionResult:
-        instruction = self._substitute_with_static(line.instruction, scope)
+        if not line.goals:
+            return ExecutionResult(success=False, error="sub: empty goal list")
         if scope.depth >= self.config.max_depth:
             return ExecutionResult(
                 success=False, error=f"max_depth={self.config.max_depth} reached"
             )
+        if line.is_diversified:
+            return self._execute_diversified_sub(line, scope)
+        return self._execute_single_sub(
+            line.goals[0], child_name_suffix=line.variable, parent=scope
+        )
+
+    def _execute_single_sub(
+        self, raw_goal: str, child_name_suffix: str, parent: Scope
+    ) -> ExecutionResult:
+        instruction = self._substitute_with_static(raw_goal, parent)
         child = Scope(
             goal=instruction,
-            symbol_table=scope.symbol_table.copy(),
+            symbol_table=parent.symbol_table.copy(),
             history=ExecutionHistory(),
-            depth=scope.depth + 1,
-            name=f"{scope.name}/{line.variable}",
+            depth=parent.depth + 1,
+            name=f"{parent.name}/{child_name_suffix}",
         )
         try:
             child_trace = self._run_scope(child)
@@ -494,6 +527,105 @@ class Interpreter:
             child_history=child.history,
         )
 
+    def _execute_diversified_sub(
+        self, line: SubLine, scope: Scope
+    ) -> ExecutionResult:
+        ctx = ReconciliationContext()
+        for i, raw_goal in enumerate(line.goals, start=1):
+            instruction = self._substitute_with_static(raw_goal, scope)
+            child = Scope(
+                goal=instruction,
+                symbol_table=scope.symbol_table.copy(),
+                history=ExecutionHistory(),
+                depth=scope.depth + 1,
+                name=f"{scope.name}/{line.variable}#{i}",
+            )
+            self.sink.emit(
+                LogEvent(
+                    kind="branch_start",
+                    depth=scope.depth,
+                    data={"branch": i, "of": len(line.goals), "goal": instruction},
+                )
+            )
+            try:
+                child_trace = self._run_scope(child)
+            except MaxCallsExceeded as e:
+                ctx.add_branch(
+                    BranchRecord(
+                        goal=instruction,
+                        status="failed",
+                        error=f"max_calls: {e}",
+                        events=list(child.events),
+                    )
+                )
+                continue
+            answer = child_trace.answer
+            if is_unknown(answer.value) or not answer.is_nonempty():
+                ctx.add_branch(
+                    BranchRecord(
+                        goal=instruction,
+                        status="failed",
+                        error="UNKNOWN",
+                        events=list(child.events),
+                    )
+                )
+                continue
+            ctx.add_branch(
+                BranchRecord(
+                    goal=instruction,
+                    status="ok",
+                    value=answer.value,
+                    events=list(child.events),
+                    sources=list(answer.sources),
+                )
+            )
+
+        ok_count = sum(1 for b in ctx.branches if b.status == "ok")
+        if ok_count == 0:
+            return ExecutionResult(
+                success=False,
+                error=f"all {len(line.goals)} diversified paths failed",
+            )
+
+        reconciled = reconcile_branches(
+            ctx, parent_goal=scope.goal, llm=self.primitives.llm
+        )
+        if is_unknown(reconciled):
+            return ExecutionResult(
+                success=False,
+                error="reconciliation returned UNKNOWN",
+            )
+
+        merged_sources = _merge_branch_sources(ctx.branches)
+        binding = bind_auto(reconciled, sources=merged_sources)
+        if isinstance(binding, list):
+            preview = ", ".join(e.value for e in binding[:3])
+            count = f"[{len(binding)}] "
+        else:
+            preview = binding.value
+            count = ""
+        summary = (
+            f"reconciled {ok_count}/{len(line.goals)} paths, "
+            f"{len(ctx.sources)} unique sources → {count}{preview}"
+        )
+        self.sink.emit(
+            LogEvent(
+                kind="reconcile",
+                depth=scope.depth,
+                data={
+                    "ok": ok_count,
+                    "total": len(line.goals),
+                    "sources": len(ctx.sources),
+                    "preview": preview,
+                },
+            )
+        )
+        return ExecutionResult(
+            success=True,
+            value=binding,
+            content_summary=summary,
+        )
+
     def _execute_primitive(self, line: PrimitiveLine, scope: Scope) -> ExecutionResult:
         if line.function_name == "sem_filter":
             return self._execute_sem_filter(line, scope)
@@ -513,10 +645,109 @@ class Interpreter:
             resolved = self._resolve_args(line.args, scope.symbol_table)
         except (KeyError, IndexError, TypeError) as e:
             return ExecutionResult(success=False, error=f"arg resolution: {e}")
+        if line.function_name == "fetch":
+            cached = self._lookup_fetch_cache(resolved)
+            if cached is not None:
+                return cached
+        if line.function_name == "sem_extract":
+            guard = self._check_extraction_loop(resolved)
+            if guard is not None:
+                return guard
         try:
-            return self.primitives.execute(line.function_name, resolved)
+            result = self.primitives.execute(line.function_name, resolved)
         except PrimitiveError as e:
-            return ExecutionResult(success=False, error=str(e))
+            result = ExecutionResult(success=False, error=str(e))
+        if line.function_name == "fetch" and result.success:
+            self._store_fetch_cache(resolved, result)
+        if line.function_name == "sem_extract" and not result.success and result.error and "UNKNOWN" in result.error:
+            self._record_extraction_failure(resolved)
+        return result
+
+    def _lookup_fetch_cache(self, resolved: list[Entity]) -> ExecutionResult | None:
+        key = self._fetch_cache_key(resolved)
+        if key is None:
+            return None
+        hit = self._fetch_cache.get(key)
+        if hit is None:
+            return None
+        url, max_chars = key
+        del max_chars
+        cached_summary = (
+            f"[cached] {hit.content_summary or ''}".rstrip()
+            + f"\n   (replayed cached fetch for {url})"
+        )
+        return ExecutionResult(
+            success=True,
+            value=hit.value,
+            content_summary=cached_summary,
+        )
+
+    def _store_fetch_cache(
+        self, resolved: list[Entity], result: ExecutionResult
+    ) -> None:
+        key = self._fetch_cache_key(resolved)
+        if key is None:
+            return
+        self._fetch_cache[key] = result
+
+    def _fetch_cache_key(
+        self, resolved: list[Entity]
+    ) -> tuple[str, int] | None:
+        if not resolved:
+            return None
+        from .primitives import _extract_first_url
+
+        url = _extract_first_url(resolved[0].value.strip())
+        if not url:
+            return None
+        max_chars = 0
+        if len(resolved) >= 2:
+            try:
+                max_chars = int(str(resolved[1].value).strip())
+            except (TypeError, ValueError):
+                max_chars = 0
+        return (url, max_chars)
+
+    def _extraction_key(
+        self, resolved: list[Entity]
+    ) -> tuple[str, frozenset[str]] | None:
+        if len(resolved) != 2:
+            return None
+        question = resolved[0].value.strip().lower()
+        text_entity = resolved[1]
+        if text_entity.sources:
+            ids = frozenset(s.source_id for s in text_entity.sources)
+        else:
+            ids = frozenset({f"hash:{hash(text_entity.value)}"})
+        return (question, ids)
+
+    def _check_extraction_loop(
+        self, resolved: list[Entity]
+    ) -> ExecutionResult | None:
+        key = self._extraction_key(resolved)
+        if key is None:
+            return None
+        count = self._unknown_extract_counts.get(key, 0)
+        if count >= self._max_unknown_per_source:
+            question, ids = key
+            return ExecutionResult(
+                success=False,
+                error=(
+                    f"sem_extract loop guard: this (question, source) pair has "
+                    f"already returned UNKNOWN {count} times. Stop retrying — "
+                    f"the answer is not in this source. "
+                    f"question={question!r}, source_ids={sorted(ids)}"
+                ),
+            )
+        return None
+
+    def _record_extraction_failure(self, resolved: list[Entity]) -> None:
+        key = self._extraction_key(resolved)
+        if key is None:
+            return
+        self._unknown_extract_counts[key] = (
+            self._unknown_extract_counts.get(key, 0) + 1
+        )
 
     def _check_sem_extract_args(self, line: PrimitiveLine) -> ExecutionResult | None:
         if len(line.args) < 2 or line.args[1].kind == "string":
@@ -608,9 +839,19 @@ class Interpreter:
                 success=False, error="sem_filter's first arg must be a list variable"
             )
         binding = scope.symbol_table.lookup(list_arg.value)
+        if binding is None:
+            binding = self.static_pool.lookup(list_arg.value)
+        if binding is None:
+            return ExecutionResult(
+                success=False,
+                error=f"sem_filter: {list_arg.value!r} is not bound",
+            )
         if not isinstance(binding, list):
             return ExecutionResult(
-                success=False, error=f"{list_arg.value!r} is not a list"
+                success=False,
+                error=(
+                    f"sem_filter: {list_arg.value!r} is a scalar, not a list"
+                ),
             )
         try:
             criteria_entity = scope.symbol_table.resolve_arg(criteria_arg)
@@ -645,8 +886,16 @@ class Interpreter:
         self, line: Line, binding: Binding, scope: Scope
     ) -> _AssertOutcome:
         asserts = getattr(line, "asserts", [])
+        scalar_for_predicate = binding if isinstance(binding, Entity) else None
         for assertion in asserts:
-            if assertion.kind != "semantic":
+            if assertion.kind == "deterministic":
+                result = evaluate_predicate(
+                    assertion.expression, scalar_for_predicate, scope.symbol_table
+                )
+                if not result.passed:
+                    return _AssertOutcome(
+                        False, result.reason, "deterministic", assertion.expression
+                    )
                 continue
             claim = scope.symbol_table.substitute(assertion.expression)
             evidence = _sources_text(binding)
@@ -690,9 +939,10 @@ class _AssertOutcome:
 def _format_line(line: Line) -> str:
     if isinstance(line, SubLine):
         prefix = "static " if line.static else ""
+        goals_repr = ", ".join(f'"{g}"' for g in line.goals) if line.goals else '""'
         if line.variable == "_for_body":
-            return f'{prefix}sub "{line.instruction}"'
-        return f'{prefix}{line.variable} = sub "{line.instruction}"'
+            return f"{prefix}sub {goals_repr}"
+        return f"{prefix}{line.variable} = sub {goals_repr}"
     if isinstance(line, PrimitiveLine):
         args = ", ".join(_format_arg(a) for a in line.args)
         prefix = "static " if line.static else ""
@@ -782,3 +1032,57 @@ def _sources_text(binding: Binding) -> str:
     if isinstance(binding, Entity):
         return binding.value
     return "\n".join(e.value for e in binding)
+
+
+def _event_for(line: Line, result: ExecutionResult, binding: Binding) -> TraceEvent:
+    """Build a compact TraceEvent from a successfully-bound line.
+
+    Used by the multi-goal `sub` reconciliation flow to give the judge a
+    structured view of what each branch did. Lives outside `Scope` so the
+    capture point in `_run_lines` stays a one-liner.
+    """
+    return TraceEvent(
+        primitive=_line_primitive_kind(line),
+        args_repr=_format_line(line),
+        result_repr=(result.content_summary or "").strip(),
+        source_urls=_unique_source_urls(binding),
+        success=result.success,
+    )
+
+
+def _line_primitive_kind(line: Line) -> str:
+    if isinstance(line, SubLine):
+        return "sub"
+    if isinstance(line, PrimitiveLine):
+        return line.function_name
+    if isinstance(line, ForLine):
+        return "for"
+    if isinstance(line, AliasLine):
+        return "alias"
+    return "?"
+
+
+def _unique_source_urls(binding: Binding) -> list[str]:
+    items = binding if isinstance(binding, list) else [binding]
+    seen: set[str] = set()
+    out: list[str] = []
+    for ent in items:
+        for src in ent.sources:
+            if src.url and src.url not in seen:
+                seen.add(src.url)
+                out.append(src.url)
+    return out
+
+
+def _merge_branch_sources(branches: list) -> list:
+    seen: set[str] = set()
+    out: list = []
+    for branch in branches:
+        if branch.status != "ok":
+            continue
+        for src in branch.sources:
+            if src.source_id in seen:
+                continue
+            seen.add(src.source_id)
+            out.append(src)
+    return out

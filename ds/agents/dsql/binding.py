@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -35,14 +36,13 @@ class JSONListHandler(BindingHandler):
         text = ctx.raw.strip()
         if not (text.startswith("[") and text.endswith("]")):
             return False
-        try:
-            return isinstance(json.loads(text), list)
-        except json.JSONDecodeError:
-            return False
+        return _decode_list(text) is not None
 
     def parse(self, ctx: BindingContext) -> Binding:
         text = ctx.raw.strip()
-        decoded = json.loads(text)
+        decoded = _decode_list(text)
+        if decoded is None:
+            raise BindingError(f"list-shaped output did not decode: {text[:80]!r}")
         return _build_list(decoded, ctx.sources, ctx.per_item_sources)
 
 
@@ -101,7 +101,9 @@ def bind_list(
     sources: list[Source] | None = None,
     per_item_sources: list[list[Source]] | None = None,
 ) -> list[Entity]:
-    """Strict list binding. Raises BindingError on malformed list."""
+    """Strict list binding. Raises BindingError on malformed list. Accepts
+    JSON arrays AND Python repr lists (so `print(['a', 'b'])` from exec
+    binds correctly)."""
     text = raw.strip()
     if not text.startswith("["):
         raise BindingError(f"bind_list: expected '[' at start, got {raw[:40]!r}")
@@ -109,15 +111,28 @@ def bind_list(
         raise BindingError(
             "bind_list: list output starts with '[' but has no matching ']'"
         )
+    decoded = _decode_list(text)
+    if decoded is None:
+        raise BindingError(f"bind_list: not a valid JSON or Python list: {text[:80]!r}")
+    return _build_list(decoded, list(sources or []), per_item_sources)
+
+
+def _decode_list(text: str) -> list | None:
+    """Decode a list-shaped string. Tries JSON first, then Python literal_eval
+    (for `print([...])` output from exec which uses single quotes)."""
     try:
         decoded = json.loads(text)
-    except json.JSONDecodeError as e:
-        raise BindingError(f"bind_list: not valid JSON: {e}") from e
-    if not isinstance(decoded, list):
-        raise BindingError(
-            f"bind_list: JSON decoded as {type(decoded).__name__}, not list"
-        )
-    return _build_list(decoded, list(sources or []), per_item_sources)
+        if isinstance(decoded, list):
+            return decoded
+    except (json.JSONDecodeError, ValueError):
+        pass
+    try:
+        decoded = ast.literal_eval(text)
+        if isinstance(decoded, list):
+            return decoded
+    except (SyntaxError, ValueError):
+        pass
+    return None
 
 
 bind_value = bind_auto

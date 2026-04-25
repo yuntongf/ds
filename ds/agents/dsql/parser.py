@@ -56,7 +56,12 @@ class _Cursor:
         return self.pos >= len(self.text)
 
     def skip_ws(self) -> None:
-        while not self.eof() and self.text[self.pos] in " \t":
+        # Treat newlines as whitespace too so a logical statement can be
+        # split across raw lines (e.g. a multi-line diversified `sub` call
+        # or a primitive call whose args wrap). String contents are
+        # consumed by `read_string`, which never calls skip_ws — so embedded
+        # newlines inside strings stay intact.
+        while not self.eof() and self.text[self.pos] in " \t\n\r":
             self.pos += 1
 
     def match(self, literal: str) -> bool:
@@ -180,14 +185,45 @@ class Parser:
     def _consume_across_strings(
         self, raw_lines: list[str], start: int
     ) -> tuple[str, int]:
+        """Glue raw lines together until the statement is complete.
+
+        Two continuation rules:
+          1. An open string forces consumption of more lines until closed.
+          2. A trailing `,` outside any string indicates the statement
+             continues on the next non-blank, non-comment line. This lets
+             the LLM write multi-line forms like:
+                 qual = sub "via A",
+                            "via B",
+                            "via C"
+             or:
+                 urls = web_search("query",
+                                   5)
+             without each continuation line being misparsed as its own
+             statement.
+        """
         parts = [raw_lines[start]]
         consumed = 1
-        while _open_string_count("\n".join(parts)) > 0:
+        while True:
+            text = "\n".join(parts)
+            if _open_string_count(text) > 0:
+                if start + consumed >= len(raw_lines):
+                    raise ParseError(
+                        f"unterminated string starting at line {start + 1}"
+                    )
+                parts.append(raw_lines[start + consumed])
+                consumed += 1
+                continue
+            if not _ends_with_continuation_comma(text):
+                break
             if start + consumed >= len(raw_lines):
-                raise ParseError(
-                    f"unterminated string starting at line {start + 1}"
-                )
-            parts.append(raw_lines[start + consumed])
+                break  # nothing to glue; let the parser surface the issue
+            next_raw = raw_lines[start + consumed]
+            next_stripped = next_raw.strip()
+            if not next_stripped or next_stripped.startswith("#"):
+                # Blank or comment-only line ends continuation. The
+                # downstream parser will report the dangling comma cleanly.
+                break
+            parts.append(next_raw)
             consumed += 1
         return "\n".join(parts), consumed
 
@@ -199,14 +235,35 @@ class Parser:
         if cursor.text.startswith("return", cursor.pos):
             cursor.advance(len("return"))
             cursor.skip_ws()
-            var = cursor.read_ident()
+            try:
+                var = cursor.read_ident()
+            except ParseError as e:
+                raise ParseError(
+                    f"`return` at line {line_num} expects a single bound "
+                    f"variable name (e.g. `return ans`), not a literal value "
+                    f"or an expression. Got {text.strip()!r}"
+                ) from e
+            cursor.skip_ws()
+            if not cursor.eof():
+                raise ParseError(
+                    f"`return` at line {line_num} expects ONLY a single "
+                    f"variable name (e.g. `return ans`). Trailing content "
+                    f"after the name is not allowed (got {text.strip()!r}). "
+                    f"If the value lives across two words, bind it to a "
+                    f"variable first via a primitive, then `return <var>`."
+                )
             return ReturnLine(variable=var, line_number=line_num)
         is_static = False
         if self._peek_keyword(cursor, "static"):
             is_static = True
             cursor.advance(len("static"))
             cursor.skip_ws()
-        var = cursor.read_ident()
+        try:
+            var = cursor.read_ident()
+        except ParseError as e:
+            raise ParseError(
+                _statement_start_error(text, line_num)
+            ) from e
         cursor.skip_ws()
         cursor.expect("=")
         cursor.skip_ws()
@@ -229,11 +286,11 @@ class Parser:
         elif self._peek_keyword(cursor, "sub", allow_quote=True):
             cursor.advance(3)
             cursor.skip_ws()
-            instruction = cursor.read_string()
+            goals = self._parse_sub_goals(cursor)
             asserts = self._parse_asserts(cursor)
             line = SubLine(
                 variable=var,
-                instruction=instruction,
+                goals=goals,
                 asserts=asserts,
                 line_number=line_num,
             )
@@ -298,6 +355,26 @@ class Parser:
             return True
         return False
 
+    def _parse_sub_goals(self, cursor: _Cursor) -> list[str]:
+        """Read one or more comma-separated goal strings after `sub`.
+
+        Single-goal: `sub "find X"`
+        Diversified: `sub "find X via A", "find X via B", "find X via C"`
+        """
+        goals: list[str] = [cursor.read_string()]
+        while True:
+            cursor.skip_ws()
+            if cursor.peek() != ",":
+                break
+            saved = cursor.pos
+            cursor.advance(1)
+            cursor.skip_ws()
+            if cursor.peek() != '"':
+                cursor.pos = saved
+                break
+            goals.append(cursor.read_string())
+        return goals
+
     def _parse_for(self, cursor: _Cursor, var: str, line_num: int) -> ForLine:
         cursor.advance(3)
         cursor.skip_ws()
@@ -332,7 +409,7 @@ class Parser:
             instruction = cursor.read_string()
             return SubLine(
                 variable="_for_body",
-                instruction=instruction,
+                goals=[instruction],
                 asserts=[],
                 line_number=line_num,
             )
@@ -453,6 +530,45 @@ def _split_inline_comment(text: str) -> tuple[str, str | None]:
         if ch == "#":
             return text[:i].rstrip(), text[i + 1 :].strip() or None
     return text, None
+
+
+def _statement_start_error(text: str, line_num: int) -> str:
+    snippet = text.strip()
+    preview = snippet[:80] + ("…" if len(snippet) > 80 else "")
+    first = snippet[:1]
+    if first == '"':
+        return (
+            f"line {line_num} starts with a string literal: {preview!r}. "
+            f"Every DSQL statement must begin with `<var> = <call>`, "
+            f"`return <var>`, or `static <var> = <call>`. If you intended "
+            f"this as a continuation of a multi-goal `sub`, put the entire "
+            f"`sub \"a\", \"b\", \"c\"` on ONE line OR ensure the previous "
+            f"line ends with a trailing `,` so the parser folds them."
+        )
+    if first == ",":
+        return (
+            f"line {line_num} starts with `,`: {preview!r}. The previous "
+            f"line probably had no trailing comma, so the comma here is "
+            f"orphaned. Either join the lines or remove the comma."
+        )
+    if first in "([":
+        return (
+            f"line {line_num} starts with {first!r}: {preview!r}. DSQL has "
+            f"no bare expressions — every statement starts with an identifier."
+        )
+    return (
+        f"line {line_num} doesn't start with a valid DSQL statement: "
+        f"{preview!r}. Expected `<var> = <call>`, `return <var>`, or "
+        f"`static <var> = <call>`."
+    )
+
+
+def _ends_with_continuation_comma(text: str) -> bool:
+    """True iff `text`'s last non-whitespace, non-comment, out-of-string
+    character is `,` — meaning the statement continues on the next line."""
+    code, _comment = _split_inline_comment(text)
+    stripped = code.rstrip()
+    return stripped.endswith(",")
 
 
 def _open_string_count(text: str) -> int:

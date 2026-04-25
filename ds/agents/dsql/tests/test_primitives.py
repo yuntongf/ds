@@ -39,7 +39,9 @@ def test_fetch_primitive_returns_entity_with_url_source():
     ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider(), fetcher=fetcher)
     result = ps.execute("fetch", [Entity(value="https://a.test")])
     assert result.success
-    assert result.value.value == "hello body"
+    assert "ARGUMENT:" in result.value.value
+    assert "https://a.test" in result.value.value
+    assert "hello body" in result.value.value
     assert result.value.sources[0].url == "https://a.test"
     assert fetcher.seen == ["https://a.test"]
 
@@ -53,13 +55,31 @@ def test_fetch_primitive_rejects_input_with_no_url():
     raise AssertionError("expected PrimitiveError")
 
 
+def test_fetch_max_chars_is_passed_through():
+    captured: dict[str, int] = {}
+
+    class _CappingFetcher:
+        def fetch(self, url: str, max_chars: int = 999_999) -> str:
+            captured["max_chars"] = max_chars
+            return "x" * max_chars
+
+    ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider(), fetcher=_CappingFetcher())
+    result = ps.execute(
+        "fetch", [Entity(value="https://a.test"), Entity(value="3000")]
+    )
+    assert result.success
+    assert captured["max_chars"] == 3000
+
+
 def test_fetch_extracts_first_url_from_text():
     fetcher = _MemoryFetcher({"https://found.test/page": "body"})
     ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider(), fetcher=fetcher)
     text = "The canonical page is https://found.test/page. Also see https://other.test."
     result = ps.execute("fetch", [Entity(value=text)])
     assert result.success
-    assert result.value.value == "body"
+    # Argument string is preserved in the fetched value, and so is the body.
+    assert text in result.value.value
+    assert "body" in result.value.value
     assert fetcher.seen == ["https://found.test/page"]
     assert "extracted URL from input" in (result.content_summary or "")
 
@@ -163,6 +183,57 @@ def test_sem_extract_malformed_list_falls_back_to_scalar():
     assert result.value.value == '["unclosed'
 
 
+def test_clean_html_uses_trafilatura_when_available(monkeypatch):
+    from ds.agents.dsql import primitives as P
+
+    captured: dict[str, object] = {}
+
+    class _FakeTraf:
+        @staticmethod
+        def extract(html, include_tables=False, favor_recall=False):
+            captured["called"] = True
+            captured["html"] = html
+            captured["include_tables"] = include_tables
+            captured["favor_recall"] = favor_recall
+            # Long enough to clear the > 200 length gate
+            return "Main content extracted by trafilatura. " * 10
+
+    monkeypatch.setitem(__import__("sys").modules, "trafilatura", _FakeTraf)
+    cleaned = P._clean_html(
+        "<html><body><nav>nav</nav><main>article body</main></body></html>"
+    )
+    assert captured.get("called") is True
+    assert "Main content extracted by trafilatura" in cleaned
+
+
+def test_clean_html_falls_back_when_trafilatura_returns_short(monkeypatch):
+    from ds.agents.dsql import primitives as P
+
+    class _FakeTraf:
+        @staticmethod
+        def extract(html, **kw):
+            return "short"  # below the 200-char threshold → fallback
+
+    monkeypatch.setitem(__import__("sys").modules, "trafilatura", _FakeTraf)
+    html = (
+        "<html><body><nav>nav junk</nav><main>"
+        + "real article body. " * 30
+        + "</main></body></html>"
+    )
+    cleaned = P._clean_html(html)
+    assert "real article body" in cleaned
+    # Strip pipeline still drops the nav block via the broader regex
+    assert "nav junk" not in cleaned
+
+
+def test_clean_html_falls_back_when_trafilatura_missing(monkeypatch):
+    from ds.agents.dsql import primitives as P
+
+    monkeypatch.setitem(__import__("sys").modules, "trafilatura", None)
+    cleaned = P._clean_html("<p>visible body text only here</p>")
+    assert "visible body text only here" in cleaned
+
+
 def test_fetch_content_starting_with_bracket_is_scalar():
     # Markdown like "[Best Of Phoenix](https://…) …" must NOT trigger list parsing.
     fetcher = _MemoryFetcher({"https://md.test": "[Link](https://x) stuff here"})
@@ -170,7 +241,7 @@ def test_fetch_content_starting_with_bracket_is_scalar():
     result = ps.execute("fetch", [Entity(value="https://md.test")])
     assert result.success
     assert isinstance(result.value, Entity)
-    assert result.value.value == "[Link](https://x) stuff here"
+    assert "[Link](https://x) stuff here" in result.value.value
 
 
 def test_web_search_per_item_sources_preserved_through_binding():

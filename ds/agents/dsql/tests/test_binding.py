@@ -70,8 +70,21 @@ def test_bind_list_strict_unclosed_raises():
 
 
 def test_bind_list_strict_not_json_raises():
-    with pytest.raises(BindingError, match="not valid JSON"):
+    with pytest.raises(BindingError, match="not a valid JSON or Python list"):
         bind_list("[item one, item two]")
+
+
+def test_bind_list_accepts_python_repr_list():
+    # `print(['a', 'b'])` from exec emits Python repr (single quotes) — not
+    # valid JSON, but bind_list should accept it via ast.literal_eval.
+    result = bind_list("['Iceland', 'New Zealand', 'Ireland']")
+    assert [e.value for e in result] == ["Iceland", "New Zealand", "Ireland"]
+
+
+def test_bind_auto_promotes_python_repr_list_to_list_binding():
+    result = bind_auto("['a', 'b', 'c']")
+    assert isinstance(result, list)
+    assert [e.value for e in result] == ["a", "b", "c"]
 
 
 def test_bind_auto_falls_back_to_scalar_for_content_starting_with_bracket():

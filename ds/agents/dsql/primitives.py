@@ -51,6 +51,7 @@ class FirecrawlSearchProvider(SearchProvider):
     def _ensure_client(self) -> None:
         if self._client is None:
             from firecrawl import Firecrawl
+
             key = self._api_key or os.environ.get("FIRECRAWL_API_KEY")
             if not key:
                 raise PrimitiveError("FIRECRAWL_API_KEY is not set")
@@ -91,9 +92,12 @@ class MockSearchProvider(SearchProvider):
         return []
 
 
+_FETCH_FULL_CAP = 200_000  # hard safety cap
+
+
 class Fetcher(ABC):
     @abstractmethod
-    def fetch(self, url: str, max_chars: int = 20000) -> str: ...
+    def fetch(self, url: str, max_chars: int = _FETCH_FULL_CAP) -> str: ...
 
 
 class HttpFetcher(Fetcher):
@@ -105,11 +109,12 @@ class HttpFetcher(Fetcher):
         self.timeout = timeout
         self.user_agent = user_agent
 
-    def fetch(self, url: str, max_chars: int = 20000) -> str:
+    def fetch(self, url: str, max_chars: int = _FETCH_FULL_CAP) -> str:
         if not url.startswith(("http://", "https://")):
             raise PrimitiveError(f"fetch: URL must be http(s), got {url!r}")
         from urllib.error import HTTPError, URLError
         from urllib.request import Request, urlopen
+
         req = Request(url, headers={"User-Agent": self.user_agent})
         try:
             with urlopen(req, timeout=self.timeout) as resp:
@@ -127,7 +132,8 @@ class HttpFetcher(Fetcher):
         if is_pdf:
             return _pdf_to_text(raw)[:max_chars]
         html = raw.decode("utf-8", errors="ignore")
-        return _strip_html(html)[:max_chars]
+        cleaned = _clean_html(html)
+        return cleaned[:max_chars]
 
 
 class FirecrawlFetcher(Fetcher):
@@ -145,12 +151,13 @@ class FirecrawlFetcher(Fetcher):
     def _ensure_client(self) -> None:
         if self._client is None:
             from firecrawl import Firecrawl
+
             key = self._api_key or os.environ.get("FIRECRAWL_API_KEY")
             if not key:
                 raise PrimitiveError("FIRECRAWL_API_KEY is not set")
             self._client = Firecrawl(api_key=key)
 
-    def fetch(self, url: str, max_chars: int = 20000) -> str:
+    def fetch(self, url: str, max_chars: int = _FETCH_FULL_CAP) -> str:
         if not url.startswith(("http://", "https://")):
             return ""
         self._ensure_client()
@@ -236,16 +243,43 @@ class SubprocessSandbox(Sandbox):
 
 
 def _strip_html(raw: str) -> str:
-    text = re.sub(r"<script[\s\S]*?</script>", " ", raw, flags=re.IGNORECASE)
-    text = re.sub(r"<style[\s\S]*?</style>", " ", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"<(?:script|style|nav|footer|header|aside)[\s\S]*?</(?:script|style|nav|footer|header|aside)>",
+        " ",
+        raw,
+        flags=re.IGNORECASE,
+    )
     text = re.sub(r"<[^>]+>", " ", text)
     text = re.sub(r"\s+", " ", text)
     return text.strip()
 
 
+def _clean_html(raw: str) -> str:
+    cleaned = _trafilatura_extract(raw)
+    if cleaned and len(cleaned) > 200:
+        return cleaned
+    return _strip_html(raw)
+
+
+def _trafilatura_extract(html: str) -> str | None:
+    try:
+        import trafilatura
+    except ImportError:
+        return None
+    try:
+        return trafilatura.extract(
+            html,
+            include_tables=True,
+            favor_recall=True,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _pdf_to_text(data: bytes) -> str:
     try:
         from io import BytesIO
+
         from pypdf import PdfReader
     except ImportError as e:
         raise PrimitiveError("PDF detected but pypdf is not installed") from e
@@ -328,9 +362,15 @@ class PrimitiveSet:
 
     def _fetch(self, args: list[Entity]) -> ExecutionResult:
         if len(args) < 1 or len(args) > 2:
-            raise PrimitiveError("fetch requires (url_or_text) or (url_or_text, max_chars)")
+            raise PrimitiveError(
+                "fetch requires (url_or_text) or (url_or_text, max_chars)"
+            )
         raw = args[0].value.strip()
-        max_chars = _optional_int(args, 1, default=40000, name="fetch.max_chars")
+        max_chars = _optional_int(
+            args, 1, default=_FETCH_FULL_CAP, name="fetch.max_chars"
+        )
+        if max_chars <= 0:
+            raise PrimitiveError(f"fetch: max_chars must be positive, got {max_chars}")
         url = _extract_first_url(raw)
         if not url:
             raise PrimitiveError(
@@ -339,8 +379,9 @@ class PrimitiveSet:
         content = self.fetcher.fetch(url, max_chars=max_chars)
         if not content.strip():
             raise PrimitiveError(f"fetch: empty body from {url}")
+        combined = f"ARGUMENT:\n{raw}\n\nFETCHED CONTENT FROM {url}:\n{content}"
         source = Source.from_url(url, content[:4000], query_used="fetch")
-        value = bind_scalar(content, sources=[source])
+        value = bind_scalar(combined, sources=[source])
         preview = _truncate(content, 500)
         header = f"fetched {len(content):,} chars from {url}"
         if url != raw:
@@ -392,7 +433,9 @@ class PrimitiveSet:
         )
         answer = self.llm.generate(prompt, caller="sem_compare").strip()
         value = bind_auto(answer, sources=merge_sources(args[0], args[1]))
-        return ExecutionResult(success=True, value=value, content_summary=f'→ "{answer}"')
+        return ExecutionResult(
+            success=True, value=value, content_summary=f'→ "{answer}"'
+        )
 
     def _sem_classify(self, args: list[Entity]) -> ExecutionResult:
         if len(args) != 2:
@@ -405,7 +448,9 @@ class PrimitiveSet:
         )
         label = self.llm.generate(prompt, caller="sem_classify").strip()
         value = bind_auto(label, sources=list(args[0].sources))
-        return ExecutionResult(success=True, value=value, content_summary=f'→ "{label}"')
+        return ExecutionResult(
+            success=True, value=value, content_summary=f'→ "{label}"'
+        )
 
     def _sem_summarize(self, args: list[Entity]) -> ExecutionResult:
         if len(args) != 1:
@@ -514,5 +559,3 @@ def _find_grounding(answer: str, document: str) -> str:
     start = max(0, idx - 80)
     end = min(len(document), idx + len(answer) + 80)
     return document[start:end]
-
-

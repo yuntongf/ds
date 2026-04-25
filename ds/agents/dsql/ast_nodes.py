@@ -24,11 +24,21 @@ class Arg:
 @dataclass
 class SubLine:
     variable: str
-    instruction: str
+    goals: list[str] = field(default_factory=list)
     asserts: list[Assert] = field(default_factory=list)
     line_number: int = 0
     static: bool = False
     comment: str | None = None
+
+    @property
+    def instruction(self) -> str:
+        if not self.goals:
+            return ""
+        return self.goals[0]
+
+    @property
+    def is_diversified(self) -> bool:
+        return len(self.goals) > 1
 
 
 @dataclass
