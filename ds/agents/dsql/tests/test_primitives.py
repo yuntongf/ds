@@ -488,129 +488,21 @@ def test_web_search_respects_k_arg():
     assert len(result.value) == 3
 
 
-class _RecordingSearch(MockSearchProvider):
-    """Search stub that records the effective query, returns a fixed
-    set of results regardless of the query (so we can prove client-side
-    filtering works even when the backend ignores `site:` operators)."""
-
-    def __init__(self, results: list[dict[str, str]]) -> None:
-        super().__init__()
-        self._results = results
-        self.last_query: str | None = None
-        self.last_k: int | None = None
-
-    def search(self, query: str, k: int = 8):
-        self.last_query = query
-        self.last_k = k
-        return list(self._results)[:k]
-
-
-def test_web_search_excludes_listed_domains_client_side():
-    """`exclude=` drops results from the listed domains and any
-    subdomains, even if the backend ignores the appended `-site:` operators."""
-    results = [
-        {"title": "a", "url": "https://www.tiktok.com/discover/owen", "snippet": "s1"},
-        {"title": "b", "url": "https://www.instagram.com/p/abc", "snippet": "s2"},
-        {"title": "c", "url": "https://en.wikipedia.org/wiki/Owen", "snippet": "s3"},
-        {"title": "d", "url": "https://genius.com/owen-evans", "snippet": "s4"},
-    ]
-    search = _RecordingSearch(results)
-    ps = PrimitiveSet(llm=_llm(), search=search)
-    result = ps.execute(
-        "web_search",
-        [
-            Entity(value="owen evans songs"),
-            Entity(value="2"),
-            Entity(value="exclude=tiktok.com,instagram.com"),
-        ],
-    )
-    assert result.success
-    urls = [_first_url(e.value) for e in result.value]
-    # Both excluded domains (and subdomains) gone.
-    assert all("tiktok.com" not in u for u in urls)
-    assert all("instagram.com" not in u for u in urls)
-    # Wikipedia + Genius survive, capped at k=2.
-    assert len(urls) == 2
-    # Operators were folded into the query for backends that respect them.
-    assert search.last_query is not None
-    assert "-site:tiktok.com" in search.last_query
-    assert "-site:instagram.com" in search.last_query
-    # Filter is mentioned in the content summary.
-    assert "exclude=tiktok.com,instagram.com" in (result.content_summary or "")
-
-
-def test_web_search_includes_only_listed_domains():
-    results = [
-        {"title": "a", "url": "https://en.wikipedia.org/wiki/X", "snippet": "s1"},
-        {"title": "b", "url": "https://www.tiktok.com/x", "snippet": "s2"},
-        {"title": "c", "url": "https://nytimes.com/x", "snippet": "s3"},
-        {"title": "d", "url": "https://random.test/x", "snippet": "s4"},
-    ]
-    search = _RecordingSearch(results)
-    ps = PrimitiveSet(llm=_llm(), search=search)
-    result = ps.execute(
-        "web_search",
-        [
-            Entity(value="topic"),
-            Entity(value="5"),
-            Entity(value="include=wikipedia.org,nytimes.com"),
-        ],
-    )
-    assert result.success
-    urls = [_first_url(e.value) for e in result.value]
-    assert all(("wikipedia.org" in u) or ("nytimes.com" in u) for u in urls)
-    assert len(urls) == 2
-    # The augmented query carries `(site:wikipedia.org OR site:nytimes.com)`.
-    assert search.last_query is not None
-    assert "site:wikipedia.org" in search.last_query
-    assert "site:nytimes.com" in search.last_query
-
-
-def test_web_search_filter_args_can_appear_in_either_order():
-    results = [
-        {"title": "a", "url": "https://en.wikipedia.org/wiki/X", "snippet": "s1"},
-        {"title": "b", "url": "https://www.tiktok.com/x", "snippet": "s2"},
-    ]
-    search = _RecordingSearch(results)
-    ps = PrimitiveSet(llm=_llm(), search=search)
-    result = ps.execute(
-        "web_search",
-        [
-            Entity(value="topic"),
-            Entity(value="5"),
-            Entity(value="exclude=tiktok.com"),
-            Entity(value="include=wikipedia.org"),
-        ],
-    )
-    assert result.success
-    urls = [_first_url(e.value) for e in result.value]
-    assert urls == ["https://en.wikipedia.org/wiki/X"]
-
-
-def test_web_search_rejects_unknown_extra_arg():
+def test_web_search_rejects_domain_filter_args():
+    """Domain restriction (include= / exclude=) was disabled — any extra
+    arg past `k` should be a hard error pointing the LLM at the supported
+    `web_search(query)` / `web_search(query, k)` forms."""
     ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider())
-    try:
-        ps.execute(
-            "web_search",
-            [Entity(value="q"), Entity(value="3"), Entity(value="extra=foo")],
-        )
-    except PrimitiveError as e:
-        assert "include=" in str(e) and "exclude=" in str(e)
-        return
-    raise AssertionError("expected PrimitiveError for unknown filter arg")
-
-
-def test_web_search_rejects_empty_filter_list():
-    ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider())
-    try:
-        ps.execute(
-            "web_search",
-            [Entity(value="q"), Entity(value="3"), Entity(value="exclude=")],
-        )
-    except PrimitiveError as e:
-        assert "at least one domain" in str(e)
-        return
-    raise AssertionError("expected PrimitiveError for empty filter")
+    for extra in ("exclude=tiktok.com", "include=wikipedia.org", "extra=foo"):
+        try:
+            ps.execute(
+                "web_search",
+                [Entity(value="q"), Entity(value="3"), Entity(value=extra)],
+            )
+        except PrimitiveError as e:
+            assert "domain filters are disabled" in str(e)
+            continue
+        raise AssertionError(f"expected PrimitiveError for extra arg {extra!r}")
 
 
 def test_web_search_zero_results_is_failure():
@@ -623,24 +515,6 @@ def test_web_search_zero_results_is_failure():
     assert result.error is not None
     assert "0 results" in result.error
     assert "different query" in result.error
-
-
-def test_web_search_zero_results_after_filters_hints_at_filter_loosening():
-    ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider())
-    result = ps.execute(
-        "web_search",
-        [
-            Entity(value="q"),
-            Entity(value="3"),
-            Entity(value="exclude=tiktok.com"),
-        ],
-    )
-    assert not result.success
-    assert result.error is not None
-    assert "0 results" in result.error
-    assert "exclude=tiktok.com" in result.error
-    # Hint mentions both filter knobs the LLM can twist.
-    assert "include=" in result.error or "exclude=" in result.error
 
 
 def test_sem_filter_zero_kept_is_failure():

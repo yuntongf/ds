@@ -57,9 +57,32 @@ class StreamSink(LogSink):
 
 
 class TerminalSink(StreamSink):
-    def __init__(self, stream: TextIO | None = None, color: bool | None = None) -> None:
+    def __init__(
+        self,
+        stream: TextIO | None = None,
+        color: bool | None = None,
+        indent: str = "  ",
+    ) -> None:
         out = stream or sys.stderr
-        super().__init__(stream=out, color=_should_color(out) if color is None else color)
+        super().__init__(
+            stream=out,
+            indent=indent,
+            color=_should_color(out) if color is None else color,
+        )
+        self._emitted_any = False
+
+    def emit(self, event: LogEvent) -> None:
+        text = format_event(event, self.indent, color=self.color)
+        if not text:
+            return
+        # Pad scope boundaries with a blank line so each scope's events
+        # read as a single block. Skip the leading blank before the very
+        # first emitted event so the log doesn't start on a blank line.
+        if event.kind in ("scope_enter", "scope_exit") and self._emitted_any:
+            self.stream.write("\n")
+        self.stream.write(text + "\n")
+        self.stream.flush()
+        self._emitted_any = True
 
 
 class FileSink(LogSink):

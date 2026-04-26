@@ -438,17 +438,12 @@ class PrimitiveSet:
         k = _optional_int(args, 1, default=5, name="web_search.k")
         if k <= 0:
             raise PrimitiveError(f"web_search: k must be positive, got {k}")
-        include, exclude = _parse_domain_filters(args[2:])
-        # Fold filters into the query as `site:` / `-site:` operators so
-        # search backends that respect them (Google et al.) can return
-        # filtered results directly. Then enforce client-side as a safety
-        # net for backends that ignore the operators.
-        effective_query = _augment_query_with_filters(query, include, exclude)
-        # Over-fetch when we'll filter client-side, so a small `k` doesn't
-        # collapse to zero after dropping unwanted domains.
-        fetch_k = k * 3 if exclude or include else k
-        results = self.search.search(effective_query, k=fetch_k)
-        results = _apply_domain_filters(results, include, exclude)[:k]
+        if len(args) > 2:
+            raise PrimitiveError(
+                "web_search: domain filters are disabled — call "
+                "`web_search(query)` or `web_search(query, k)` only."
+            )
+        results = self.search.search(query, k=k)
         item_strings: list[str] = []
         per_item_sources: list[list[Source]] = []
         summary_lines: list[str] = []
@@ -461,25 +456,14 @@ class PrimitiveSet:
             item_strings.append(item)
             per_item_sources.append([Source.from_url(url, snippet, query_used=query)])
             summary_lines.append(f"[{i}] {url}\n    {_truncate(snippet, 220)}")
-        filter_note = ""
-        if include:
-            filter_note += f"  include={','.join(include)}"
-        if exclude:
-            filter_note += f"  exclude={','.join(exclude)}"
         if not item_strings:
-            hint = (
-                " — try a different query"
-                + (" (broaden include= or drop exclude= domains)" if (include or exclude) else "")
-            )
             return ExecutionResult(
                 success=False,
-                error=f"web_search: 0 results for {query!r}{filter_note}{hint}",
+                error=f"web_search: 0 results for {query!r} — try a different query",
             )
         raw = json.dumps(item_strings, ensure_ascii=False)
         value = _bind_list_or_error(raw, per_item_sources=per_item_sources)
-        summary = (
-            f"{len(item_strings)} results{filter_note}:\n" + "\n".join(summary_lines)
-        )
+        summary = f"{len(item_strings)} results:\n" + "\n".join(summary_lines)
         return ExecutionResult(success=True, value=value, content_summary=summary)
 
     def _fetch(self, args: list[Entity]) -> ExecutionResult:
@@ -742,84 +726,6 @@ def _optional_int(args: list[Entity], idx: int, default: int, name: str) -> int:
         return int(args[idx].value.strip())
     except (AttributeError, TypeError, ValueError) as e:
         raise PrimitiveError(f"{name}: expected int, got {args[idx].value!r}") from e
-
-
-_FILTER_RE = re.compile(r"^\s*(include|exclude)\s*=\s*(.*?)\s*$", re.IGNORECASE)
-
-
-def _parse_domain_filters(extra_args: list[Entity]) -> tuple[list[str], list[str]]:
-    """Parse trailing `include=...` / `exclude=...` filter args for
-    `web_search`. Each value is a comma-separated list of domains. Order
-    among the filter args is irrelevant; either or both may be omitted.
-    Unknown extras are a hard error so typos don't pass silently."""
-    include: list[str] = []
-    exclude: list[str] = []
-    for arg in extra_args:
-        spec = arg.value
-        m = _FILTER_RE.match(spec)
-        if not m:
-            raise PrimitiveError(
-                f"web_search: unrecognized extra arg {spec!r}. Expected "
-                f'"include=domain1.com,domain2.com" or '
-                f'"exclude=domain1.com,domain2.com".'
-            )
-        kind = m.group(1).lower()
-        domains = [d.strip().lower() for d in m.group(2).split(",") if d.strip()]
-        if not domains:
-            raise PrimitiveError(
-                f"web_search: {kind}= requires at least one domain"
-            )
-        bucket = include if kind == "include" else exclude
-        bucket.extend(domains)
-    return include, exclude
-
-
-def _augment_query_with_filters(
-    query: str, include: list[str], exclude: list[str]
-) -> str:
-    parts = [query]
-    if include:
-        # `(site:a.com OR site:b.com)` — most search engines parse this.
-        parts.append("(" + " OR ".join(f"site:{d}" for d in include) + ")")
-    parts.extend(f"-site:{d}" for d in exclude)
-    return " ".join(parts)
-
-
-def _apply_domain_filters(
-    results: list[dict[str, str]], include: list[str], exclude: list[str]
-) -> list[dict[str, str]]:
-    if not include and not exclude:
-        return results
-    kept: list[dict[str, str]] = []
-    for r in results:
-        url = r.get("url") or ""
-        host = _host_of(url)
-        if not host:
-            continue
-        if exclude and any(_host_matches(host, d) for d in exclude):
-            continue
-        if include and not any(_host_matches(host, d) for d in include):
-            continue
-        kept.append(r)
-    return kept
-
-
-def _host_of(url: str) -> str:
-    from urllib.parse import urlparse
-
-    try:
-        return (urlparse(url).hostname or "").lower()
-    except ValueError:
-        return ""
-
-
-def _host_matches(host: str, domain: str) -> bool:
-    """`host` matches `domain` if it equals it or is a subdomain of it.
-    Case-insensitive. `www.` is NOT stripped — `www.example.com` matches
-    `example.com` via the subdomain rule."""
-    host = host.lower()
-    domain = domain.lower().lstrip(".")
-    return host == domain or host.endswith("." + domain)
 
 
 def _last_path_segment(url: str) -> str:

@@ -269,10 +269,6 @@ DETERMINISTIC:
   web_search(query)            → list of URLs with snippets. `urls[k]`
                                   picks the k-th.
   web_search(query, k)         → cap result count (k is an int literal).
-  web_search(query, k, "exclude=domain1.com,domain2.com")
-                                → Use this to prune
-                                  domains the fetcher can't read after
-                                  you see fetch errors on them.
   fetch(url_or_text)           → full page text (HTML stripped). Argument
                                   can be a bare URL or any string
                                   containing one. PDF URLs (path ends in
@@ -418,7 +414,7 @@ fetch a URL whose snippet gave you no signal.
 urls = web_search("vague query")  # snippets came back generic / off-topic
 ```
 ```dsql
-urls = web_search("tighter query with named entity, year, source", "exclude=irrelevant.com")  # narrow the search
+urls = web_search("tighter query with named entity, year, source")  # narrow the search
 ```
 
 EXAMPLE 2c — download a structured file (CSV, XLSX, big PDF, parquet)
