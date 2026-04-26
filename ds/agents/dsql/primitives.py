@@ -435,7 +435,7 @@ class PrimitiveSet:
 
     def _web_search(self, args: list[Entity]) -> ExecutionResult:
         query = _arg_string(args, 0, "web_search")
-        k = _optional_int(args, 1, default=10, name="web_search.k")
+        k = _optional_int(args, 1, default=5, name="web_search.k")
         if k <= 0:
             raise PrimitiveError(f"web_search: k must be positive, got {k}")
         include, exclude = _parse_domain_filters(args[2:])
@@ -501,15 +501,13 @@ class PrimitiveSet:
         if _is_pdf_url(url):
             raise PrimitiveError(
                 f"fetch: refusing to fetch a PDF ({url}). PDFs read "
-                "better via `download` + `exec`: the bytes stay in the "
-                "sandbox (don't bloat your context), and `exec` can use "
-                "pdfplumber / pypdf to pull tables and structured data, "
-                "or just open the file as plain text. Use this pattern "
-                "instead:\n"
-                f'  file = download("{url}")  # save the PDF to scratch\n'
-                "  text = exec(\"import pdfplumber, glob; "
-                "doc = pdfplumber.open(glob.glob(${__scratch__}+'/*.pdf')[0]); "
-                "print('\\n'.join(p.extract_text() or '' for p in doc.pages))\")"
+                "better via `download` + `exec` (pdfplumber for tables, "
+                "`open(...).read()` for plain prose). If this is a short "
+                "prose-heavy PDF and you just want the text, use "
+                f'`download("{url}")` then `exec("import pypdf; '
+                "print('\\n'.join(p.extract_text() or '' for p in "
+                "pypdf.PdfReader('${var}').pages))\")` to get the text "
+                "into a variable for `sem_extract`."
             )
         # Fetcher / empty-body errors are RECOVERABLE: bind the input
         # lineage with the error message in the CONTENT field, return a
