@@ -11,10 +11,14 @@ the results via a single LLM call. This module owns:
 - The single-LLM-call entry point `reconcile`.
 
 The interpreter populates a `ReconciliationContext` per multi-goal sub, then
-calls `reconcile` and binds the result.
+calls `reconcile` and binds the result. `reconcile` returns a structured
+`ReconciledResult` so the answer (clean scalar or JSON list) is separated
+from the reasoning prose — the interpreter binds the former as the variable
+value and surfaces the latter as `# comment`-style content in the history.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -165,19 +169,65 @@ def build_reconciliation_prompt(
     )
     lines.append("")
     lines.append(
-        "Reply with the reconciled answer as a plain string. If the answer "
-        "is a list of items, return a valid JSON array of strings "
-        '(e.g. ["Austria", "Singapore"]); otherwise return a single scalar. '
-        f'If no path produced a confident answer, reply exactly "UNKNOWN".'
+        "RESPONSE FORMAT — reply with EXACTLY two sections, in this order, "
+        "each on its own labeled line. NOTHING outside these sections."
+    )
+    lines.append("")
+    lines.append("REASONING:")
+    lines.append(
+        "  <one short paragraph explaining your choice — cite S-tags for "
+        "the items you kept, note any conflicts you resolved>"
+    )
+    lines.append("")
+    lines.append("ANSWER:")
+    lines.append(
+        '  <the reconciled answer ONLY — a plain scalar string, OR a valid '
+        'JSON array of strings if the answer is a list (e.g. '
+        '["Austria", "Singapore"]), OR exactly "UNKNOWN" if no path '
+        "produced a confident answer. Do NOT include reasoning, prose, or "
+        "S-tags in this section.>"
     )
     return "\n".join(lines)
 
 
+@dataclass
+class ReconciledResult:
+    """Structured output of `reconcile`. `answer` is the clean parseable
+    string the interpreter binds (scalar or JSON list); `reasoning` is the
+    prose explanation surfaced as `# comment`-style content in history."""
+
+    answer: str
+    reasoning: str = ""
+
+
+_SECTION_RE = re.compile(
+    r"REASONING\s*:\s*(?P<reasoning>.*?)\s*ANSWER\s*:\s*(?P<answer>.*)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def parse_reconciliation_response(text: str) -> ReconciledResult:
+    """Split a reconciliation LLM response into `reasoning` + `answer`.
+
+    Falls back to treating the whole response as the answer (with empty
+    reasoning) if the labeled sections aren't present — this keeps a
+    sloppy LLM response usable instead of erroring."""
+    stripped = text.strip()
+    m = _SECTION_RE.search(stripped)
+    if not m:
+        return ReconciledResult(answer=stripped, reasoning="")
+    return ReconciledResult(
+        answer=m.group("answer").strip(),
+        reasoning=m.group("reasoning").strip(),
+    )
+
+
 def reconcile(
     ctx: ReconciliationContext, parent_goal: str, llm: LLMInterface
-) -> str:
+) -> ReconciledResult:
     prompt = build_reconciliation_prompt(ctx, parent_goal)
-    return llm.generate(prompt, caller="reconcile").strip()
+    text = llm.generate(prompt, caller="reconcile")
+    return parse_reconciliation_response(text)
 
 
 def _render_source_tags(urls: list[str], ctx: ReconciliationContext) -> str:

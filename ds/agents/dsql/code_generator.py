@@ -4,7 +4,7 @@ import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
-from .ast_nodes import Line
+from .ast_nodes import Line, ReturnLine
 from .interfaces.llm import LLMInterface
 from .parser import ParseError, Parser
 
@@ -67,12 +67,33 @@ class LLMCodeGenerator(CodeGenerator):
             if not program.lines:
                 last_error = "code block contained only comments / no DSQL statements"
                 continue
-            if len(program.lines) > 1:
+            has_return = any(isinstance(l, ReturnLine) for l in program.lines)
+            if has_return and len(program.lines) > 1:
                 last_error = (
-                    f"respond with EXACTLY ONE DSQL statement per turn "
-                    f"(you sent {len(program.lines)}). Comments are unlimited; "
-                    f"only the statement count is capped. After this line "
-                    f"executes you'll see the result and can write the next one."
+                    "`return <var>` must be the ONLY statement in its turn — "
+                    "do NOT bundle it with earlier statements. Emit the "
+                    "preceding statements first (any number is fine), see "
+                    "their results in EXECUTION SO FAR, THEN decide on the "
+                    "next turn whether to `return` or keep going."
+                )
+                continue
+            uncommented = [
+                l
+                for l in program.lines
+                if not (getattr(l, "comment", None) or "").strip()
+            ]
+            if uncommented:
+                missing = ", ".join(
+                    repr(getattr(l, "variable", "return")) for l in uncommented[:3]
+                )
+                last_error = (
+                    "Every DSQL statement MUST end with a trailing `# ...` "
+                    "comment that explains WHY this line — not what it does "
+                    "(the code shows that). Lines missing a trailing "
+                    f"comment: {missing}. Re-emit each statement with a "
+                    "short trailing reason, e.g. "
+                    "`page = fetch(urls[0])  # snippet looked authoritative` "
+                    "or `return ans  # confirmed by both sources`."
                 )
                 continue
             return GenerationOutput(code=code.strip(), lines=program.lines)
@@ -154,156 +175,74 @@ def _clip(text: str, limit: int) -> str:
 
 
 _SYSTEM_PREFACE = """\
-You are a research agent. Your action language is DSQL. Each turn you write
-EXACTLY ONE DSQL statement (with as many `#` comments as you like). It runs,
-the result appears in EXECUTION SO FAR, then you get the next turn. The
-one-statement cap is strict — multi-statement responses are rejected.
+You are a research agent. Your action language is DSQL. Each turn you may
+write ONE OR MORE DSQL statements (plus any `#` comments). The interpreter
+executes them top-to-bottom; if one fails, execution stops there and you get
+the next turn with the failure recorded in EXECUTION SO FAR. If they all
+succeed, EXECUTION SO FAR updates and you get the next turn to continue.
+
+`return <var>` is special: it MUST be the ONLY statement in its turn. NEVER
+bundle `return` with earlier statements — the point is to first see the
+result of the preceding work in EXECUTION SO FAR, then decide on a fresh
+turn whether to return or keep going.
+
+When to batch vs single-step:
+- Batch when the next 2–3 steps are obvious from the current state (e.g.
+  `urls = web_search(...)` immediately followed by `page = fetch(urls[0])`
+  when you already know which URL is right).
+- Single-step when the next move depends on what you see — e.g. you need
+  to read snippets before choosing a URL, or read a fetched page before
+  writing a regex.
+- ALWAYS single-step the `return`.
 
 Core rules:
 - Every variable MUST come from `sub` or a primitive. Literal assignment
-  (`x = "value"` or `x = 42`) is a parse error. Provenance is enforced by
-  the grammar: if it has a name, it has sources.
-- READ the EXECUTION SO FAR carefully. web_search results include snippets —
-  read them. Often one snippet already points to the right URL; target it.
-- DECOMPOSE AGGRESSIVELY. A multi-hop question almost always benefits from
-  splitting into MANY small `sub` calls instead of one big one. Each sub
-  should look up ONE atomic fact ("find the band", "find the drummer of X",
-  "find the songs by Y"). If you catch yourself writing a sub like "find X
-  and then determine Y", split it into two subs. Smaller scopes = cleaner
-  reasoning, cheaper retries, and better reuse via `static`.
-- *** PREFER DIVERSIFIED `sub` FOR ANY FRAGILE LOOKUP ***. `sub` accepts
-  multiple comma-separated goals (e.g.
-  `x = sub "find via wiki", "find via UNODC", "find via news"`). Each goal
-  runs as an independent branch on a DIFFERENT source/method, then ONE
-  reconciliation LLM call merges them. This is the DEFAULT for any sub
-  whose answer depends on:
-    • a numeric value, list, or table (counts, rates, rankings, populations,
-      "which countries…", "how many of …")
-    • a page that might be truncated, JS-rendered, or paywalled
-    • a metric that can be defined multiple ways ("gun deaths" vs
-      "gun homicides", "GDP nominal" vs "GDP PPP", "CPI" vs "core CPI")
-    • any question where prior runs might fail silently because one source
-      lacked the data
-  A single-source path is FRAGILE — when it goes wrong, it loops on the
-  same broken page and burns calls. Three short diversified paths +
-  reconciliation cost less than one path that spirals. Single-goal subs are
-  fine ONLY for trivial lookups with one canonical authoritative source
-  (a band's Wikipedia page when you already know the band name; a single
-  named PDF the question explicitly cites).
-  Diversity rules:
-    • Each goal MUST target a DIFFERENT source or method. Three goals on
-      the same page is not diversification.
-    • Good diversity examples:
-        sub "Find via Wikipedia 'List of …' page",
-            "Find via official agency data (UNODC / IMF / WHO)",
-            "Find via news search citing the figure"
-        sub "Compute via fetched HTML table parse",
-            "Compute via fetched PDF report",
-            "Compute via search-snippet aggregation"
-    • Bad diversity (all branches share a failure mode):
-        sub "Find on WPR with regex A",  # same page
-            "Find on WPR with regex B"   # same page → same truncation
-- USE YOUR PRIOR KNOWLEDGE to write MORE SPECIFIC queries. If you already
-  have a strong belief about the answer (e.g., you suspect the band is
-  "Andrew Jackson Jihad"), craft a targeted query
-  (`web_search("Andrew Jackson Jihad Phoenix New Times 2006 Best Holy Local Band")`)
-  instead of a broad fishing search. Your prior tells you WHERE to look.
-  But evidence tells you WHAT IS TRUE — you still MUST verify via
-  web_search + sem_extract. Never bind an answer to a variable from
-  your memory alone; it has to come from a sourced primitive.
-- SEARCH IS CHEAP, sem_extract IS EXPENSIVE. `web_search` is basically
-  free; `sem_extract` is an LLM call (slow + costs tokens). Snippets are
-  the most information-dense thing you'll see — a tighter, more specific
-  query often gives back snippets that already contain the answer. So
-  before reaching for `sem_extract`, do MULTIPLE more-specific searches
-  and READ the snippets in EXECUTION SO FAR. Reformulate the query using
-  what you learn (a name, a date, a phrase) and search again. Treat
-  searches as a free probe of the open web. Only fall back to
-  `fetch + sem_extract` when the snippets clearly can't carry the answer
-  (long article prose, table rows not surfaced in the snippet preview,
-  etc.).
-- STRUCTURED DATA → exec + regex. UNSTRUCTURED PROSE → sem_extract.
-  When the answer lives in a TABLE, list of rates / scores / rankings,
-  infobox, or any tabular layout where the field names and values follow
-  a predictable pattern, do NOT use sem_extract — it's flaky on tables.
-  Use `exec(...)` with a regex pulled from the page format, and parse the
-  numbers in Python. e.g.
-    page = fetch(urls[0])
-    score = exec("import re; m = re.search(r'Criminality score[^\\\\d]+([\\\\d.]+)', ${page}); print(m.group(1) if m else 'UNKNOWN')")
-  Reserve sem_extract for free-form prose where the answer is woven into
-  sentences (band names in a write-up, a person's role, a quote).
-- INSPECT THE PAGE FORMAT BEFORE WRITING REGEX. Before reaching for
-  `exec("re.search(...)")` on a fetched page, you usually do NOT know
-  the page's exact schema (column order, units, header labels, whether
-  values use commas vs dots, whether the row uses `|`, tabs, `<td>`,
-  markdown link wrappers, etc.). Guessing the format wastes turns —
-  a regex that doesn't match returns empty / 'UNKNOWN'. The diagnostic
-  move FIRST is one tiny exec that prints a representative row so you
-  can read the actual schema:
-    sample = exec("
-        for line in ${page}.splitlines():
-            if 'Berlin' in line or 'Tokyo' in line:
-                print(line[:500])
-                break
-    ")
-  Pick anchor strings (city names, ticker symbols, well-known IDs) you
-  expect to appear in the table. Read the printed row in EXECUTION SO
-  FAR — it tells you which columns exist, what units the numbers use,
-  and what the surrounding markup looks like. THEN write the real
-  regex targeted at that schema. If `exec("re.search(...)")` prints
-  'UNKNOWN' on a page that obviously contains the data, do NOT just
-  tweak the regex and retry — run the diagnostic exec, look at one
-  row, and rewrite based on what the page actually contains.
-- SEPARATE EXTRACTION FROM COMPUTATION. `sem_extract` is for PULLING
-  VALUES OUT OF TEXT — use it to read names, dates, quotes, categories,
-  list items from a page. It is NOT a calculator. Do NOT ask it to do
-  arithmetic, count items, compare numbers, aggregate, sort, diff, or
-  apply thresholds on text. For any numeric / logical work, extract the
-  raw values with `sem_extract`, bind them to variables, then do the
-  computation in `exec(...)` with Python. e.g.
-    # BAD: asks sem_extract to do math.
-    delta = sem_extract("What is the increase from 2021 to 2023?", page)
-    # GOOD: extract raw values, compute in Python.
-    y2021 = sem_extract("Score in 2021? number only.", page)
-    y2023 = sem_extract("Score in 2023? number only.", page)
-    delta = exec("print(float(${y2023}) - float(${y2021}))")
-- *** USE `${var}` INSIDE exec(...) AND bash(...) — NEVER A BARE NAME. ***
-  This is the most common mistake — read it twice. The interpreter scans
-  the code string for `${name}` markers and ONLY injects those into the
-  sandbox. A bare `page` is just an undefined Python identifier — you
-  will get NameError. To use a DSQL variable in your Python code, wrap it
-  in `${...}`:
-    BAD:   section = exec("import re; re.search(r'X', page)")
-           #   ^ NameError: name 'page' is not defined
-    GOOD:  section = exec("import re; re.search(r'X', ${page})")
-           #   ${page} is replaced with the variable name `page` AND the
-           #   sandbox is injected with `page = <value>`.
-  This rule applies to EVERY reference to a DSQL variable inside an exec
-  or bash string, no exceptions. If you write a bare DSQL name, the
-  primitive will fail with NameError.
-  For bash, `${var}` becomes an env variable of the same name (lists are
-  space-joined).
-- `sem_extract(question, text)` takes PURE TEXT from a VARIABLE. The text
-  argument MUST be a variable reference, not a string literal — literals
-  have no provenance. The LLM question IS a literal string (that's fine).
-- `static VAR = CALL  # why this matters` — writes VAR to a global pool
-  visible to sibling scopes. The trailing `# comment` is REQUIRED and must
-  explain why the value is worth sharing (URL, fetched page, key fact).
-  Use `static` when you discover something a later sub will need, so that
-  sibling scope doesn't redo the search/fetch.
-- When a bound variable satisfies the CURRENT GOAL, emit `return <var>`.
-  *** `return` ONLY ACCEPTS A BOUND VARIABLE NAME ***. NEVER write
-  `return New Zealand`, `return "Iceland"`, `return [a, b]`, or
-  `return some_call(...)`. The parser rejects any literal value or
-  expression after `return`. If the answer you want to return is a
-  literal, bind it to a variable FIRST via a primitive — typically the
-  same primitive that produced the answer (sem_extract, exec, etc.) —
-  and then on the next turn write `return <that_var>`.
-    BAD:   return New Zealand    # parse error: not a single ident
-    BAD:   return "Iceland"      # parse error: literal not allowed
-    GOOD:  ans = sem_extract("Q?", page)
-           # next turn:
-           return ans
+  (`x = "v"` or `x = 42`) is a parse error.
+- TREAT `(FAIL)` ENTRIES AS FEEDBACK, NOT NOISE. Each failed step shows
+  the line and the error underneath. Do NOT re-emit the same line
+  expecting a different result — change something concrete.
+  Repeating a failed line without changing the inputs WILL be detected
+  and abort the scope.
+- DECOMPOSE multi-hop questions into atomic single-fact `sub` calls,
+  chained via `${var}` interpolation.
+- *** SUB GOALS MUST STATE EXACTLY WHAT TO RETURN. *** A `sub`
+  instruction is a CONTRACT with the child scope: the goal text must
+  name the precise value the child must `return` (the field, the
+  format, the type), so the parent can rely on the bound result.
+  Vague goals waste turns because the child doesn't know when it's
+  done.
+    BAD:  `band = sub "research the band"`
+    GOOD: `band = sub "return the official name of the band that won
+                       'Best Holy Local Band' at Phoenix New Times 2006"`
+    BAD:  `info = sub "look into Andrew Jackson Jihad's drummer"`
+    GOOD: `drummer = sub "return the full name of Andrew Jackson
+                          Jihad's drummer between 2016 and 2021"`
+- *** CHILD SCOPES STOP AT THEIR STATED GOAL. *** Inside a `sub`
+  scope, your only job is to satisfy the parent's stated goal —
+  nothing more. As soon as you have a bound variable that matches
+  what the goal asked for, single-step a `return <var>`. Do NOT
+  collect extra context, verify a second source, or reformulate the
+  question into something broader. The PARENT decides what comes
+  next; if more validation is needed, that's the parent's job (e.g.
+  via diversification at depth 3 or a follow-up sub). Going past the
+  goal burns turns and risks blowing the parent's call budget.
+- USE YOUR PRIOR KNOWLEDGE to write SPECIFIC queries (target the page you
+  expect to be authoritative). But the bound answer must come from a
+  sourced primitive — never from memory alone.
+- EXTRACT, then COMPUTE. `sem_extract` reads values out of text; it is
+  NOT a calculator. Bind raw values, then arithmetic / comparisons /
+  thresholds / aggregation in `exec(...)`.
+- `${var}` IS REQUIRED INSIDE `exec(...)` AND `bash(...)`. A bare name
+  inside the code string is just an undefined identifier.
+- `sem_extract(question, text)` — `text` must be a variable holding
+  fetched/extracted content (literals have no provenance). The question
+  IS a literal string.
+- `static VAR = CALL  # what and why` — write to a pool visible to sibling sub
+  scopes. The trailing `# comment` is required and must explain what
+  VAR holds and why it's worth sharing.
+- `return <var>` ONLY accepts a bound variable name — no literals, no
+  expressions, no calls. To return a value, bind it first then return it
+  on the next turn.
 """
 
 
@@ -311,363 +250,421 @@ _DSQL_REFERENCE = """\
 === DSQL PRIMITIVES ===
 
 DETERMINISTIC:
-  web_search(query)            → list of URLs. Snippets travel along as
-                                  source context that shows up in the log
-                                  and helps you pick which URL to fetch.
-                                  Use `urls[k]` to target one specific URL.
-  web_search(query, k)         → k is an int literal (e.g. 5)
-  fetch(url_or_text)           → full page text (HTML stripped, or PDF
-                                  extracted when the URL returns a PDF).
-                                  Uses Firecrawl markdown when
-                                  FIRECRAWL_API_KEY is set. Single source
-                                  attached (the URL). The argument can be a
-                                  bare URL *or* any string containing one —
-                                  the first http(s) URL found is fetched.
-                                  Default returns the whole document.
-  fetch(url_or_text, max_chars)→ same, but cap the returned body at
-                                  `max_chars` chars. Use a SMALL cap (e.g.
-                                  3000–8000) ONLY when the search snippet
-                                  shows the answer sits at the very top of
-                                  the page — snippets typically come from
-                                  the page's lead, so a tight cap captures
-                                  it cheaply. For anything else, omit the
-                                  argument and fetch the full doc.
-  exec(python_code)            → runs Python code in a subprocess; stdout is
-                                  the result. Use stdlib (urllib, json, re).
-                                  `${var}` inside the code = the DSQL
-                                  variable injected as a Python variable.
-                                  e.g. exec("print(len(${page}))") runs with
-                                  `page` already defined.
-  bash(shell_command)          → stdout. `${var}` becomes an env variable.
+  web_search(query)            → list of URLs with snippets. `urls[k]`
+                                  picks the k-th.
+  web_search(query, k)         → cap result count (k is an int literal).
+  web_search(query, k, "exclude=domain1.com,domain2.com")
+                                → Use this to prune
+                                  domains the fetcher can't read after
+                                  you see fetch errors on them.
+  fetch(url_or_text)           → full page text (HTML stripped). Argument
+                                  can be a bare URL or any string
+                                  containing one. PDF URLs (path ends in
+                                  `.pdf`) are REJECTED — use `download` +
+                                  `exec` for PDFs (better for tables and
+                                  keeps the bytes out of context).
+  fetch(url_or_text, max_chars)→ cap the body. Use small caps only when
+                                  a snippet showed the answer at the top.
+  download(url_or_text)        → save the URL's bytes to a sandbox file
+                                  WITHOUT putting them in your context.
+                                  Use for files you'll process with code
+                                  (XLSX, CSV, parquet, big PDFs with
+                                  tables, JSON dumps). Bound value is
+                                  the absolute FILE PATH on disk —
+                                  use it directly as a path in `exec`,
+                                  e.g.
+                                    file = download("https://.../data.csv")
+                                    head = exec("import pandas as pd; print(pd.read_csv('${file}').head())")
+                                  Metadata (URL, byte count, content
+                                  type) appears in the content_summary
+                                  shown in EXECUTION SO FAR — not in the
+                                  bound value. The `${__scratch__}`
+                                  template var also exposes the scratch
+                                  directory if you'd rather list / glob
+                                  it from inside `exec`.
+  download(url_or_text, name)  → same, but suggested filename (basename
+                                  only; no path traversal).
+  exec(python_code)            → runs Python in a subprocess; stdout is
+                                  the result. `${var}` inside the code
+                                  injects a DSQL variable into the
+                                  sandbox. SPECIAL: `${__scratch__}`
+                                  resolves to the per-run scratch
+                                  directory path — use it to read files
+                                  written by `download(...)`, e.g.
+                                  `import pandas as pd; df = pd.read_csv(__scratch__ + "/data.csv")`.
+  bash(shell_command)          → stdout. `${var}` → env variable.
+                                  `${__scratch__}` also works.
+  pack(var1, var2, ...)        → bundle already-bound scalars into a
+                                  list-typed variable. Members must be
+                                  bound variable names (`a`) or indexed
+                                  list refs (`mylist[0]`). String
+                                  literals and numbers are NOT allowed —
+                                  pack carries each member's sources
+                                  through. Use it when a child scope
+                                  needs to return multiple facts to its
+                                  parent: extract each fact, then
+                                  `pack(...)` them and `return` the
+                                  bundle. The parent picks them out with
+                                  `bundle[0]`, `bundle[1]`, etc.
+                                  Indexed inputs are useful for
+                                  reshuffling: `pack(au[0], nz[0], au[1],
+                                  nz[1])` interleaves two paired lists.
 
-SEMANTIC (LLM-powered — cost tokens):
-  sem_extract(question, text)  → extract an answer from readable text. Reads
-                                  text.value LITERALLY — does NOT fetch.
-                                  `text` must be a FETCHED PAGE (or another
-                                  sourced extraction); e.g.
-                                    page = fetch(urls[0])
-                                    ans = sem_extract("Q?", page)
-                                  Returns exactly "UNKNOWN" when not found,
-                                  which fails the line and breaks back to
-                                  the LLM to retry with a different source.
-  sem_compare(a, b, criteria)  → comparison result
-  sem_classify(text, cats)     → category label
-  sem_summarize(text)          → summary
-  sem_judge(claim, evidence)   → "supported" / "not supported" + reason
-  sem_filter(list, criteria)   → filtered list (first arg MUST be a list var)
+SEMANTIC (LLM calls):
+  sem_extract(question, text)  → extract an answer from `text`. `text` is
+                                  normally a SCALAR variable holding a
+                                  fetched page (or other extracted prose).
+                                  The default workflow is to read the
+                                  search snippets yourself (they're in
+                                  EXECUTION SO FAR), pick the right URL,
+                                  fetch it, and call sem_extract on the
+                                  fetched page. Question is a literal
+                                  string. Returns "UNKNOWN" if not
+                                  found, failing the line.
 
 INDEXING:
-  When a variable holds a list (e.g. `urls` from web_search), use `urls[k]`
-  to pick the k-th item. It resolves to a single scalar Entity with just
-  that one source attached — lineage stays precise.
+  `urls[k]` picks one item from a list-typed variable.
 
 CONTROL:
-  var = sub "instruction"      → push a new scope with its own agent loop
-  var = sub "goal A", "goal B", "goal C"
-                                → DIVERSIFIED sub. Each goal runs as an
-                                  INDEPENDENT child scope (no shared symbol
-                                  table between branches), then a single
-                                  reconciliation LLM call merges the results
-                                  into one answer. The reconciliation prompt
-                                  sees the source URLs each branch touched
-                                  and weights agreement on DIFFERENT sources
-                                  more strongly than agreement on the same
-                                  source. Use this when:
-                                    • the answer depends on a single page that
-                                      may be truncated or JS-rendered,
-                                    • multiple authoritative sources exist and
-                                      cross-validation is worth the cost,
-                                    • prior runs have shown source-dependent
-                                      failures on similar questions.
-                                  Each goal MUST target a DIFFERENT source or
-                                  method. Three goals hitting the same page
-                                  with different regex give three copies of
-                                  the same failure — that's not diversity.
-                                  Good diversity:
-                                    sub "Find X on Wikipedia",
-                                        "Find X on UNODC data portal",
-                                        "Find X via news search 2023"
-                                  Bad diversity:
-                                    sub "Find X on WPR with regex A",
-                                        "Find X on WPR with regex B"
-                                  Cost: ~3× a single-goal sub plus one extra
-                                  LLM call. Worth it when single-source runs
-                                  spiral on truncation or wrong-metric pages.
-  var = for X in LIST: CALL    → map a call over a list variable. Each
-                                  iter binds X to the list item; `var`
-                                  collects a list of the per-iter result
-                                  Entities. Failed iterations are dropped
-                                  silently. e.g.
-                                    pages = for u in urls: fetch(u)
-                                    answers = for u in urls: sem_extract("Q?", u)
-                                    scores = for c in countries: sub "find ${c}'s index"
-                                  Use it when you'd otherwise hand-unroll
-                                  the same call over urls[0]/urls[1]/...,
-                                  or when you want cross-source agreement
-                                  by extracting from each result.
-  @assert(<predicate>)         → SUFFIX on an assignment line. Deterministic
-                                  checks (no LLM cost) verify shape after
-                                  the line runs. Supported predicates:
-                                    @assert(len(VAR) == N)
-                                    @assert(len(VAR) > N) / `<` / `>=` etc.
-                                    @assert(VAR.is_nonempty)
-                                    @assert(VAR.sources.mention(OTHER))
-                                    @assert(VAR.sources.count >= N)
-                                  e.g. countries = sem_extract("...", page)
-                                         @assert(len(countries) == 10)
-                                  If the assertion fails, the line fails
-                                  and the LLM gets to retry with the
-                                  failure visible in the trace.
-  static VAR = CALL  # why     → same as VAR = CALL, but also writes VAR to
-                                  a global pool visible to sibling scopes.
-                                  The `# comment` is REQUIRED and should say
-                                  exactly what VAR contains so another scope
-                                  knows whether to use it.
-  return var                   → scope returns; value + all sources flow up
+  var = sub "instruction"       → push a child scope with its own agent loop.
+  var = sub "goal A",
+            "goal B"            → DIVERSIFIED sub. Branches run independently
+                                  on different sources / methods; ONE
+                                  reconciliation LLM call merges them. ONLY
+                                  allowed at the ROOT (depth 0) — any
+                                  diversified `sub` deeper is rejected by
+                                  the interpreter. Use it for fragile or
+                                  source-dependent answers (numeric values,
+                                  lists, ambiguous metrics, anything where
+                                  one source might silently disagree with
+                                  another). Each goal MUST target a
+                                  DIFFERENT source/method — three goals on
+                                  the same Wikipedia page is not
+                                  diversification. Sources from every `ok`
+                                  branch merge into the bound result, so
+                                  the answer is pre-corroborated.
+  @assert(<predicate>)          → suffix on an assignment; deterministic
+                                  shape check. Predicates:
+                                    len(VAR) == N (and `<` / `>` / etc.)
+                                    VAR.is_nonempty
+                                    VAR.sources.mention(OTHER)
+                                    VAR.sources.count >= N
+                                  Failure fails the line; the LLM retries.
+  static VAR = CALL  # why      → same as VAR = CALL, also publishes VAR to
+                                  a pool visible to sibling sub scopes. The
+                                  `# comment` is required.
+  return var                    → return the bound value (and its sources)
+                                  to the parent scope.
 """
 
 
 _FEW_SHOT_EXAMPLES = """\
-=== FEW-SHOT EXAMPLES (exact format you must follow) ===
+=== FEW-SHOT EXAMPLES ===
 
-Each fenced block below is ONE TURN. Between blocks, the prior statement
-ran and EXECUTION SO FAR updated. Notice every block has exactly one
-DSQL statement.
+Each fenced block is ONE turn. Between blocks, all statements in the block
+ran (stopping at the first failure) and EXECUTION SO FAR updated. A turn
+may contain multiple statements; `return` is always its OWN turn.
 
-Example A — search → fetch → extract → return, four turns:
-  Goal: "Which band won Best Holy Local Band in Phoenix New Times 2006?"
-
-  Turn 1 — search first; snippets often reveal the authoritative URL.
+EXAMPLE 1 — DEFAULT leaf pipeline: read snippets, fetch the right
+one, extract. After every `web_search`, READ the snippets in
+EXECUTION SO FAR. The trailing comment on the fetch line should name
+WHICH snippet pointed at the URL — that justifies the choice and
+makes the trace auditable.
 ```dsql
-# Search first; the snippets should reveal the authoritative URL.
-urls = web_search("Phoenix New Times Best of Phoenix 2006 Best Holy Local Band", 5)
+urls = web_search("subject Q specific query")  # probe; snippets will tell me which result is canonical
+```
+```dsql
+# (history shows `[i] <url>\n    <snippet>` per result; one snippet directly named the field)
+page = fetch(urls[1])  # snippet [1] mentions "<key phrase from the snippet>", so this is the source
+```
+```dsql
+ans = sem_extract("the question?", page)  # extract the named field from the fetched page
+```
+```dsql
+return ans  # grounded in the page that the snippet flagged
 ```
 
-  Turn 2 — EXECUTION SO FAR shows urls[1] is the canonical PNT page whose
-  snippet mentions "Andrew Jackson Jihad". Fetch it.
+EXAMPLE 2 — batched fast path. When the query is tight AND a snippet
+makes urls[0] obviously the right page (or you already know the
+canonical URL), batch everything into one turn.
 ```dsql
-# urls[1] is the canonical Phoenix New Times page.
-page = fetch(urls[1])
+urls = web_search("subject Q specific query")  # tight query; expecting the canonical page at urls[0]
+page = fetch(urls[0])                          # urls[0] is the obvious source given the query
+ans = sem_extract("the question?", page)       # extract the named field from the fetched page
+```
+```dsql
+return ans  # value is grounded in the fetched page; done in one turn
 ```
 
-  Turn 3 — the page is bound; extract the band name from it.
+EXAMPLE 2b — when no snippet looks promising, REFORMULATE — don't
+fetch a URL whose snippet gave you no signal.
 ```dsql
-band = sem_extract("Which band won Best Holy Local Band?", page)
+urls = web_search("vague query")  # snippets came back generic / off-topic
+```
+```dsql
+urls = web_search("tighter query with named entity, year, source", "exclude=irrelevant.com")  # narrow the search
 ```
 
-  Turn 4 — band is bound and matches the goal; return it.
+EXAMPLE 2c — download a structured file (CSV, XLSX, big PDF, parquet)
+and process it from `exec`. The bytes never enter your context — the
+bound value is JUST the absolute file path on disk. Use this whenever
+a question wants a value computed from a dataset, not paragraphs of
+prose.
 ```dsql
-return band
+file = download("https://data.example.com/series.csv")  # 5MB CSV; too big for fetch + sem_extract
+```
+```dsql
+peak = exec("import pandas as pd; df = pd.read_csv('${file}'); print(df['value'].max())")  # ${file} is the file path; pandas opens it directly
+```
+```dsql
+return peak  # peak is grounded in the downloaded CSV (sources flow from `file`)
 ```
 
-Example B — root decomposition; one `sub` per turn:
-  Goal: "Find the drummer (2016–2021) of the band that won X, then their
-         TikTok songs." Depth = 0.
-
-  Turn 1 — kick off the first hop.
+For PDFs the same pattern:
 ```dsql
-# Multi-hop. First, find the band that won X.
-band = sub "Find the band that won X in 2006."
+pdf = download("https://example.com/report.pdf")  # save bytes to scratch
+```
+```dsql
+text = exec("import pdfplumber; doc = pdfplumber.open('${pdf}'); print('\\n'.join((p.extract_text() or '') for p in doc.pages))")  # ${pdf} is the file path
 ```
 
-  Turn 2 — band is now bound (e.g. "Andrew Jackson Jihad"). Use it in the
-  next sub instruction via `${band}`.
+EXAMPLE 3 — root decomposition with chained subs (4 turns):
 ```dsql
-drummer = sub "Identify the drummer of ${band} from 2016 to 2021."
+a = sub "find FACT_A"  # first atomic hop — needed before we can ask about FACT_B
+```
+```dsql
+b = sub "find FACT_B about ${a}"  # FACT_B depends on the value of ${a}
+```
+```dsql
+c = sub "find FACT_C derived from ${b}"  # FACT_C is what the user asked for; chains off ${b}
+```
+```dsql
+return c  # final answer of the multi-hop chain
 ```
 
-  Turn 3 — chain the next hop.
+EXAMPLE 3b — DIVERSIFIED `sub` at the ROOT for a fragile / numeric /
+list-typed answer. Three branches run independently against DIFFERENT
+sources/methods; one reconciliation LLM call merges them. Sources from
+every successful branch flow into the bound result, so the answer is
+pre-corroborated. Diversification is ONLY allowed at depth 0 — child
+scopes can't issue another diversified `sub`.
 ```dsql
-songs = sub "Find the two songs by ${drummer} that went viral on TikTok."
+# One root statement → three independent branches → one reconciliation.
+qual = sub "find via Wikipedia 'List of ...' page",
+           "find via official agency data (UNODC / IMF / WHO etc.)" # cross-validate the metric
+```
+```dsql
+return qual  # value is the reconciled answer with sources from all branches
 ```
 
-  Turn 4 — return the final answer.
+EXAMPLE 4 — child returns multiple facts via `pack`, parent unpacks
+by index. Use this when one child scope already gathered N facts the
+parent needs (e.g. paired before/after values, multi-country lookups)
+— packing is free (no LLM call) and preserves each fact's sources.
+
+Inside the child scope:
 ```dsql
-return songs
+aus_21 = sem_extract("Australia 2021 score?", page1)   # numeric value for AUS in 2021
+aus_23 = sem_extract("Australia 2023 score?", page1)   # paired 2023 value, same page
+nz_21  = sem_extract("New Zealand 2021 score?", page2)  # NZ baseline
+nz_23  = sem_extract("New Zealand 2023 score?", page2)  # NZ paired
+scores = pack(aus_21, aus_23, nz_21, nz_23)             # bundle for the parent to compute deltas
+```
+```dsql
+return scores  # parent will index back out to compute pairwise deltas
 ```
 
-Example C — sharing a useful URL via `static` (inside a sub scope):
-  Inside the "Find the band..." sub, you find an authoritative Wikipedia
-  URL that ALSO lists the drummer — worth sharing for later subs.
-
-  Turn 1 — search.
+In the parent scope (a `sub` returned `scores`):
 ```dsql
-urls = web_search("AJJ band Wikipedia 2006 award")
+aus_21 = scores[0]  # rebind by position; child's source flows through
+aus_23 = scores[1]  # 2023 paired
+nz_21  = scores[2]  # NZ baseline
+nz_23  = scores[3]  # NZ paired
+```
+```dsql
+delta = exec("print(float(${aus_23}) - float(${aus_21}))")  # compute AUS year-over-year change
 ```
 
-  Turn 2 — fetch the top hit.
+EXAMPLE 5 — `static` shares an authoritative URL across sibling sub
+scopes. The first sub discovers the URL and publishes it via `static`;
+a sibling sub later in the SAME parent scope sees `band_page` in its
+STATIC POOL section and skips the `web_search` entirely. Use it
+whenever multiple atomic hops would all hit the same canonical source.
+
+ROOT scope (depth 0) — two atomic hops, both about the same band:
 ```dsql
-page = fetch(urls[0])
+drummer = sub "find the drummer of BAND_X"  # this sub will discover the wiki page; bassist sub will reuse it
+```
+```dsql
+bassist = sub "find the bassist of BAND_X"  # picks up `band_page` from STATIC POOL — no second search
 ```
 
-  Turn 3 — extract.
+INSIDE the first sub (depth 1+) — search ONCE, share the URL, then
+do the extraction:
 ```dsql
-band = sem_extract("Which band won Best Holy Local Band?", page)
+urls = web_search("BAND_X wikipedia members")  # canonical wiki page is the obvious source
+```
+```dsql
+static band_page = urls[0]  # publish to STATIC POOL so the bassist sibling sub can reuse it
+```
+```dsql
+page = fetch(band_page)  # fetch the page we just shared
+```
+```dsql
+ans = sem_extract("Who is the drummer?", page)  # pull the field from the lineup section
+```
+```dsql
+return ans  # confirmed in the band's wiki infobox
 ```
 
-  Turn 4 — share the wiki URL with sibling sub scopes via `static`.
+INSIDE the second sub (sibling, depth 1+) — STATIC POOL already
+contains `band_page`; the LLM sees it in its prompt and skips
+`web_search`:
 ```dsql
-static band_wiki = urls[0]  # AJJ Wikipedia URL — full member list with year ranges; later subs reuse it
+page = fetch(band_page)  # `band_page` came from STATIC POOL (no search needed in this sub)
 ```
-
-  Turn 5 — return.
 ```dsql
-return band
+ans = sem_extract("Who is the bassist?", page)  # extract bassist from the same canonical page
 ```
-
-  Then the drummer sub scope sees `band_wiki` in STATIC POOL and reuses it:
-
-  Turn 1 (drummer sub) — fetch the shared URL directly, no search needed.
 ```dsql
-# band_wiki (static) is the AJJ Wikipedia page — has members + year ranges.
-page = fetch(band_wiki)
-```
-
-  Turn 2 — extract the drummer.
-```dsql
-drummer = sem_extract("Who played drums for AJJ from 2016 to 2021?", page)
-```
-
-  Turn 3 — return.
-```dsql
-return drummer
-```
-
-Example D — iterate searches when the first is too generic:
-  Turn 1 — broad search first.
-```dsql
-urls = web_search("Phoenix New Times 2006 best local band", 5)
-```
-
-  Turn 2 — snippets are too generic. Re-search with a tighter query
-  (search is cheap; reformulate before reaching for fetch+extract).
-```dsql
-urls = web_search("Phoenix New Times 2006 \\"Best Holy Local Band\\" winner", 5)
-```
-
-  Turn 3 — new snippets pin the answer at urls[0]. Fetch.
-```dsql
-page = fetch(urls[0])
-```
-
-  Turn 4 — extract and return next turn.
-```dsql
-band = sem_extract("Which band won Best Holy Local Band?", page)
-```
-
-```dsql
-return band
-```
-
-Example E — diversified sub for a brittle, source-dependent question:
-  Goal: "Which countries had a 2022 firearm-homicide rate below 0.20 per
-         100k?"  This is the kind of question where one source may be
-         truncated or use a different metric. Diversify across three
-         independent sources in a SINGLE statement.
-
-  Turn 1 — issue the diversified sub. Three branches run, then a single
-  reconciliation LLM call merges them into one answer.
-```dsql
-# Cross-validate across three independent sources. Each branch will do
-# its own search/fetch/extract; reconciliation merges by source overlap.
-qualifying = sub "Find countries with 2022 gun-homicide rate < 0.20 via Wikipedia 'List of countries by firearm-related death rate'",
-                 "Find countries with 2022 gun-homicide rate < 0.20 via the World Population Review gun-deaths page",
-                 "Find countries with 2022 gun-homicide rate < 0.20 via UNODC firearms data"
-```
-
-  Turn 2 — return the reconciled list.
-```dsql
-return qualifying
+return ans  # grounded in the same authoritative wiki page as the drummer sub
 ```
 """
 
 
 def _DEPTH_STRATEGY(ctx: "GenerationContext") -> str:
-    if ctx.depth == 0:
+    header = "=== STRATEGY AT THIS DEPTH ===\n"
+    if ctx.depth == 1:
+        # Depth 1 is the LLM's entry scope (depth 0 is the interpreter's
+        # synthetic root, never seen by the LLM). Pure decomposition —
+        # diversification is reserved for depth 3.
         return (
-            "=== STRATEGY AT THIS DEPTH ===\n"
-            "You are at the ROOT. DECOMPOSE AGGRESSIVELY. Plan the SMALLEST "
-            "sequence of atomic sub-goals (typically 3–6 `sub` calls), where "
-            "each sub looks up ONE fact. Issue ONE sub per turn — between "
-            "turns you'll see what the previous sub returned and can adjust "
-            "the next sub's instruction (e.g. interpolate the result via "
-            "`${var}`). If a sub feels compound ('find X and then determine "
-            "Y'), split it.\n"
-            "Rules:\n"
-            "  • One fact per `sub`. Keep instructions concrete and answerable.\n"
-            "  • Chain subs via ${var} interpolation (each sub builds on the\n"
-            "    last bound variable).\n"
-            "  • Do NOT call web_search / fetch / sem_extract directly at the\n"
-            "    root unless the question is a single, indivisible hop.\n"
-            "  • DEFAULT TO DIVERSIFIED SUBS for any sub whose answer "
-            "involves numeric data, lists / tables of items, country-level\n"
-            "    statistics, dated figures, or anything the question phrases\n"
-            "    as 'which X had Y'. Use the multi-goal form\n"
-            "    `x = sub \"via source A\", \"via source B\", \"via source C\"`\n"
-            "    so the agent doesn't lose to a single broken source.\n"
-            "    Single-goal `sub` is for trivial atomic lookups with ONE\n"
-            "    obvious canonical source.\n"
-            "  • Final turn: `return <var>` once the answer is bound."
+            header + "ENTRY (depth 1) — PLAN ONLY.\n"
+            "Your job here is decomposition, NOT primitive work and NOT "
+            "diversification. Break the question into 3–6 atomic single-"
+            "fact hops, ONE single-goal `sub` per turn, chained via "
+            "`${var}` interpolation. Each child sub will get its own "
+            "scope where it can decompose further; eventually the chain "
+            "reaches depth 3 where cross-source diversification is "
+            "available.\n"
+            "EVERY sub goal MUST state EXACTLY what value to return — "
+            "the field, the format, the type. The child scope treats "
+            "the goal as a contract and stops as soon as that value is "
+            "bound. Vague goals like \"research X\" or \"look into X\" "
+            "burn turns; precise goals like \"return the full name of "
+            "the drummer of BAND between 2016 and 2021\" don't.\n"
+            "Diversified `sub` is REJECTED at this depth — save it for "
+            "the cross-validation tier (depth 3) where goals are narrow "
+            "enough that source-level disagreement is the real risk.\n"
+            "Do NOT call web_search / fetch / sem_extract / exec directly "
+            "at the entry depth unless the question is a single "
+            "indivisible hop. Final turn: `return <var>`."
+        )
+    if ctx.depth == 2:
+        return (
+            header + "MID (depth 2) — DECOMPOSE ONLY.\n"
+            "You're one hop down from the entry plan. The CURRENT GOAL "
+            "above is the contract you owe your parent: as soon as you "
+            "have a bound variable that satisfies that exact value, "
+            "single-step `return <var>` and stop. Do NOT broaden the "
+            "scope, gather extra context, or verify a second source — "
+            "the parent decides what comes next.\n"
+            "While the goal still contains multiple atomic hops, break "
+            "it down with single-goal `sub` calls (chained via "
+            "`${var}`). Each child `sub` you emit MUST state exactly "
+            "what value it should return.\n"
+            "Diversified `sub` is REJECTED at this depth — save it for "
+            "depth 3.\n"
+            "ONLY drop down to driving primitives yourself when the "
+            "goal is genuinely a SINGLE indivisible lookup with one "
+            "obvious canonical source. When in doubt: decompose."
+        )
+    if ctx.depth == 3:
+        return (
+            header
+            + "CROSS-VALIDATE (depth 3) — DIVERSIFY when the answer is "
+            "fragile.\n"
+            "The CURRENT GOAL above is the contract you owe your parent. "
+            "Once you have a bound variable that satisfies that exact "
+            "value, single-step `return <var>` and stop — don't keep "
+            "going past the stated goal.\n"
+            "This is the only depth where diversified `sub` is allowed. "
+            "Two valid moves:\n"
+            "  (a) DIVERSIFY with a multi-goal `sub` — three or four "
+            "goals each targeting a DIFFERENT source/method — when the "
+            "answer is FRAGILE (numeric values, lists, ambiguous "
+            "metrics, anything where one source might silently disagree "
+            "with another). Each goal MUST hit a different source — "
+            "three goals on the same Wikipedia page is not "
+            "diversification. Each branch goal MUST also state exactly "
+            "what value to return.\n"
+            "  (b) Single-goal `sub` to push one more level down (the "
+            "leaf), or drive primitives yourself when the goal is a "
+            "SINGLE indivisible lookup with one obvious canonical "
+            "source.\n"
+            "Example that diversifies: \"current population of country "
+            "X\" → sub via official stats office, sub via UN data, sub "
+            "via World Bank. Sources from every successful branch flow "
+            "into the bound result, so the answer is pre-corroborated."
         )
     if ctx.depth >= ctx.max_depth - 1:
         return (
-            "=== STRATEGY AT THIS DEPTH ===\n"
-            f"You are at depth {ctx.depth} of max {ctx.max_depth}. No more `sub` "
-            "calls allowed. Use primitives only."
+            header + f"LEAF (depth {ctx.depth} of max {ctx.max_depth}) — "
+            "PURE PRIMITIVES.\n"
+            "No `sub` calls of any kind from here. You can't push deeper, "
+            "and the parent expects a returned value, not more delegation. "
+            "The CURRENT GOAL above is the contract: as soon as you have "
+            "a bound variable that satisfies it, `return <var>` and stop. "
+            "Don't fetch a second corroborating page or extract more "
+            "facts than the goal asked for — that's the parent's job.\n"
+            "Pipeline: web_search → READ THE SNIPPETS in EXECUTION SO FAR "
+            "with your own eyes → fetch the URL whose snippet pointed at "
+            "the answer → sem_extract on the fetched page (or `exec` + "
+            "regex for tabular data) → return. If no snippet looks "
+            "promising, reformulate the query and search again — don't "
+            "fetch a URL whose snippet gave you no signal. If a primitive "
+            "fails, switch URL / rephrase the question / change strategy "
+            "— don't repeat the same line."
         )
     return (
-        "=== STRATEGY AT THIS DEPTH ===\n"
-        f"You are at depth {ctx.depth}. ONE statement per turn. Two paths:\n"
-        "  A) If THIS sub is itself multi-hop (the goal compounds two or more\n"
-        "     atomic facts), DECOMPOSE FURTHER — emit `sub` calls one per turn,\n"
-        "     chaining via `${var}`.\n"
-        "  B) If the goal is a single atomic fact, work step by step:\n"
-        "     1. Turn 1: web_search for the specific sub-question.\n"
-        "     2. Next turn: READ the snippets in EXECUTION SO FAR. If they\n"
-        "        don't carry the answer, do another (more specific) search.\n"
-        "        Search is cheap — iterate until the answer is in a snippet\n"
-        "        OR you have narrowed down the authoritative URL.\n"
-        "     3. When the snippet pins the answer, ONE more turn:\n"
-        "        sem_extract on the page (or on the snippet text directly).\n"
-        "        Otherwise, two turns: `page = fetch(urls[k])`, then\n"
-        '        `ans = sem_extract("Q?", page)`.\n'
-        "     4. If UNKNOWN, next turn try a different URL or refine search.\n"
-        "     5. Final turn: `return <var>`."
+        header + f"Depth {ctx.depth}. Single-goal `sub` only. Either "
+        "decompose further (emit one or more single-goal `sub` calls, "
+        "chained via `${var}`) OR do real work: web_search → read "
+        "snippets → fetch + sem_extract → return. `return` is its own "
+        "turn."
     )
 
 
 _RESPONSE_FORMAT = """\
 === RESPONSE FORMAT ===
-Respond with EXACTLY ONE fenced ```dsql code block containing EXACTLY ONE
-DSQL statement. Comments (`#` lines or trailing `# ...`) are unlimited and
-do not count — only one real statement. Multi-statement responses are
-rejected.
+Respond with EXACTLY ONE fenced ```dsql code block. The block may contain
+ONE OR MORE DSQL statements.
 
-Shape:
 ```dsql
-# (free-form reasoning about the EXECUTION SO FAR and what you plan)
-# (more reasoning, any number of lines)
-<single DSQL statement>   # optional inline comment
+<DSQL statement>          # REQUIRED trailing comment: WHY, not what
+<another DSQL statement>  # REQUIRED trailing comment
 ```
 
-`return <var>` IS a statement. To bind and then return, take two turns:
-turn N binds the variable, turn N+1 emits `return <var>`. You will see the
-binding in EXECUTION SO FAR before writing the return.
+EVERY statement MUST end with a `# ...` trailing comment explaining WHY
+this line (not what — the code already shows that). Statements without a
+trailing comment are rejected. The comment should make the line
+self-justifying: which hypothesis you're testing, which URL/snippet
+you're using, why this question phrasing, why this branch.
+
+`return <var>` MUST be the only statement in its turn. Bundling
+`return` with earlier statements is rejected — emit the earlier
+statements first, see their results, THEN return on a fresh turn.
+`return` itself also needs a comment, e.g. `return ans  # confirmed
+by S1 and S2 with consistent values`.
 
 Rules:
 - No prose outside the ```dsql block.
-- No literal string assignment — grammar rejects `x = "value"`.
-- For `static VAR = CALL`, the trailing `# ...` comment is REQUIRED and
-  must briefly describe what VAR contains and why it's worth sharing.
-- A single statement MAY wrap across raw lines, BUT every continuation
-  line must be reached via a trailing `,` on the previous line. Concretely:
-  diversified subs and primitive calls with many args can use this:
+- Statements run top-to-bottom; the first failure stops the batch.
+- No literal assignment — `x = "v"` and `x = 42` are parse errors.
+- `static VAR = CALL  # why` requires the trailing `# why` comment.
+- Put each statement on ONE line, EXCEPT a diversified `sub` may
+  wrap across lines as long as each continuation is reached by a
+  trailing `,` on the previous line:
       qual = sub "via A",
-                 "via B",
-                 "via C"
-      urls = web_search("query",
-                        5)
-  An orphan continuation line (a quoted string sitting on its own line
-  with no leading comma from the previous line) is a parse error. If in
-  doubt, put the whole statement on ONE line.
+                 "via B" # required trailing comment
 """

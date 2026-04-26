@@ -9,12 +9,14 @@ from ds.agent import Agent, AgentResult
 
 from .code_generator import CodeGenerator, LLMCodeGenerator
 from .cost import CostTracker
-from .interfaces.llm import LiteLLMClient, LLMInterface
+from .interfaces.llm import LiteLLMClient, LLMInterface, resolve_model
 from .interpreter import Interpreter, InterpreterConfig
 from .primitives import (
+    Downloader,
     Fetcher,
     FirecrawlFetcher,
     FirecrawlSearchProvider,
+    HttpDownloader,
     HttpFetcher,
     MockSearchProvider,
     PrimitiveSet,
@@ -31,10 +33,13 @@ class DsqlAgent(Agent):
     llm: LLMInterface | None = None
     search: SearchProvider | None = None
     fetcher: Fetcher | None = None
+    downloader: Downloader | None = None
     sandbox: Sandbox | None = None
     code_generator: CodeGenerator | None = None
     config: InterpreterConfig = field(default_factory=InterpreterConfig)
     model: str | None = None
+    code_gen_model: str | None = None
+    semantic_model: str | None = None
     sinks: list[LogSink] | None = None
     log_file: str | None = None
     quiet: bool = False
@@ -47,16 +52,38 @@ class DsqlAgent(Agent):
     def setup(self) -> None:
         self._sink = self._resolve_sink()
         self._cost_tracker = CostTracker()
-        llm = self.llm or LiteLLMClient(
-            model=self.model,
-            cost_tracker=self._cost_tracker,
-            on_call=self._emit_llm_call,
-        )
+        # If a single LLM was injected (tests, custom wiring), use it for
+        # both roles. Otherwise build two clients — code-gen and semantic —
+        # so each role can resolve its own model from .env via
+        # `DSQL_CODE_GEN_MODEL` / `DSQL_SEMANTIC_MODEL`, falling back to
+        # `DSQL_MODEL` (or the constructor `model`) when role-specific
+        # isn't set.
+        if self.llm is not None:
+            code_gen_llm = self.llm
+            semantic_llm = self.llm
+        else:
+            code_gen_llm = LiteLLMClient(
+                model=resolve_model(self.code_gen_model or self.model, role="code_gen"),
+                cost_tracker=self._cost_tracker,
+                on_call=self._emit_llm_call,
+            )
+            semantic_llm = LiteLLMClient(
+                model=resolve_model(self.semantic_model or self.model, role="semantic"),
+                cost_tracker=self._cost_tracker,
+                on_call=self._emit_llm_call,
+            )
         search = self.search or _default_search()
         fetcher = self.fetcher or _default_fetcher()
+        downloader = self.downloader or HttpDownloader()
         sandbox = self.sandbox or SubprocessSandbox()
-        primitives = PrimitiveSet(llm=llm, search=search, fetcher=fetcher, sandbox=sandbox)
-        code_gen = self.code_generator or LLMCodeGenerator(llm=llm)
+        primitives = PrimitiveSet(
+            llm=semantic_llm,
+            search=search,
+            fetcher=fetcher,
+            sandbox=sandbox,
+            downloader=downloader,
+        )
+        code_gen = self.code_generator or LLMCodeGenerator(llm=code_gen_llm)
         self._interpreter = Interpreter(
             primitives=primitives,
             code_gen=code_gen,

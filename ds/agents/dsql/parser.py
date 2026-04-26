@@ -252,7 +252,9 @@ class Parser:
                     f"If the value lives across two words, bind it to a "
                     f"variable first via a primitive, then `return <var>`."
                 )
-            return ReturnLine(variable=var, line_number=line_num)
+            return ReturnLine(
+                variable=var, line_number=line_num, comment=trailing_comment
+            )
         is_static = False
         if self._peek_keyword(cursor, "static"):
             is_static = True

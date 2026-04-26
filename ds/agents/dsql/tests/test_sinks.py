@@ -60,6 +60,28 @@ def test_format_result_includes_multiline_summary():
     assert "snippet here" in text
 
 
+def test_format_result_renders_warn_when_success_with_warning():
+    """A `result` event with success=True AND a non-empty `warning`
+    should render `[warn]` (not `[ok]`) and surface the warning text
+    inline so the LLM sees it in EXECUTION SO FAR."""
+    text = format_event(
+        LogEvent(
+            kind="result",
+            depth=0,
+            data={
+                "success": True,
+                "summary": "fetch warning for https://x.test: Website Not Supported",
+                "error": "",
+                "warning": "fetch warning for https://x.test: Website Not Supported",
+            },
+        )
+    )
+    assert "[warn]" in text
+    assert "[ok]" not in text
+    assert "[FAIL]" not in text
+    assert "Website Not Supported" in text
+
+
 def test_stream_sink_writes_lines():
     buf = StringIO()
     sink = StreamSink(stream=buf)

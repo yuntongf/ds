@@ -83,6 +83,7 @@ class ExecutionResult:
     success: bool
     value: Entity | list[Entity] | None = None
     error: str | None = None
+    warning: str | None = None
     content_summary: str | None = None
     child_history: object | None = None
 

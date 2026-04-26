@@ -4,10 +4,12 @@ from __future__ import annotations
 from ds.agents.dsql.interfaces.llm import CallableLLM
 from ds.agents.dsql.reconciliation import (
     BranchRecord,
+    ReconciledResult,
     ReconciliationContext,
     SourceEntry,
     TraceEvent,
     build_reconciliation_prompt,
+    parse_reconciliation_response,
     reconcile,
 )
 from ds.agents.dsql.types import Source
@@ -127,12 +129,19 @@ def test_prompt_handles_empty_context():
     assert "RECONCILIATION RULES" in prompt
 
 
-def test_reconcile_calls_llm_with_built_prompt_and_strips():
+def test_reconcile_returns_structured_result_with_answer_and_reasoning():
     seen: dict[str, str] = {}
 
     def gen(prompt: str) -> str:
         seen["prompt"] = prompt
-        return '  ["Austria", "Singapore"]\n'
+        return (
+            "REASONING:\n"
+            "  Both PATH 1 [S1] and PATH 2 [S2] returned Austria; the "
+            "single PATH 3 mention of Singapore [S2] is also corroborated.\n"
+            "\n"
+            "ANSWER:\n"
+            '  ["Austria", "Singapore"]\n'
+        )
 
     llm = CallableLLM(
         ask_fn=lambda q, d: "",
@@ -142,8 +151,40 @@ def test_reconcile_calls_llm_with_built_prompt_and_strips():
     ctx = ReconciliationContext()
     ctx.add_branch(BranchRecord(goal="g", status="ok", value="Austria"))
     out = reconcile(ctx, parent_goal="parent", llm=llm)
-    assert out == '["Austria", "Singapore"]'
+    assert isinstance(out, ReconciledResult)
+    assert out.answer == '["Austria", "Singapore"]'
+    assert "Both PATH 1" in out.reasoning
+    assert "Austria" in out.reasoning
+    # Prompt advertises the new two-section format.
     assert "PARENT GOAL" in seen["prompt"]
+    assert "REASONING:" in seen["prompt"]
+    assert "ANSWER:" in seen["prompt"]
+
+
+def test_parse_reconciliation_response_extracts_sections():
+    out = parse_reconciliation_response(
+        "REASONING:\nshort because S1 and S2 both said Austria.\n\n"
+        "ANSWER:\nAustria\n"
+    )
+    assert out.answer == "Austria"
+    assert out.reasoning == "short because S1 and S2 both said Austria."
+
+
+def test_parse_reconciliation_response_falls_back_when_unlabeled():
+    """A sloppy LLM that ignores the format and just returns the JSON
+    array should still be usable — the whole text becomes the answer with
+    empty reasoning rather than blowing up."""
+    out = parse_reconciliation_response('  ["x", "y"]\n')
+    assert out.answer == '["x", "y"]'
+    assert out.reasoning == ""
+
+
+def test_parse_reconciliation_response_handles_unknown_in_answer():
+    out = parse_reconciliation_response(
+        "REASONING:\nNo path produced anything reliable.\n\nANSWER:\nUNKNOWN"
+    )
+    assert out.answer == "UNKNOWN"
+    assert "No path" in out.reasoning
 
 
 def test_source_entry_dataclass_has_expected_fields():

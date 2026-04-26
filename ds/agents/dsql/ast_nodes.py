@@ -56,6 +56,7 @@ class PrimitiveLine:
 class ReturnLine:
     variable: str
     line_number: int = 0
+    comment: str | None = None
 
 
 @dataclass

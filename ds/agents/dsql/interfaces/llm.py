@@ -17,7 +17,6 @@ def is_unknown(text: str) -> bool:
         stripped == UNKNOWN
         or stripped.startswith(f"{UNKNOWN}.")
         or stripped.startswith(f"{UNKNOWN}:")
-        or len(stripped) == 0
     )
 
 
@@ -75,17 +74,42 @@ class LLMInterface(ABC):
     def judge(self, claim: str, evidence: str, *, caller: str = "dsql") -> str: ...
 
 
-def resolve_model(spec: str | None = None) -> str:
+_ROLE_ENV: dict[str, str] = {
+    "code_gen": "DSQL_CODE_GEN_MODEL",
+    "semantic": "DSQL_SEMANTIC_MODEL",
+}
+
+
+def resolve_model(spec: str | None = None, role: str | None = None) -> str:
+    """Resolve the model id for a given role.
+
+    Priority (first non-empty wins):
+      1. Explicit `spec` argument
+      2. Role-specific env var (`DSQL_CODE_GEN_MODEL` for `role="code_gen"`,
+         `DSQL_SEMANTIC_MODEL` for `role="semantic"`)
+      3. `DSQL_MODEL` (shared default for both roles)
+      4. `SUNDAE_MODEL`
+      5. `DEFAULT_MODEL` constant
+
+    If `OPENROUTER_API_KEY` is set, EVERY resolved model is routed through
+    OpenRouter (prefixed `openrouter/`) unless it's already `openrouter/`-
+    prefixed. This is unconditional: vendor-prefixed (`openai/gpt-4o-mini`),
+    bare (`gpt-4o-mini`), and provider-qualified (`anthropic/claude-...`)
+    ids all become `openrouter/...`. Direct-provider routing requires
+    unsetting `OPENROUTER_API_KEY`.
+    """
+    role_env = _ROLE_ENV.get(role or "", "")
+    role_value = os.environ.get(role_env) if role_env else None
     base = (
         spec
+        or role_value
         or os.environ.get("DSQL_MODEL")
         or os.environ.get("SUNDAE_MODEL")
         or DEFAULT_MODEL
     )
-    has_openrouter = bool(os.environ.get("OPENROUTER_API_KEY"))
     if base.startswith("openrouter/"):
         return base
-    if has_openrouter and "/" in base:
+    if os.environ.get("OPENROUTER_API_KEY"):
         return f"openrouter/{base}"
     return base
 
@@ -150,25 +174,23 @@ class LiteLLMClient(LLMInterface):
         system = (
             f"Answer the QUESTION using ONLY the {count} DOCUMENT(S) below.\n\n"
             "RULES\n"
-            "- Be terse. Quote the exact value or phrase from the document. "
+            "- Be terse. Give just the value or phrase the document supports. "
             "No preamble, no hedging, no meta-commentary.\n"
             "- SCAN THE WHOLE DOCUMENT. The answer may appear in a heading, "
             "list item, caption, table, sidebar, or inline prose — not always "
             "in the opening paragraphs.\n"
-            f"- If the document genuinely does not contain the answer, reply "
+            f"- If the document genuinely does not support an answer, reply "
             f"with EXACTLY '{UNKNOWN}' and nothing else.\n"
-            "- NEVER invent values, guess, paraphrase beyond what is written, "
-            "or draw on outside knowledge.\n"
+            "- NEVER invent values, guess, or draw on outside knowledge.\n"
             "- If the answer is a SET or LIST of values, return a valid JSON "
             'array of strings, e.g. ["value one", "value two"]. The caller '
             "parses this shape and binds a list; return a single scalar "
             "otherwise.\n\n"
             "SELF-CHECK BEFORE REPLYING\n"
-            "1. Does the value I am about to report appear verbatim (or as a "
-            "close transcription of a specific passage) in the document? If "
-            f"not, reply '{UNKNOWN}'.\n"
-            "2. Am I about to paraphrase outside knowledge because the "
-            f"document was silent? If yes, reply '{UNKNOWN}'."
+            "1. Is the value I am about to report supported by the document? "
+            f"If not, reply '{UNKNOWN}'.\n"
+            "2. Am I drawing on outside knowledge because the document was "
+            f"silent? If yes, reply '{UNKNOWN}'."
         )
         user = f"DOCUMENTS:\n{enumerated}\n\nQUESTION: {question}"
         return self._chat(system, user, caller=caller, max_tokens=1024).strip()

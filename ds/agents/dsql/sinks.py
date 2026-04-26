@@ -164,14 +164,22 @@ def format_event(event: LogEvent, indent_unit: str = "  ", color: bool = False) 
         return f"{pad}{tag} {data.get('line', '')}"
 
     if kind == "result":
-        if data.get("success"):
+        warning = data.get("warning") or ""
+        if data.get("success") and warning:
+            tag = _paint("[warn]", BOLD + YELLOW, color)
+        elif data.get("success"):
             tag = _paint("[ok]", BRIGHT_GREEN, color)
         else:
             tag = _paint("[FAIL]", BOLD + RED, color)
         summary = data.get("summary") or ""
         err = data.get("error") or ""
-        err_suffix = f" {_paint(f'[{err}]', RED, color)}" if err else ""
-        lines: list[str] = [f"{pad}  {tag}{err_suffix}"]
+        if err:
+            suffix = f" {_paint(f'[{err}]', RED, color)}"
+        elif warning:
+            suffix = f" {_paint(f'[{warning}]', YELLOW, color)}"
+        else:
+            suffix = ""
+        lines: list[str] = [f"{pad}  {tag}{suffix}"]
         if summary:
             for ln in summary.splitlines():
                 lines.append(f"{pad}    {ln}")
