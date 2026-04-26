@@ -21,6 +21,7 @@ class GenerationContext:
     variables: dict[str, str]
     depth: int
     history_text: str
+    previous_turn_text: str = ""
     root_question: str = ""
     ancestor_goals: list[str] = field(default_factory=list)
     max_depth: int = 5
@@ -116,10 +117,7 @@ class LLMCodeGenerator(CodeGenerator):
             f"=== CURRENT GOAL (depth={ctx.depth}/{ctx.max_depth}) ===\n{ctx.goal}"
         )
         sections.append(self._format_static_pool(ctx))
-        sections.append(
-            "=== EXECUTION SO FAR ===\n"
-            + (ctx.history_text.strip() or "(no lines have run in this scope yet)")
-        )
+        sections.append(self._format_history(ctx))
         sections.append(self._format_vars(ctx.variables))
         if correction:
             sections.append(
@@ -128,6 +126,24 @@ class LLMCodeGenerator(CodeGenerator):
             )
         sections.append(_RESPONSE_FORMAT)
         return "\n\n".join(sections)
+
+    @staticmethod
+    def _format_history(ctx: GenerationContext) -> str:
+        older = ctx.history_text.strip()
+        latest = ctx.previous_turn_text.strip()
+        if not older and not latest:
+            return (
+                "=== EXECUTION SO FAR ===\n"
+                "(no lines have run in this scope yet)"
+            )
+        parts: list[str] = []
+        if latest:
+            older_body = older or "(no earlier turns in this scope)"
+            parts.append("=== EXECUTION SO FAR (earlier turns) ===\n" + older_body)
+            parts.append("=== OUTPUT FROM PREVIOUS TURN ===\n" + latest)
+        else:
+            parts.append("=== EXECUTION SO FAR ===\n" + older)
+        return "\n\n".join(parts)
 
     @staticmethod
     def _format_static_pool(ctx: GenerationContext) -> str:

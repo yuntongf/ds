@@ -87,6 +87,7 @@ class HistoryEntry:
     error: str = ""
     warning: str = ""
     child_history: "ExecutionHistory | None" = None
+    turn: int = 0
 
 
 @dataclass
@@ -94,7 +95,11 @@ class ExecutionHistory:
     entries: list[HistoryEntry] = field(default_factory=list)
 
     def record(
-        self, line: Line, result: ExecutionResult, content_summary: str = ""
+        self,
+        line: Line,
+        result: ExecutionResult,
+        content_summary: str = "",
+        turn: int = 0,
     ) -> None:
         self.entries.append(
             HistoryEntry(
@@ -104,16 +109,18 @@ class ExecutionHistory:
                 content_summary=content_summary or result.content_summary or "",
                 error=result.error or "",
                 warning=result.warning or "",
+                turn=turn,
             )
         )
 
-    def record_failure(self, line: Line, reason: str) -> None:
+    def record_failure(self, line: Line, reason: str, turn: int = 0) -> None:
         self.entries.append(
             HistoryEntry(
                 step=len(self.entries) + 1,
                 line_repr=_format_line(line),
                 success=False,
                 error=reason,
+                turn=turn,
             )
         )
 
@@ -131,17 +138,46 @@ class ExecutionHistory:
         the compact entries — the LLM rarely re-reads them and they
         dominate prompt size after a dozen turns. `None` (or non-positive)
         disables compaction (full rendering for every entry)."""
-        return self._render(indent=0, keep_verbose=keep_verbose)
+        return self._render_entries(self.entries, indent=0, keep_verbose=keep_verbose)
+
+    def older_text(self, keep_verbose: int | None = None) -> str:
+        """Render every entry EXCEPT those from the most recent turn.
+
+        The most recent turn is rendered separately by `previous_turn_text`,
+        so the prompt can split it into its own section.
+        """
+        if not self.entries:
+            return ""
+        last_turn = self.entries[-1].turn
+        older = [e for e in self.entries if e.turn != last_turn]
+        return self._render_entries(older, indent=0, keep_verbose=keep_verbose)
+
+    def previous_turn_text(self) -> str:
+        """Render only the entries from the most recent turn (always
+        verbose — this is what the LLM most needs to see)."""
+        if not self.entries:
+            return ""
+        last_turn = self.entries[-1].turn
+        latest = [e for e in self.entries if e.turn == last_turn]
+        return self._render_entries(latest, indent=0, keep_verbose=None)
 
     def _render(self, indent: int, keep_verbose: int | None = None) -> str:
+        return self._render_entries(self.entries, indent=indent, keep_verbose=keep_verbose)
+
+    def _render_entries(
+        self,
+        entries: list[HistoryEntry],
+        indent: int,
+        keep_verbose: int | None = None,
+    ) -> str:
         pad = "  " * indent
         out: list[str] = []
         compact_until = (
-            len(self.entries) - keep_verbose
+            len(entries) - keep_verbose
             if keep_verbose is not None and keep_verbose > 0
             else 0
         )
-        for i, e in enumerate(self.entries):
+        for i, e in enumerate(entries):
             if e.warning and e.success:
                 status = "WARN"
             elif e.success:
@@ -331,6 +367,7 @@ class Interpreter:
                             line_repr="(code generator)",
                             success=False,
                             error=str(e),
+                            turn=scope.call_count,
                         )
                     )
                     self.sink.emit(
@@ -388,7 +425,9 @@ class Interpreter:
             )
 
             if not result.success:
-                scope.history.record_failure(line, result.error or "unknown error")
+                scope.history.record_failure(
+                    line, result.error or "unknown error", turn=scope.call_count
+                )
                 if isinstance(result.child_history, ExecutionHistory):
                     scope.history.attach_child(result.child_history)
                 self._note_repeat_failure(scope, line)
@@ -396,7 +435,9 @@ class Interpreter:
 
             binding = result.value
             if binding is None:
-                scope.history.record_failure(line, "primitive produced no value")
+                scope.history.record_failure(
+                    line, "primitive produced no value", turn=scope.call_count
+                )
                 self._note_repeat_failure(scope, line)
                 return None
 
@@ -422,7 +463,9 @@ class Interpreter:
 
             assert_outcome = self._check_asserts(line, binding, scope)
             if not assert_outcome.passed:
-                scope.history.record_failure(line, assert_outcome.reason)
+                scope.history.record_failure(
+                    line, assert_outcome.reason, turn=scope.call_count
+                )
                 self.sink.emit(
                     LogEvent(
                         kind="assert",
@@ -442,7 +485,7 @@ class Interpreter:
             scope.last_failed_line = ""
             scope.consecutive_repeat_failures = 0
 
-            scope.history.record(line, result)
+            scope.history.record(line, result, turn=scope.call_count)
             if isinstance(result.child_history, ExecutionHistory):
                 scope.history.attach_child(result.child_history)
             scope.events.append(_event_for(line, result, binding))
@@ -485,6 +528,7 @@ class Interpreter:
                     f"failures — make a different choice (different "
                     f"primitive, different source, or return)."
                 ),
+                turn=scope.call_count,
             )
             if scope.depth == 1:
                 # The LLM's entry scope (depth 1; depth 0 is the
@@ -506,9 +550,10 @@ class Interpreter:
             goal=scope.goal,
             variables=scope.symbol_table.snapshot(),
             depth=scope.depth,
-            history_text=scope.history.as_text(
+            history_text=scope.history.older_text(
                 keep_verbose=self.config.history_verbose_window
             ),
+            previous_turn_text=scope.history.previous_turn_text(),
             root_question=root,
             ancestor_goals=ancestors,
             max_depth=self.config.max_depth,
