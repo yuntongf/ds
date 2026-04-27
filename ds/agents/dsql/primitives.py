@@ -12,7 +12,7 @@ from typing import Any
 
 from .binding import BindingError, bind_auto, bind_list, bind_scalar
 from .interfaces.llm import LLMInterface, is_unknown
-from .types import Entity, ExecutionResult, Source, merge_sources
+from .types import Entity, ExecutionResult, Source
 
 
 class PrimitiveError(Exception):
@@ -29,8 +29,6 @@ DETERMINISTIC: set[str] = {
 }
 SEMANTIC: set[str] = {
     "sem_extract",
-    "sem_compare",
-    "sem_classify",
     "sem_summarize",
     "sem_judge",
     "sem_filter",
@@ -100,6 +98,11 @@ class MockSearchProvider(SearchProvider):
 
 
 _FETCH_FULL_CAP = 200_000  # hard safety cap
+
+# Detects `site:` and `-site:` operators in a web_search query so we can
+# reject domain restriction. Lookbehind ensures we don't false-trigger on
+# tokens like `website:` or `prerequisite:`.
+_SITE_OPERATOR_RE = re.compile(r"(?i)(?<!\w)-?site:")
 
 
 class Fetcher(ABC):
@@ -443,6 +446,12 @@ class PrimitiveSet:
                 "web_search: domain filters are disabled — call "
                 "`web_search(query)` or `web_search(query, k)` only."
             )
+        if _SITE_OPERATOR_RE.search(query):
+            raise PrimitiveError(
+                "web_search: domain restriction is disabled — drop the "
+                "`site:` / `-site:` operator(s) from the query and search "
+                "the open web instead."
+            )
         results = self.search.search(query, k=k)
         item_strings: list[str] = []
         per_item_sources: list[list[Source]] = []
@@ -605,46 +614,6 @@ class PrimitiveSet:
             if grounding:
                 summary += f"\n   grounded in: …{_truncate(grounding, 300)}…"
         return ExecutionResult(success=True, value=value, content_summary=summary)
-
-    def _sem_compare(self, args: list[Entity]) -> ExecutionResult:
-        if len(args) != 3:
-            raise PrimitiveError("sem_compare requires (a, b, criteria)")
-        a, b, criteria = args[0].value, args[1].value, args[2].value
-        prompt = (
-            f"Compare A and B against the CRITERIA. Reply concisely — just the result. "
-            f"If the comparison cannot be made, reply with exactly 'UNKNOWN'.\n"
-            f"A: {a}\nB: {b}\nCRITERIA: {criteria}"
-        )
-        answer = self.llm.generate(prompt, caller="sem_compare").strip()
-        if not answer or is_unknown(answer):
-            return ExecutionResult(
-                success=False,
-                error="sem_compare: empty or UNKNOWN answer",
-            )
-        value = bind_auto(answer, sources=merge_sources(args[0], args[1]))
-        return ExecutionResult(
-            success=True, value=value, content_summary=f'→ "{answer}"'
-        )
-
-    def _sem_classify(self, args: list[Entity]) -> ExecutionResult:
-        if len(args) != 2:
-            raise PrimitiveError("sem_classify requires (text, categories)")
-        text, categories = args[0].value, args[1].value
-        prompt = (
-            f"Classify the TEXT into exactly one of the CATEGORIES. "
-            f"Reply only with the label, or 'UNKNOWN' if none fit.\n"
-            f"CATEGORIES: {categories}\nTEXT: {text}"
-        )
-        label = self.llm.generate(prompt, caller="sem_classify").strip()
-        if not label or is_unknown(label):
-            return ExecutionResult(
-                success=False,
-                error="sem_classify: empty or UNKNOWN label",
-            )
-        value = bind_auto(label, sources=list(args[0].sources))
-        return ExecutionResult(
-            success=True, value=value, content_summary=f'→ "{label}"'
-        )
 
     def _sem_summarize(self, args: list[Entity]) -> ExecutionResult:
         if len(args) != 1:

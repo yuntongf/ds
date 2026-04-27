@@ -267,6 +267,19 @@ class Parser:
                 _statement_start_error(text, line_num)
             ) from e
         cursor.skip_ws()
+        is_list_typed = False
+        if cursor.peek() == "[":
+            cursor.advance(1)
+            cursor.skip_ws()
+            if cursor.peek() != "]":
+                raise ParseError(
+                    f"line {line_num}: list-typed declaration uses bare "
+                    f"`[]` (e.g. `years[] = sem_extract(...)`); no integer "
+                    f"or expression goes inside the brackets on the LHS."
+                )
+            cursor.advance(1)
+            cursor.skip_ws()
+            is_list_typed = True
         cursor.expect("=")
         cursor.skip_ws()
         if cursor.peek() == '"':
@@ -344,6 +357,7 @@ class Parser:
             line.comment = trailing_comment
         elif trailing_comment:
             line.comment = trailing_comment
+        line.is_list_typed = is_list_typed
         return line
 
     @staticmethod

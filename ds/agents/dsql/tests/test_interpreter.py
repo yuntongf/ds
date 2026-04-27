@@ -59,7 +59,7 @@ def test_web_search_then_sem_extract_on_snippet_text():
         _Turn(
             "pipeline in one turn",
             (
-                'urls = web_search("phoenix best holy local band")\n'
+                'urls[] = web_search("phoenix best holy local band")\n'
                 'page = exec("print(\\"BEST HOLY LOCAL BAND. Andrew Jackson Jihad.\\")")\n'
                 'answer = sem_extract("Which band?", page)\n'
                 "return answer"
@@ -82,7 +82,7 @@ def test_urls_binding_is_list_of_entities():
     )
     primitives = PrimitiveSet(llm=_llm(lambda q, d: ""), search=search)
     turns = [
-        _Turn("search", 'urls = web_search("q")'),
+        _Turn("search", 'urls[] = web_search("q")'),
         _Turn("done", "return urls"),
     ]
     interp = Interpreter(primitives=primitives, code_gen=_ScriptedGen(turns))
@@ -116,7 +116,7 @@ def test_sub_returns_entity_with_sources_to_parent():
         _Turn(
             "inside sub",
             (
-                'urls = web_search("band")\n'
+                'urls[] = web_search("band")\n'
                 'page = exec("print(${urls}[0])")\n'
                 'answer = sem_extract("Which band?", page)\n'
                 "return answer"
@@ -149,7 +149,7 @@ def test_failure_breaks_to_llm_and_next_turn_recovers():
         _Turn(
             "recover",
             (
-                'urls = web_search("band")\n'
+                'urls[] = web_search("band")\n'
                 'page = exec("print(\\"the band is good\\")")\n'
                 'ans = sem_extract("Q?", page)\n'
                 "return ans"
@@ -182,7 +182,7 @@ def test_repeat_failure_at_root_does_not_crash_keeps_scope_alive():
     # OLD contract this trips RepeatedFailure at depth 0 and crashes.
     bad = _Turn("bad exec", 'x = exec("pass")  # forgot to print')
     turns = [bad, bad, bad,
-             _Turn("recover with a real binding", 'urls = web_search("q")  # pivot to a primitive that returns'),
+             _Turn("recover with a real binding", 'urls[] = web_search("q")  # pivot to a primitive that returns'),
              _Turn("return the recovered binding", "return urls  # bailed out of the bad-exec loop")]
     interp = Interpreter(
         primitives=primitives,
@@ -220,7 +220,7 @@ def test_max_calls_is_enforced_at_root_scope_returns_empty_trace():
             fixtures={"q": [{"title": "t", "url": "https://a", "snippet": "s"}]}
         ),
     )
-    turns = [_Turn("loop", 'urls = web_search("q")  # search')] * 5
+    turns = [_Turn("loop", 'urls[] = web_search("q")  # search')] * 5
     interp = Interpreter(
         primitives=primitives,
         code_gen=_ScriptedGen(turns),
@@ -277,8 +277,8 @@ def test_for_loop_maps_primitive_over_list():
         _Turn(
             "search + for-loop extract",
             (
-                'urls = web_search("q")\n'
-                'answers = for u in urls: sem_extract("Which band?", u)\n'
+                'urls[] = web_search("q")\n'
+                'answers[] = for u in urls: sem_extract("Which band?", u)\n'
                 "return answers"
             ),
         )
@@ -316,8 +316,8 @@ def test_for_loop_skips_failed_iterations():
         _Turn(
             "fetch each",
             (
-                'urls = web_search("q")\n'
-                'pages = for u in urls: fetch(u)\n'
+                'urls[] = web_search("q")\n'
+                'pages[] = for u in urls: fetch(u)\n'
                 "return pages"
             ),
         )
@@ -352,14 +352,14 @@ def test_for_loop_resolves_list_from_static_pool():
         _Turn(
             "share urls via static, then iterate from static in next sub",
             (
-                'static both_urls = web_search("q")  # shared two-URL list\n'
+                'static both_urls[] = web_search("q")  # shared two-URL list\n'
                 'pages = sub "fetch each URL in ${both_urls} and return the bodies"\n'
                 "return pages"
             ),
         ),
         _Turn(
             "child sub: iterate the static list — must resolve via static pool",
-            'pages = for u in both_urls: fetch(u)\nreturn pages',
+            'pages[] = for u in both_urls: fetch(u)\nreturn pages',
         ),
     ]
     interp = Interpreter(
@@ -376,7 +376,7 @@ def test_for_loop_resolves_list_from_static_pool():
 
 def test_for_loop_unbound_var_says_not_bound():
     primitives = PrimitiveSet(llm=_llm(lambda q, d: ""), search=MockSearchProvider())
-    turns = [_Turn("bad ref", 'x = for u in nope: fetch(u)\nreturn x')]
+    turns = [_Turn("bad ref", 'x[] = for u in nope: fetch(u)\nreturn x')]
     interp = Interpreter(
         primitives=primitives,
         code_gen=_ScriptedGen(turns),
@@ -390,7 +390,7 @@ def test_for_loop_unbound_var_says_not_bound():
     interp2 = Interpreter(
         primitives=primitives,
         code_gen=_ScriptedGen(
-            [_Turn("bad ref", 'x = for u in nope: fetch(u)\nreturn x')]
+            [_Turn("bad ref", 'x[] = for u in nope: fetch(u)\nreturn x')]
         ),
         config=InterpreterConfig(max_calls=1),
     )
@@ -408,9 +408,9 @@ def test_for_loop_over_non_list_fails():
         _Turn(
             "try to loop over a scalar",
             (
-                'urls = web_search("q")\n'
+                'urls[] = web_search("q")\n'
                 'page = exec("print(${urls}[0])")\n'
-                'bad = for x in page: fetch(x)\n'
+                'bad[] = for x in page: fetch(x)\n'
                 "return bad"
             ),
         )
@@ -427,10 +427,10 @@ def test_for_loop_over_non_list_fails():
 def test_for_loop_over_empty_list_fails():
     primitives = PrimitiveSet(llm=_llm(lambda q, d: ""), search=MockSearchProvider())
     turns = [
-        _Turn("search empty", 'urls = web_search("q")'),
+        _Turn("search empty", 'urls[] = web_search("q")'),
         _Turn(
             "loop empty",
-            'bad = for u in urls: fetch(u)\nreturn bad',
+            'bad[] = for u in urls: fetch(u)\nreturn bad',
         ),
     ]
     interp = Interpreter(
@@ -453,8 +453,8 @@ def test_for_loop_restores_prior_binding_of_item_name():
         _Turn(
             "set urls, then use a for loop whose iter var is urls itself",
             (
-                'urls = web_search("q")\n'
-                'urls_pages = for url in urls: fetch(url)\n'
+                'urls[] = web_search("q")\n'
+                'urls_pages[] = for url in urls: fetch(url)\n'
                 "return urls"
             ),
         )
@@ -506,7 +506,7 @@ def test_static_shares_variable_across_sibling_subs():
         _Turn(
             "band sub: search, fetch, static-share the wiki URL",
             (
-                'urls = web_search("band")\n'
+                'urls[] = web_search("band")\n'
                 'page = fetch(urls[0])\n'
                 'band_ans = sem_extract("Which band?", page)\n'
                 'static ajj_wiki = urls[0]  # AJJ Wikipedia URL — members with years\n'
@@ -561,7 +561,7 @@ def test_static_pool_shows_up_in_code_gen_context():
     turns = [
         _Turn(
             "share something static at root",
-            'static anchor = web_search("q")  # shared search results\n'
+            'static anchor[] = web_search("q")  # shared search results\n'
             "return anchor",
         )
     ]
@@ -590,7 +590,7 @@ def test_local_variable_shadows_static():
         _Turn(
             "bind static anchor, then bind a local with the same name inside a sub",
             (
-                'static anchor = web_search("z")  # static version\n'
+                'static anchor[] = web_search("z")  # static version\n'
                 'wrapped = sub "find something using anchor"\n'
                 "return wrapped"
             ),
@@ -598,7 +598,7 @@ def test_local_variable_shadows_static():
         _Turn(
             "sub: make local anchor with different value; local shadows static",
             (
-                'anchor = web_search("q")\n'
+                'anchor[] = web_search("q")\n'
                 'page = fetch(anchor[0])\n'
                 "return page"
             ),
@@ -638,7 +638,7 @@ def test_exec_template_inside_string_literal_substitutes_value():
         _Turn(
             "exec with the var inside a triple-quoted string",
             (
-                'urls = web_search("q")  # build the urls list\n'
+                'urls[] = web_search("q")  # build the urls list\n'
                 'page = fetch(urls[0])  # fetch the page\n'
                 # Triple-quoted string with ${page} inside — old behavior
                 # would print the literal "page" identifier text.
@@ -677,7 +677,7 @@ def test_exec_template_outside_strings_still_uses_bare_identifier():
         _Turn(
             "exec with the var as a bare expression (not in string)",
             (
-                'urls = web_search("q")  # build a list\n'
+                'urls[] = web_search("q")  # build a list\n'
                 # `${urls}` outside any string → bare identifier `urls`.
                 'out = exec("print(len(${urls}))")  # number of results\n'
             ),
@@ -708,7 +708,7 @@ def test_exec_template_value_with_quotes_is_safely_escaped():
         _Turn(
             "exec with a value that contains the surrounding quote char",
             (
-                'urls = web_search("q")  # snippet has quotes\n'
+                'urls[] = web_search("q")  # snippet has quotes\n'
                 # ${urls[0]} is a string with embedded `"` — interpolated
                 # inside a single-quoted literal must escape correctly so
                 # the literal stays well-formed and prints the value.
@@ -738,7 +738,7 @@ def test_exec_injects_var_as_python_variable():
         _Turn(
             "exec references a prior variable via namespace injection",
             (
-                'urls = web_search("q")\n'
+                'urls[] = web_search("q")\n'
                 'first = exec("print(${urls}[0].upper())")\n'
                 "return first"
             ),
@@ -763,7 +763,7 @@ def test_exec_output_inherits_sources_from_referenced_vars():
         _Turn(
             "pick one URL and transform via exec",
             (
-                'urls = web_search("q")\n'
+                'urls[] = web_search("q")\n'
                 'pick = exec("print(${urls}[0])")\n'
                 "return pick"
             ),
@@ -929,12 +929,12 @@ def test_pack_then_index_round_trip_in_one_scope():
         _Turn(
             "extract two facts and pack them",
             (
-                'urls = web_search("x", 2)\n'
+                'urls[] = web_search("x", 2)\n'
                 'page_a = fetch(urls[0])\n'
                 'page_b = fetch(urls[1])\n'
                 'fact_a = sem_extract("Q?", page_a)\n'
                 'fact_b = sem_extract("Q?", page_b)\n'
-                'bundle = pack(fact_a, fact_b)\n'
+                'bundle[] = pack(fact_a, fact_b)\n'
             ),
         ),
         _Turn("read it back by index", "first = bundle[0]"),
@@ -1001,7 +1001,7 @@ def test_pack_rejects_string_literal_argument():
         [
             _Turn(
                 "search then attempt to pack with a literal",
-                'urls = web_search("q")\nx = pack(urls, "literal-not-allowed")',
+                'urls[] = web_search("q")\nx[] = pack(urls, "literal-not-allowed")',
             )
         ]
     )
@@ -1032,9 +1032,9 @@ def test_pack_accepts_indexed_list_refs():
         _Turn(
             "two list searches then pack interleaved by index",
             (
-                'au = web_search("au", 2)\n'
-                'nz = web_search("nz", 2)\n'
-                'paired = pack(au[0], nz[0], au[1], nz[1])\n'
+                'au[] = web_search("au", 2)\n'
+                'nz[] = web_search("nz", 2)\n'
+                'paired[] = pack(au[0], nz[0], au[1], nz[1])\n'
             ),
         ),
         _Turn("return the interleaved bundle", "return paired"),
@@ -1058,7 +1058,7 @@ def test_pack_accepts_indexed_list_refs():
 
 
 def test_pack_with_unbound_member_fails_clearly():
-    errors = _capture_result_errors([_Turn("pack an unbound name", "x = pack(nope)")])
+    errors = _capture_result_errors([_Turn("pack an unbound name", "x[] = pack(nope)")])
     assert any("arg resolution" in err and "nope" in err for err in errors)
 
 
@@ -1100,7 +1100,7 @@ def test_sem_extract_rejects_string_literal_text():
         _Turn(
             "use a proper variable",
             (
-                'urls = web_search("q")\n'
+                'urls[] = web_search("q")\n'
                 'page = exec("print(${urls}[0])")\n'
                 'ans = sem_extract("Q?", page)\n'
                 "return ans"
@@ -1148,7 +1148,7 @@ def test_sem_extract_accepts_a_list_variable_concatenating_values():
         _Turn(
             "extract over the whole list of urls",
             (
-                'urls = web_search("q")\n'
+                'urls[] = web_search("q")\n'
                 'ans = sem_extract("which one?", urls)\n'
                 "return ans"
             ),
@@ -1199,7 +1199,7 @@ def test_sem_extract_scalar_variable_path_unchanged():
         _Turn(
             "extract on a single fetched page",
             (
-                'urls = web_search("q")\n'
+                'urls[] = web_search("q")\n'
                 'page = fetch(urls[0])\n'
                 'ans = sem_extract("Q?", page)\n'
                 "return ans"
@@ -1274,7 +1274,7 @@ def test_fetch_warning_does_not_break_the_batch_or_trip_repeat_failure():
         _Turn(
             "search + fetch + extract in one batch",
             (
-                'urls = web_search("q")\n'
+                'urls[] = web_search("q")\n'
                 'page = fetch(urls[0])\n'
                 'ans = sem_extract("Q?", page)\n'
             ),
@@ -1341,7 +1341,7 @@ def test_sem_extract_is_blocked_on_a_fetch_warning_text():
         _Turn(
             "search + warning fetch + sem_extract in one batch",
             (
-                'urls = web_search("q")\n'
+                'urls[] = web_search("q")\n'
                 'page = fetch(urls[0])\n'
                 'ans = sem_extract("Q?", page)\n'
             ),
@@ -1394,7 +1394,7 @@ def test_sem_extract_runs_normally_on_a_real_fetch():
         _Turn(
             "happy path",
             (
-                'urls = web_search("q")\n'
+                'urls[] = web_search("q")\n'
                 'page = fetch(urls[0])\n'
                 'ans = sem_extract("Q?", page)\n'
             ),
@@ -1446,10 +1446,10 @@ def test_sem_extract_runs_on_a_list_with_at_least_one_good_fetch():
         _Turn(
             "fetch both, then extract over the list",
             (
-                'urls = web_search("q", 2)\n'
+                'urls[] = web_search("q", 2)\n'
                 'p1 = fetch(urls[0])\n'
                 'p2 = fetch(urls[1])\n'
-                'pages = pack(p1, p2)\n'
+                'pages[] = pack(p1, p2)\n'
                 'ans = sem_extract("Q?", pages)\n'
             ),
         ),
@@ -1488,7 +1488,7 @@ def test_fetch_cache_replays_same_url_without_re_fetching():
         _Turn(
             "fetch the URL twice in two different scopes",
             (
-                'urls = web_search("q")\n'
+                'urls[] = web_search("q")\n'
                 'first = fetch(urls[0])\n'
                 'second = fetch(urls[0])\n'
                 "return second"
@@ -1523,7 +1523,7 @@ def test_sem_extract_loop_guard_rejects_after_three_unknowns():
     turns = [
         _Turn(
             "first attempt",
-            'urls = web_search("q")\n'
+            'urls[] = web_search("q")\n'
             'page = fetch(urls[0])\n'
             'ans = sem_extract("Q?", page)\n'
             "return ans",
@@ -1574,7 +1574,7 @@ def test_deterministic_assert_len_passes_when_count_matches():
     turns = [
         _Turn(
             "search expecting exactly 2 results",
-            'urls = web_search("q") @assert(len(urls) == 2)\nreturn urls',
+            'urls[] = web_search("q") @assert(len(urls) == 2)\nreturn urls',
         )
     ]
     interp = Interpreter(primitives=primitives, code_gen=_ScriptedGen(turns))
@@ -1592,11 +1592,11 @@ def test_deterministic_assert_len_fails_and_breaks_to_llm():
     turns = [
         _Turn(
             "search expects 5 but only gets 1",
-            'urls = web_search("q") @assert(len(urls) == 5)\nreturn urls',
+            'urls[] = web_search("q") @assert(len(urls) == 5)\nreturn urls',
         ),
         _Turn(
             "recover with relaxed assertion",
-            'urls = web_search("q") @assert(len(urls) >= 1)\nreturn urls',
+            'urls[] = web_search("q") @assert(len(urls) >= 1)\nreturn urls',
         ),
     ]
     interp = Interpreter(
@@ -1632,7 +1632,7 @@ def test_semantic_assert_can_reference_own_variable():
         _Turn(
             "extract with self-referencing assert",
             (
-                'urls = web_search("q")\n'
+                'urls[] = web_search("q")\n'
                 'page = exec("print(\\"body\\")")\n'
                 'songs = sem_extract("two songs?", page)\n'
                 '    @assert("${songs} names exactly two song titles")\n'
@@ -1662,7 +1662,7 @@ def test_sub_returning_unknown_fails_parent_line_and_llm_retries():
         _Turn(
             "child #1: returns UNKNOWN",
             (
-                'urls = web_search("q")\n'
+                'urls[] = web_search("q")\n'
                 'page = exec("print(\\"nothing\\")")\n'
                 'a = sem_extract("Q?", page)\n'
                 "return a"
@@ -1672,7 +1672,7 @@ def test_sub_returning_unknown_fails_parent_line_and_llm_retries():
         _Turn(
             "child #2: returns a real answer",
             (
-                'urls = web_search("q")\n'
+                'urls[] = web_search("q")\n'
                 'page = exec("print(\\"success content\\")")\n'
                 'a = sem_extract("Q?", page)\n'
                 "return a"
@@ -1702,7 +1702,7 @@ def test_sem_extract_unknown_fails_line_and_llm_retries():
         _Turn(
             "first attempt: sem_extract returns UNKNOWN and the line fails",
             (
-                'urls = web_search("q")\n'
+                'urls[] = web_search("q")\n'
                 'page = exec("print(\\"nothing useful\\")")\n'
                 'ans = sem_extract("is it yes?", page)\n'
                 "return ans"
@@ -1739,7 +1739,7 @@ def test_agent_answer_is_the_dsql_return_value():
         _Turn(
             "extract + return",
             (
-                'urls = web_search("q")\n'
+                'urls[] = web_search("q")\n'
                 'page = exec("print(\\"body\\")")\n'
                 'ans = sem_extract("Q?", page)\n'
                 "return ans"
@@ -1764,7 +1764,7 @@ def test_return_list_binding_joins_with_commas():
     )
     primitives = PrimitiveSet(llm=_llm(lambda q, d: ""), search=search)
     turns = [
-        _Turn("search + return the list directly", 'urls = web_search("q")\nreturn urls'),
+        _Turn("search + return the list directly", 'urls[] = web_search("q")\nreturn urls'),
     ]
     interp = Interpreter(primitives=primitives, code_gen=_ScriptedGen(turns))
     trace = interp.run("q")
@@ -1937,7 +1937,7 @@ def test_content_summary_flows_into_history():
     )
     primitives = PrimitiveSet(llm=_llm(lambda q, docs: ""), search=search)
     turns = [
-        _Turn("search", 'urls = web_search("phoenix best")'),
+        _Turn("search", 'urls[] = web_search("phoenix best")'),
         _Turn("done", "return urls"),
     ]
     interp = Interpreter(primitives=primitives, code_gen=_ScriptedGen(turns))
@@ -2022,7 +2022,7 @@ def test_diversified_sub_runs_each_branch_and_reconciles():
         _Turn(
             "diversify+return",
             (
-                'q = sub "find via wiki", "find via wpr"\n'
+                'q[] = sub "find via wiki", "find via wpr"\n'
                 "return q"
             ),
         ),
@@ -2030,7 +2030,7 @@ def test_diversified_sub_runs_each_branch_and_reconciles():
         _Turn(
             "wiki",
             (
-                'urls = web_search("wiki firearms")\n'
+                'urls[] = web_search("wiki firearms")\n'
                 'page = fetch(urls[0])\n'
                 'ans = sem_extract("which countries?", page)\n'
                 "return ans"
@@ -2040,7 +2040,7 @@ def test_diversified_sub_runs_each_branch_and_reconciles():
         _Turn(
             "wpr",
             (
-                'urls = web_search("wpr gun deaths")\n'
+                'urls[] = web_search("wpr gun deaths")\n'
                 'page = fetch(urls[0])\n'
                 'ans = sem_extract("which countries?", page)\n'
                 "return ans"
@@ -2145,25 +2145,25 @@ def test_diversified_sub_binds_clean_answer_and_surfaces_reasoning_as_comments()
         _Turn(
             "diversify+return",
             (
-                'd = sub "find via wiki", "find via news"\n'
+                'd[] = sub "find via wiki", "find via news"\n'
                 "return d"
             ),
         ),
         _Turn(
             "wiki branch",
             (
-                'urls = web_search("wiki songs")\n'
+                'urls[] = web_search("wiki songs")\n'
                 'page = fetch(urls[0])\n'
-                'ans = sem_extract("which songs?", page)\n'
+                'ans[] = sem_extract("which songs?", page)\n'
                 "return ans"
             ),
         ),
         _Turn(
             "news branch",
             (
-                'urls = web_search("news songs")\n'
+                'urls[] = web_search("news songs")\n'
                 'page = fetch(urls[0])\n'
-                'ans = sem_extract("which songs?", page)\n'
+                'ans[] = sem_extract("which songs?", page)\n'
                 "return ans"
             ),
         ),
@@ -2224,7 +2224,7 @@ def test_diversified_sub_fails_when_all_branches_fail():
         _Turn(
             "branch a",
             (
-                'urls = web_search("x")\n'
+                'urls[] = web_search("x")\n'
                 'page = fetch(urls[0])\n'
                 'ans = sem_extract("Q?", page)\n'
                 "return ans"
@@ -2234,7 +2234,7 @@ def test_diversified_sub_fails_when_all_branches_fail():
         _Turn(
             "branch b",
             (
-                'urls = web_search("x")\n'
+                'urls[] = web_search("x")\n'
                 'page = fetch(urls[0])\n'
                 'ans = sem_extract("Q?", page)\n'
                 "return ans"
@@ -2276,7 +2276,7 @@ def test_scope_aborts_after_repeated_identical_failures():
     # Outer: a single-goal sub. Inside, the LLM emits the same failing
     # sem_extract line 3 times.
     failing_inner = (
-        'urls = web_search("q")\n'
+        'urls[] = web_search("q")\n'
         'page = fetch(urls[0])\n'
         'ans = sem_extract("Q?", page)\n'
         "return ans"
@@ -2378,7 +2378,7 @@ def test_single_goal_sub_skips_reconciliation_path():
         _Turn(
             "child",
             (
-                'urls = web_search("a")\n'
+                'urls[] = web_search("a")\n'
                 'page = fetch(urls[0])\n'
                 'ans = sem_extract("Q?", page)\n'
                 "return ans"
@@ -2418,7 +2418,7 @@ def test_scope_captures_trace_events_for_each_bound_line():
         _Turn(
             "go",
             (
-                'urls = web_search("a")\n'
+                'urls[] = web_search("a")\n'
                 'page = fetch(urls[0])\n'
                 'ans = sem_extract("Q?", page)\n'
                 "return ans"

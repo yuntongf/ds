@@ -262,6 +262,15 @@ def format_event(event: LogEvent, indent_unit: str = "  ", color: bool = False) 
         body = f"in={prompt_t:,} out={completion_t:,}  ${cost:.4f}"
         return f"{pad}{tag} {body}  {call_tag} {model_tag}"
 
+    if kind == "assignment_fail":
+        var = data.get("var", "?")
+        line_repr = _shorten(data.get("line", ""), 120)
+        reason = _shorten(data.get("reason", ""), 200)
+        tag = _paint("[assign FAIL]", BOLD + RED, color)
+        var_s = _paint(var, BOLD, color)
+        line_s = _paint(line_repr, DIM, color)
+        return f"{pad}  {tag} {var_s}  {line_s}\n{pad}    {reason}"
+
     if kind == "cost_summary":
         calls = int(data.get("calls", 0))
         toks = int(data.get("total_tokens", 0))

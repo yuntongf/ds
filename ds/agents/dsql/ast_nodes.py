@@ -29,6 +29,7 @@ class SubLine:
     line_number: int = 0
     static: bool = False
     comment: str | None = None
+    is_list_typed: bool = False
 
     @property
     def instruction(self) -> str:
@@ -50,6 +51,7 @@ class PrimitiveLine:
     line_number: int = 0
     static: bool = False
     comment: str | None = None
+    is_list_typed: bool = False
 
 
 @dataclass
@@ -68,6 +70,7 @@ class AliasLine:
     line_number: int = 0
     static: bool = False
     comment: str | None = None
+    is_list_typed: bool = False
 
 
 @dataclass
@@ -80,6 +83,7 @@ class ForLine:
     line_number: int = 0
     static: bool = False
     comment: str | None = None
+    is_list_typed: bool = False
 
 
 Line = Union[SubLine, PrimitiveLine, ForLine, AliasLine, ReturnLine]

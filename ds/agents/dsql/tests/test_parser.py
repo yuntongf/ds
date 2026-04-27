@@ -312,6 +312,44 @@ def test_for_rejects_missing_in():
         Parser().parse("x = for u urls: fetch(u)")
 
 
+def test_parses_list_typed_assignment():
+    program = Parser().parse('urls[] = web_search("q")')
+    line = program.lines[0]
+    assert isinstance(line, PrimitiveLine)
+    assert line.is_list_typed is True
+    assert line.variable == "urls"
+
+
+def test_scalar_assignment_is_not_list_typed():
+    program = Parser().parse("page = fetch(urls[0])")
+    line = program.lines[0]
+    assert isinstance(line, PrimitiveLine)
+    assert line.is_list_typed is False
+
+
+def test_parses_static_list_typed_assignment():
+    program = Parser().parse(
+        'static both_urls[] = web_search("q")  # shared two-URL list'
+    )
+    line = program.lines[0]
+    assert isinstance(line, PrimitiveLine)
+    assert line.static is True
+    assert line.is_list_typed is True
+    assert line.comment == "shared two-URL list"
+
+
+def test_parses_list_typed_sub():
+    program = Parser().parse('hits[] = sub "list every X"')
+    line = program.lines[0]
+    assert isinstance(line, SubLine)
+    assert line.is_list_typed is True
+
+
+def test_brackets_must_be_empty_on_lhs():
+    with pytest.raises(ParseError, match=r"bare `\[\]`"):
+        Parser().parse('urls[5] = web_search("q")')
+
+
 def test_parses_asserts():
     source = """
     drummer = sub "${band}'s drummer"

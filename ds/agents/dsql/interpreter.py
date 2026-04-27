@@ -5,6 +5,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Union
 
+from .assignment import AssignmentChecker
 from .ast_nodes import (
     AliasLine,
     Arg,
@@ -29,9 +30,6 @@ from .reconciliation import (
     BranchRecord,
     ReconciliationContext,
     TraceEvent,
-)
-from .reconciliation import (
-    reconcile as reconcile_branches,
 )
 from .sinks import LogEvent, LogSink, NullSink
 from .static_pool import StaticPool
@@ -262,6 +260,7 @@ class Interpreter:
         self._fetch_cache: dict[tuple[str, int], ExecutionResult] = {}
         self._unknown_extract_counts: dict[tuple[str, frozenset[str]], int] = {}
         self._max_unknown_per_source = 3
+        self.assignment_checker = AssignmentChecker(primitives.llm)
 
     def run(self, question: str) -> ExecutionTrace:
         """Drive a question through the interpreter.
@@ -434,13 +433,28 @@ class Interpreter:
                 return None
 
             binding = result.value
-            if binding is None:
-                scope.history.record_failure(
-                    line, "primitive produced no value", turn=scope.call_count
+            assignment_outcome = self.assignment_checker.check(line, binding)
+            if not assignment_outcome.passed:
+                self.sink.emit(
+                    LogEvent(
+                        kind="assignment_fail",
+                        depth=scope.depth,
+                        data={
+                            "var": getattr(line, "variable", "?"),
+                            "line": _format_line(line),
+                            "reason": assignment_outcome.error,
+                        },
+                    )
                 )
+                scope.history.record_failure(
+                    line, assignment_outcome.error, turn=scope.call_count
+                )
+                if isinstance(result.child_history, ExecutionHistory):
+                    scope.history.attach_child(result.child_history)
                 self._note_repeat_failure(scope, line)
                 return None
 
+            assert binding is not None  # checker rejects None bindings
             scope.symbol_table.bind(line.variable, binding)
             if getattr(line, "static", False) and line.comment:
                 self.static_pool.bind(
@@ -816,50 +830,32 @@ class Interpreter:
                 error=f"all {len(line.goals)} diversified paths failed",
             )
 
-        reconciled = reconcile_branches(
-            ctx, parent_goal=scope.goal, llm=self.primitives.llm
+        # Reconciliation + binding + check pipeline live in the assignment
+        # operator — that's the natural home for "merge multiple RHS results
+        # into one bound value." This call may fire one LLM call (the
+        # reconciler) and short-circuits on UNKNOWN / type / shape failures.
+        merged = self.assignment_checker.merge_branches(
+            line, ctx, parent_goal=scope.goal
         )
-        if is_unknown(reconciled.answer):
-            return ExecutionResult(
-                success=False,
-                error="reconciliation returned UNKNOWN",
-            )
-
-        merged_sources = _merge_branch_sources(ctx.branches)
-        binding = bind_auto(reconciled.answer, sources=merged_sources)
-        if isinstance(binding, list):
-            preview = ", ".join(e.value for e in binding[:3])
-            count = f"[{len(binding)}] "
-        else:
-            preview = binding.value
-            count = ""
-        summary_lines = [
-            f"reconciled {ok_count}/{len(line.goals)} paths, "
-            f"{len(ctx.sources)} unique sources → {count}{preview}"
-        ]
-        if reconciled.reasoning:
-            summary_lines.append("# reconciliation reasoning:")
-            for ln in reconciled.reasoning.splitlines():
-                if ln.strip():
-                    summary_lines.append(f"#   {ln.strip()}")
-        summary = "\n".join(summary_lines)
         self.sink.emit(
             LogEvent(
                 kind="reconcile",
                 depth=scope.depth,
                 data={
-                    "ok": ok_count,
-                    "total": len(line.goals),
-                    "sources": len(ctx.sources),
-                    "preview": preview,
-                    "reasoning": reconciled.reasoning,
+                    "ok": merged.ok_count,
+                    "total": merged.total,
+                    "sources": merged.unique_sources,
+                    "preview": merged.preview,
+                    "reasoning": merged.reasoning,
                 },
             )
         )
+        if not merged.passed:
+            return ExecutionResult(success=False, error=merged.error)
         return ExecutionResult(
             success=True,
-            value=binding,
-            content_summary=summary,
+            value=merged.binding,
+            content_summary=merged.summary,
         )
 
     def _execute_primitive(self, line: PrimitiveLine, scope: Scope) -> ExecutionResult:
@@ -1317,25 +1313,29 @@ class _AssertOutcome:
 def _format_line(line: Line) -> str:
     if isinstance(line, SubLine):
         prefix = "static " if line.static else ""
+        suffix = "[]" if line.is_list_typed else ""
         goals_repr = ", ".join(f'"{g}"' for g in line.goals) if line.goals else '""'
         if line.variable == "_for_body":
             return f"{prefix}sub {goals_repr}"
-        return f"{prefix}{line.variable} = sub {goals_repr}"
+        return f"{prefix}{line.variable}{suffix} = sub {goals_repr}"
     if isinstance(line, PrimitiveLine):
         args = ", ".join(_format_arg(a) for a in line.args)
         prefix = "static " if line.static else ""
+        suffix = "[]" if line.is_list_typed else ""
         if line.variable == "_for_body":
             return f"{prefix}{line.function_name}({args})"
-        return f"{prefix}{line.variable} = {line.function_name}({args})"
+        return f"{prefix}{line.variable}{suffix} = {line.function_name}({args})"
     if isinstance(line, AliasLine):
         prefix = "static " if line.static else ""
+        suffix = "[]" if line.is_list_typed else ""
         if line.source_index is not None:
-            return f"{prefix}{line.variable} = {line.source_name}[{line.source_index}]"
-        return f"{prefix}{line.variable} = {line.source_name}"
+            return f"{prefix}{line.variable}{suffix} = {line.source_name}[{line.source_index}]"
+        return f"{prefix}{line.variable}{suffix} = {line.source_name}"
     if isinstance(line, ForLine):
         body = _format_line(line.body)
         prefix = "static " if line.static else ""
-        return f"{prefix}{line.variable} = for {line.item_name} in {line.list_name}: {body}"
+        suffix = "[]" if line.is_list_typed else ""
+        return f"{prefix}{line.variable}{suffix} = for {line.item_name} in {line.list_name}: {body}"
     if isinstance(line, ReturnLine):
         return f"return {line.variable}"
     return repr(line)
@@ -1627,15 +1627,3 @@ def _unique_source_urls(binding: Binding) -> list[str]:
     return out
 
 
-def _merge_branch_sources(branches: list) -> list:
-    seen: set[str] = set()
-    out: list = []
-    for branch in branches:
-        if branch.status != "ok":
-            continue
-        for src in branch.sources:
-            if src.source_id in seen:
-                continue
-            seen.add(src.source_id)
-            out.append(src)
-    return out

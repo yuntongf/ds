@@ -488,6 +488,38 @@ def test_web_search_respects_k_arg():
     assert len(result.value) == 3
 
 
+def test_web_search_rejects_inline_site_operator():
+    """Domain restriction is disabled in both forms — a `site:` (or
+    `-site:`) operator inlined in the query should be rejected with a
+    clear error so the LLM rewrites it as a plain keyword search."""
+    ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider())
+    cases = [
+        'site:lawrenceks.org "MLK Park" IVNA',
+        'foo -site:tiktok.com bar',
+        'SITE:wikipedia.org dolphins',  # case-insensitive
+    ]
+    for query in cases:
+        try:
+            ps.execute("web_search", [Entity(value=query)])
+        except PrimitiveError as e:
+            assert "domain restriction is disabled" in str(e)
+            continue
+        raise AssertionError(f"expected PrimitiveError for query {query!r}")
+
+
+def test_web_search_allows_words_containing_site():
+    """Lookbehind in the rejection regex should let through tokens like
+    `website:` or `prerequisite:` — only stand-alone `site:` is banned."""
+    ps = PrimitiveSet(
+        llm=_llm(),
+        search=MockSearchProvider(
+            fixtures={"website:redesign": [{"title": "t", "url": "https://x", "snippet": "s"}]}
+        ),
+    )
+    result = ps.execute("web_search", [Entity(value="website:redesign")])
+    assert result.success
+
+
 def test_web_search_rejects_domain_filter_args():
     """Domain restriction (include= / exclude=) was disabled — any extra
     arg past `k` should be a hard error pointing the LLM at the supported
@@ -530,32 +562,6 @@ def test_sem_filter_zero_kept_is_failure():
     assert not result.success
     assert result.error is not None
     assert "kept 0/2" in result.error
-
-
-def test_sem_compare_empty_answer_is_failure():
-    a = Entity(value="A", sources=[Source.from_url("https://a", "x")])
-    b = Entity(value="B", sources=[Source.from_url("https://b", "x")])
-    ps = PrimitiveSet(
-        llm=_llm(gen_fn=lambda p: "  "),  # whitespace-only
-        search=MockSearchProvider(),
-    )
-    result = ps.execute("sem_compare", [a, b, Entity(value="which is bigger?")])
-    assert not result.success
-    assert result.error is not None
-    assert "sem_compare" in result.error
-
-
-def test_sem_classify_empty_label_is_failure():
-    text = Entity(value="some text", sources=[Source.from_url("https://a", "x")])
-    cats = Entity(value="cat1, cat2")
-    ps = PrimitiveSet(
-        llm=_llm(gen_fn=lambda p: ""),
-        search=MockSearchProvider(),
-    )
-    result = ps.execute("sem_classify", [text, cats])
-    assert not result.success
-    assert result.error is not None
-    assert "sem_classify" in result.error
 
 
 def test_sem_summarize_empty_summary_is_failure():

@@ -214,6 +214,24 @@ When to batch vs single-step:
 Core rules:
 - Every variable MUST come from `sub` or a primitive. Literal assignment
   (`x = "v"` or `x = 42`) is a parse error.
+- *** TYPE THE LHS. *** Variables that hold a LIST (web_search results,
+  `pack`, `sem_filter`, `for ... in ...`, `sem_extract` whose answer is
+  a JSON array, or any `sub` whose return is a list) MUST be declared
+  with `[]` after the variable name:
+      urls[] = web_search("...")     # web_search returns list
+      pages[] = for u in urls: fetch(u)  # `for` returns list
+      kept[] = sem_filter(items, "...")  # sem_filter returns list
+      bundle[] = pack(a, b, c)       # pack returns list
+      years[] = sem_extract("which years?", page)  # answer is a list
+      hits[] = sub "list every X that matches Y"   # sub returns list
+  Variables that hold a SCALAR have NO `[]`:
+      page = fetch(urls[0])
+      ans = sem_extract("which?", page)
+      band = sub "find the band that ..."
+  The interpreter rejects the assignment if the LHS declaration and the
+  RHS shape disagree — so a sem_extract that you EXPECTED to return a
+  scalar but returned a list will fail the line and surface the
+  mismatch on the next turn instead of silently binding the wrong shape.
 - TREAT `(FAIL)` ENTRIES AS FEEDBACK, NOT NOISE. Each failed step shows
   the line and the error underneath. Do NOT re-emit the same line
   expecting a different result — change something concrete.
@@ -267,7 +285,11 @@ _DSQL_REFERENCE = """\
 
 DETERMINISTIC:
   web_search(query)            → list of URLs with snippets. `urls[k]`
-                                  picks the k-th.
+                                  picks the k-th. Domain restriction is
+                                  DISABLED — do NOT inline `site:` /
+                                  `-site:` operators in the query;
+                                  search the open web with plain
+                                  keywords instead.
   web_search(query, k)         → cap result count (k is an int literal).
   fetch(url_or_text)           → full page text (HTML stripped). Argument
                                   can be a bare URL or any string
@@ -383,7 +405,7 @@ EXECUTION SO FAR. The trailing comment on the fetch line should name
 WHICH snippet pointed at the URL — that justifies the choice and
 makes the trace auditable.
 ```dsql
-urls = web_search("subject Q specific query")  # probe; snippets will tell me which result is canonical
+urls[] = web_search("subject Q specific query")  # probe; snippets will tell me which result is canonical
 ```
 ```dsql
 # (history shows `[i] <url>\n    <snippet>` per result; one snippet directly named the field)
@@ -400,9 +422,9 @@ EXAMPLE 2 — batched fast path. When the query is tight AND a snippet
 makes urls[0] obviously the right page (or you already know the
 canonical URL), batch everything into one turn.
 ```dsql
-urls = web_search("subject Q specific query")  # tight query; expecting the canonical page at urls[0]
-page = fetch(urls[0])                          # urls[0] is the obvious source given the query
-ans = sem_extract("the question?", page)       # extract the named field from the fetched page
+urls[] = web_search("subject Q specific query")  # tight query; expecting the canonical page at urls[0]
+page = fetch(urls[0])                            # urls[0] is the obvious source given the query
+ans = sem_extract("the question?", page)         # extract the named field from the fetched page
 ```
 ```dsql
 return ans  # value is grounded in the fetched page; done in one turn
@@ -411,10 +433,10 @@ return ans  # value is grounded in the fetched page; done in one turn
 EXAMPLE 2b — when no snippet looks promising, REFORMULATE — don't
 fetch a URL whose snippet gave you no signal.
 ```dsql
-urls = web_search("vague query")  # snippets came back generic / off-topic
+urls[] = web_search("vague query")  # snippets came back generic / off-topic
 ```
 ```dsql
-urls = web_search("tighter query with named entity, year, source")  # narrow the search
+urls[] = web_search("tighter query with named entity, year, source")  # narrow the search
 ```
 
 EXAMPLE 2c — download a structured file (CSV, XLSX, big PDF, parquet)
@@ -480,7 +502,7 @@ aus_21 = sem_extract("Australia 2021 score?", page1)   # numeric value for AUS i
 aus_23 = sem_extract("Australia 2023 score?", page1)   # paired 2023 value, same page
 nz_21  = sem_extract("New Zealand 2021 score?", page2)  # NZ baseline
 nz_23  = sem_extract("New Zealand 2023 score?", page2)  # NZ paired
-scores = pack(aus_21, aus_23, nz_21, nz_23)             # bundle for the parent to compute deltas
+scores[] = pack(aus_21, aus_23, nz_21, nz_23)           # `pack` returns a list — declare with `[]`
 ```
 ```dsql
 return scores  # parent will index back out to compute pairwise deltas
@@ -514,7 +536,7 @@ bassist = sub "find the bassist of BAND_X"  # picks up `band_page` from STATIC P
 INSIDE the first sub (depth 1+) — search ONCE, share the URL, then
 do the extraction:
 ```dsql
-urls = web_search("BAND_X wikipedia members")  # canonical wiki page is the obvious source
+urls[] = web_search("BAND_X wikipedia members")  # canonical wiki page is the obvious source
 ```
 ```dsql
 static band_page = urls[0]  # publish to STATIC POOL so the bassist sibling sub can reuse it
