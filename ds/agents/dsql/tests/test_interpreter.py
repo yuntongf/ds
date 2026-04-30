@@ -197,6 +197,79 @@ def test_return_judge_rejects_unsupported_answer_and_scope_retries():
     assert trace.answer.value == "AJJ"
 
 
+def test_return_judge_caches_verified_answers_across_scopes():
+    """Judge-internal verification cache: once a (goal, answer) pair is
+    accepted by the LLM judge, the SAME pair on a subsequent call
+    short-circuits to pass without spending another judge call. The
+    cache lives on the Interpreter and persists across scopes within
+    one run. The agent has no view into it — its codegen prompt is
+    unchanged."""
+    from ds.agents.dsql.types import Entity, Source
+
+    judge_calls = {"n": 0}
+
+    def judge_fn(_claim: str, _evidence: str) -> str:
+        judge_calls["n"] += 1
+        return "supported"
+
+    primitives = PrimitiveSet(
+        llm=CallableLLM(
+            ask_fn=lambda q, d: "",
+            generate_fn=lambda p: "",
+            judge_fn=judge_fn,
+        ),
+        search=MockSearchProvider(),
+    )
+    interp = Interpreter(
+        primitives=primitives,
+        code_gen=_ScriptedGen([]),
+        config=InterpreterConfig(),
+    )
+    # Two synthetic scopes that happen to share the same goal text;
+    # each "returns" the same value via the binding shape the judge
+    # consumes. The cache is keyed on (goal, value_text) so the second
+    # call must hit the cache.
+    src = Source.from_url("https://w.test", "AJJ Phoenix band")
+    binding = Entity(value="AJJ", sources=[src])
+
+    class _Stub:
+        def __init__(self, goal: str) -> None:
+            self.goal = goal
+
+    scope_a = _Stub("find the band")
+    scope_b = _Stub("find the band")
+
+    # The judge's evidence is the code pipeline; non-empty so the
+    # judge actually fires (an empty pipeline auto-passes).
+    pipeline = ['urls = web_search("the band")', 'page = sem_extract("which band?", urls)']
+
+    # First call → LLM judge runs, caches (goal, "AJJ").
+    passed_a, reason_a, _claim_a, _ev_a = interp._judge_return(
+        scope_a, "ans", binding, pipeline
+    )
+    assert passed_a is True
+    assert "previously verified" not in reason_a
+    assert judge_calls["n"] == 1
+    assert ("find the band", "AJJ") in interp._verified_answers
+
+    # Second call with the same (goal, value) → cache hit, no LLM call.
+    passed_b, reason_b, _claim_b, _ev_b = interp._judge_return(
+        scope_b, "ans2", binding, pipeline
+    )
+    assert passed_b is True
+    assert reason_b == "previously verified"
+    assert judge_calls["n"] == 1  # unchanged
+
+    # A different goal with the same value does NOT hit the cache —
+    # the key is (goal, value), so cross-goal pollution is avoided.
+    scope_c = _Stub("find the drummer")
+    passed_c, _reason_c, _claim_c, _ev_c = interp._judge_return(
+        scope_c, "ans3", binding, pipeline
+    )
+    assert passed_c is True
+    assert judge_calls["n"] == 2  # the new (goal, value) pair fired the LLM
+
+
 def test_child_sub_inherits_parent_variables_one_way():
     """Spawning `sub` hands the child a COPY of the parent's symbol
     table — child can reference parent's bindings by name. Bindings

@@ -73,6 +73,29 @@ class LLMInterface(ABC):
     @abstractmethod
     def judge(self, claim: str, evidence: str, *, caller: str = "dsql") -> str: ...
 
+    @abstractmethod
+    def return_judge(
+        self,
+        goal: str,
+        answer: str,
+        evidence: str,
+        *,
+        caller: str = "dsql",
+    ) -> str:
+        """Specialized judge for the implicit return-check.
+
+        Distinct from `judge` because the framing is different: the
+        return-judge always sees a (goal, answer) pair plus structured
+        evidence blocks (`=== SOURCE PASSAGES ===` for the verbatim
+        excerpts an upstream `sem_extract` committed to, and
+        `=== CODE PIPELINE ===` for the sequence of DSQL operations
+        that produced the value). The system prompt teaches the model
+        how to weigh both blocks together. Reply shape stays binary —
+        `'supported' / 'not supported' + one-sentence reason` — so the
+        downstream parser is unchanged.
+        """
+        ...
+
 
 _ROLE_ENV: dict[str, str] = {
     "code_gen": "DSQL_CODE_GEN_MODEL",
@@ -234,6 +257,59 @@ class LiteLLMClient(LLMInterface):
         user = f"CLAIM: {claim}\n\nEVIDENCE:\n{evidence}"
         return self._chat(system, user, caller=caller, max_tokens=256).strip()
 
+    def return_judge(
+        self,
+        goal: str,
+        answer: str,
+        evidence: str,
+        *,
+        caller: str = "dsql",
+    ) -> str:
+        system = (
+            "Decide whether the ANSWER satisfies the GOAL, using the "
+            "EVIDENCE provided. Reply with a SINGLE LINE in the form "
+            "`<verdict>: <reason>` where <verdict> is either "
+            "`supported` or `not supported` and <reason> is a "
+            "one-sentence justification on the SAME line, immediately "
+            "after the colon. Do not put the reason on a new line. If "
+            "the EVIDENCE is insufficient, reply `not supported`.\n\n"
+            "When the verdict is `not supported`, make the reason "
+            "ACTIONABLE: name what is wrong (e.g. the pipeline "
+            "searched for a different thing, the extraction targeted "
+            "the wrong field, the operation is off-goal) and, where "
+            "relevant, what would be needed (a more specific search, "
+            "a different source, a re-extraction).\n\n"
+            "EVIDENCE is the CODE PIPELINE — the flat sequence of "
+            "DSQL statements in the CURRENT SCOPE that produced the "
+            "ANSWER (which queries were searched, which sources were "
+            "fetched, which questions were asked of `sem_extract`, "
+            "which subroutines were dispatched via `sub`). Read it as "
+            "the PROCEDURAL trace and check whether the operations "
+            "are actually targeted at the GOAL — not a different "
+            "question, not a stale search. The pipeline does NOT "
+            "include the source passages themselves; you are judging "
+            "the procedure, not re-reading the documents.\n\n"
+            "TRUST THE SUBROUTINES. ASSUME any value returned by a "
+            "`sub \"...\"` call in the pipeline is ACCURATE — that "
+            "child scope already had its own return judged on its "
+            "own goal. Do NOT second-guess what a sub returned, do "
+            "NOT demand evidence for it, and do NOT mark `not "
+            "supported` because you can't see inside the sub. Your "
+            "ONLY concern is whether the CURRENT SCOPE's pipeline "
+            "(its searches, fetches, extractions, sub dispatches, "
+            "and final composition) is structured to answer THIS "
+            "scope's GOAL.\n\n"
+            "Mark `supported` when the CURRENT SCOPE's pipeline is "
+            "on-goal and the ANSWER is what that pipeline would "
+            "produce. No outside knowledge."
+        )
+        user = (
+            f"GOAL:\n{goal}\n\n"
+            f"ANSWER:\n{answer}\n\n"
+            f"EVIDENCE:\n{evidence}"
+        )
+        return self._chat(system, user, caller=caller, max_tokens=256).strip()
+
 
 class CallableLLM(LLMInterface):
     def __init__(
@@ -241,10 +317,21 @@ class CallableLLM(LLMInterface):
         ask_fn: Callable[[str, list[str]], str],
         generate_fn: Callable[[str], str],
         judge_fn: Callable[[str, str], str],
+        return_judge_fn: Callable[[str, str, str], str] | None = None,
     ) -> None:
         self._ask = ask_fn
         self._generate = generate_fn
         self._judge = judge_fn
+        # Default `return_judge` synthesizes from `judge_fn` by packing
+        # (goal, answer) into the legacy CLAIM shape — existing tests
+        # that only set `judge_fn` keep working.
+        if return_judge_fn is None:
+            self._return_judge = self._default_return_judge
+        else:
+            self._return_judge = return_judge_fn
+
+    def _default_return_judge(self, goal: str, answer: str, evidence: str) -> str:
+        return self._judge(f"Q: {goal}\nA: {answer}", evidence)
 
     def ask(self, question: str, documents: list[str], *, caller: str = "dsql") -> str:
         del caller
@@ -257,3 +344,14 @@ class CallableLLM(LLMInterface):
     def judge(self, claim: str, evidence: str, *, caller: str = "dsql") -> str:
         del caller
         return self._judge(claim, evidence)
+
+    def return_judge(
+        self,
+        goal: str,
+        answer: str,
+        evidence: str,
+        *,
+        caller: str = "dsql",
+    ) -> str:
+        del caller
+        return self._return_judge(goal, answer, evidence)

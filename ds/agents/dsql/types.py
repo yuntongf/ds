@@ -105,11 +105,14 @@ class ExecutionResult:
     error: str | None = None
     warning: str | None = None
     content_summary: str | None = None
-    child_history: object | None = None
     # The child scope's pipeline for the returned variable, set only by
     # `_execute_sub` when the child returned cleanly. Used by the parent
     # scope to populate the new edge's `sub_pipeline` so its own
-    # pipeline walks can inline the child's code path.
+    # pipeline walks can inline the child's code path. This is the ONLY
+    # cross-scope channel that surfaces the child's work — there is
+    # intentionally no `child_history` field; the parent doesn't need
+    # to see the child's full trace, just the lines that produced the
+    # returned value.
     child_pipeline: list[str] = field(default_factory=list)
 
     @property

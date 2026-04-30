@@ -91,17 +91,19 @@ class DsqlAgent(Agent):
             max_lines_per_turn=0,
             # Per-depth overrides. Keys are INTERPRETER depths:
             #   1 = d=0 Decomposer    (LLM entry; plans hops)
-            #   2 = d=1 Rewriter      (refines + dispatches subagent goals)
-            #   3 = d=2 Executor      (primitives; may `sub` once or fan-out via for-loop)
-            #   4 = d=3 Sub-Executor  (terminal; primitives only, no further sub)
-            max_calls_per_depth={1: 5, 2: 15, 3: 30, 4: 20},
-            max_lines_per_turn_per_depth={1: 5, 2: 3, 3: 4, 4: 5},
-            max_depth=4,  # blocks `sub` at depth 4 — Sub-Executor cannot recurse
+            #   2 = d=1 Executor      (primitives; may `sub` once or fan-out via for-loop)
+            #   3 = d=2 Sub-Executor  (terminal; primitives only, no further sub)
+            max_calls_per_depth={1: 5, 2: 30, 3: 20},
+            # Decomposer (depth 1) gets a generous cap because it
+            # emits the WHOLE plan in one turn — every hop's `sub` plus
+            # local composition lines and the final `return`.
+            max_lines_per_turn_per_depth={1: 12, 2: 4, 3: 5},
+            max_depth=3,  # blocks `sub` at depth 3 — Sub-Executor cannot recurse
             # Per-scope cap on `sub` fan-out, keyed by interpreter
             # depth. Empty = no cap; the Decomposer (depth 1) and
-            # Rewriter (depth 2) can spawn freely up to their turn
+            # Executor (depth 2) can spawn freely up to their turn
             # budget. Wire a cap here if a layer starts over-spawning,
-            # e.g. `{2: 4}` to limit the Rewriter to 4 sibling subs.
+            # e.g. `{2: 4}` to limit the Executor to 4 sibling subs.
             max_child_subs_per_depth={},
             max_consecutive_repeat_failures=2,
             # Inside-scope rendering: only the last N non-comment

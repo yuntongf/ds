@@ -81,31 +81,27 @@ class InterpreterConfig:
     # Per-depth statement cap, same key convention as max_calls_per_depth.
     max_lines_per_turn_per_depth: dict[int, int] = field(default_factory=dict)
     # Depth budget. Depth 0 is the interpreter's synthetic root (no LLM
-    # turn). The LLM gets up to 4 layered roles at depths 1 → 4:
+    # turn). The LLM gets up to 3 layered roles at depths 1 → 3:
     #   1 — d=0 Decomposer:   LLM entry; plan + dispatch hops, math
     #                         via `python`. Spawns `sub` to the
-    #                         Rewriter.
-    #   2 — d=1 Rewriter:     refines a hop into subagent goal(s);
-    #                         scouts via web_search; spawns `sub` to
-    #                         the Executor; can compose / pick across
-    #                         multiple subagent answers.
-    #   3 — d=2 Executor:     drives primitives (web_search, fetch,
+    #                         Executor.
+    #   2 — d=1 Executor:     drives primitives (web_search, fetch,
     #                         sem_extract, ...). May `sub` once more
     #                         (or use `for x in xs:` fan-out) when
     #                         the task is genuinely multi-hop.
-    #   4 — d=3 Sub-Executor: leaf — same primitive surface as the
+    #   3 — d=2 Sub-Executor: leaf — same primitive surface as the
     #                         Executor but cannot `sub`. Spawned by
     #                         the Executor's sub / for-loop.
-    #                         `max_depth=4` blocks `sub` here.
-    max_depth: int = 4
+    #                         `max_depth=3` blocks `sub` here.
+    max_depth: int = 3
     # Per-scope cap on how many `sub` statements one scope may spawn.
     # Keys are INTERPRETER depths (the depth of the scope DOING the
     # spawning). Missing keys = unlimited (subject only to `max_depth`
-    # and `max_calls_per_depth`). Used to cap the Rewriter's fan-out:
+    # and `max_calls_per_depth`). Used to cap the Executor's fan-out:
     #     max_child_subs_per_depth={2: 4}
-    # caps the d=1 Rewriter at 4 child subs per scope. `max_depth=3`
-    # already prevents the d=2 Executor from spawning at all, so the
-    # only depth where a runtime cap is meaningful is depth 1 or 2.
+    # caps the d=1 Executor at 4 child subs per scope. `max_depth=3`
+    # already prevents the d=2 Sub-Executor from spawning at all, so
+    # the only depth where a runtime cap is meaningful is depth 1 or 2.
     max_child_subs_per_depth: dict[int, int] = field(default_factory=dict)
     max_consecutive_repeat_failures: int = 2
     # Cap on consecutive UNPRODUCTIVE turns — turns where the codegen
@@ -217,7 +213,6 @@ class HistoryEntry:
     content_summary: str = ""
     error: str = ""
     warning: str = ""
-    child_history: "ExecutionHistory | None" = None
     turn: int = 0
 
 
@@ -254,10 +249,6 @@ class ExecutionHistory:
                 turn=turn,
             )
         )
-
-    def attach_child(self, child_history: "ExecutionHistory") -> None:
-        if self.entries:
-            self.entries[-1].child_history = child_history
 
     def as_text(self, keep_verbose: int | None = None) -> str:
         """Render this scope's history for the LLM running INSIDE this
@@ -376,15 +367,7 @@ class ExecutionHistory:
             else:
                 status = "FAIL"
             out.append(f"{pad}[{e.step}] ({status}) {e.line_repr}")
-            if compressed:
-                # Cross-scope: code-only, with one exception — sub
-                # return values (content_summary on entries with
-                # attached child_history) ARE shown, since that's the
-                # printout of the variable the parent gets back.
-                if e.child_history is not None and e.content_summary:
-                    for line in e.content_summary.splitlines():
-                        out.append(f"{pad}    {line}")
-            else:
+            if not compressed:
                 # Inside-scope:
                 # - Failed entries always show their error.
                 # - Successful entries show output ONLY if they're in
@@ -398,14 +381,6 @@ class ExecutionHistory:
                 if body:
                     for line in body.splitlines():
                         out.append(f"{pad}    {line}")
-            if e.child_history:
-                out.append(f"{pad}  (child scope:)")
-                # Nested child histories ALWAYS render compressed —
-                # the current scope is "outside" the child looking in,
-                # regardless of whether THIS scope is being rendered
-                # inside-scope or cross-scope. The compressed view
-                # cascades all the way down.
-                out.append(e.child_history._render(indent + 2, compressed=True))
         return "\n".join(out)
 
     def to_json(self) -> list[dict[str, Any]]:
@@ -417,7 +392,6 @@ class ExecutionHistory:
                 "summary": e.content_summary,
                 "error": e.error,
                 "warning": e.warning,
-                "children": e.child_history.to_json() if e.child_history else [],
             }
             for e in self.entries
         ]
@@ -517,6 +491,13 @@ class Interpreter:
         # regardless of how the question is phrased.
         self._unknown_extract_counts: dict[frozenset[str], int] = {}
         self._max_unknown_per_source = 3
+        # Judge-internal verification cache. Keyed by (scope.goal,
+        # value_text). Once the return-judge accepts an answer for a
+        # given goal, future returns with the same (goal, answer) pair
+        # auto-pass without spending another LLM call. Persists across
+        # all scopes in a single run; discarded when the Interpreter
+        # itself is garbage-collected. The agent has no view into this.
+        self._verified_answers: set[tuple[str, str]] = set()
         self.assignment_checker = AssignmentChecker(primitives.llm)
         # Share the sink with the code generator so it can emit the
         # rendered prompt before every LLM call. Test fixtures that
@@ -783,8 +764,6 @@ class Interpreter:
                 scope.history.record_failure(
                     line, result.error or "unknown error", turn=scope.call_count
                 )
-                if isinstance(result.child_history, ExecutionHistory):
-                    scope.history.attach_child(result.child_history)
                 self._note_repeat_failure(scope, line)
                 return None
 
@@ -807,8 +786,6 @@ class Interpreter:
                 scope.history.record_failure(
                     line, assignment_outcome.error, turn=scope.call_count
                 )
-                if isinstance(result.child_history, ExecutionHistory):
-                    scope.history.attach_child(result.child_history)
                 self._note_repeat_failure(scope, line)
                 return None
 
@@ -860,8 +837,6 @@ class Interpreter:
                     binding.pipeline = list(result.child_pipeline)
 
             scope.history.record(line, result, turn=scope.call_count)
-            if isinstance(result.child_history, ExecutionHistory):
-                scope.history.attach_child(result.child_history)
             self.sink.emit(
                 LogEvent(
                     kind="bind",
@@ -1174,19 +1149,16 @@ class Interpreter:
             return ExecutionResult(
                 success=False,
                 error=f"sub exhausted max_calls: {e}",
-                child_history=child.history,
             )
         except RepeatedFailure as e:
             return ExecutionResult(
                 success=False,
                 error=f"sub aborted: {e}",
-                child_history=child.history,
             )
         except UnproductiveStreak as e:
             return ExecutionResult(
                 success=False,
                 error=f"sub stalled: {e}",
-                child_history=child.history,
             )
         # Forfeit: child hit bare `return`, judging the task unsolvable.
         # Surface to the parent as a sub failure so it can pivot rather
@@ -1195,7 +1167,6 @@ class Interpreter:
             return ExecutionResult(
                 success=False,
                 error=f"sub forfeited (returned no answer) for: {instruction}",
-                child_history=child.history,
             )
         # Hand the parent whatever shape the child actually returned —
         # the runtime tracks list-vs-scalar implicitly, so use the
@@ -1207,7 +1178,6 @@ class Interpreter:
             return ExecutionResult(
                 success=False,
                 error=f"sub returned UNKNOWN for: {instruction}",
-                child_history=child.history,
             )
         if isinstance(result_value, list):
             preview = ", ".join(_preview(e) for e in result_value[:3])
@@ -1226,11 +1196,16 @@ class Interpreter:
                     },
                 )
             )
+        # The parent gets ONLY the child's pipeline (the lines that
+        # produced the returned value) — never the child's full
+        # execution history. The pipeline rides through `child_pipeline`
+        # on `ExecutionResult` and lands on `Entity.pipeline` so the
+        # parent's downstream consumers (return-judge, log) can still
+        # see how the answer was assembled.
         return ExecutionResult(
             success=True,
             value=result_value,
             content_summary=summary,
-            child_history=child.history,
             child_pipeline=list(child_trace.pipeline),
         )
 
@@ -1946,45 +1921,42 @@ class Interpreter:
         pipeline: list[str],
     ) -> tuple[bool, str, str, str]:
         """Run sem_judge against the scope's goal to verify the returned
-        value is supported by its accumulated evidence.
+        value is supported by the code pipeline that produced it.
 
-        Evidence is the union of: every source's `passage` text attached
-        to the binding, plus the flat DSQL pipeline that produced it.
-        When BOTH are empty there is no evidence to judge against —
-        the judge is skipped and the return is allowed through (judging
-        without evidence is theater).
+        Evidence is the flat DSQL pipeline associated with the returned
+        variable — the procedural trace of which queries were searched,
+        which sources fetched, which questions were asked of
+        `sem_extract`. Source passages are deliberately NOT included:
+        the pipeline alone tells the judge whether the operations were
+        targeted at the GOAL. When the pipeline is empty there is no
+        evidence to judge against — the judge is skipped and the return
+        is allowed through.
 
         Returns `(passed, reason, claim, evidence)`.
         """
         if isinstance(binding, list):
             value_text = ", ".join(e.value for e in binding)
-            sources = [s for e in binding for s in e.sources]
         else:
             value_text = binding.value
-            sources = list(binding.sources)
-        passages: list[str] = []
-        seen_ids: set[str] = set()
-        for src in sources:
-            if src.source_id in seen_ids:
-                continue
-            seen_ids.add(src.source_id)
-            passage = (src.passage or "").strip()
-            if not passage:
-                continue
-            passages.append(f"{passage}")
-        evidence_blocks: list[str] = []
-        if passages:
-            evidence_blocks.append("=== SOURCE PASSAGES ===\n" + "\n\n".join(passages))
-        if pipeline:
-            evidence_blocks.append("=== CODE PIPELINE ===\n" + "\n".join(pipeline))
         del var  # used only for the event payload at the call site
-        claim = f"Q: {scope.goal}\nA: {value_text}"
-        if not evidence_blocks:
+        claim = f"Question: {scope.goal}\nAnswer: {value_text}"
+        # Judge-internal verification cache: if this exact (goal, answer)
+        # pair was already accepted by a prior judge call in this run,
+        # auto-pass without spending another LLM call. The agent has no
+        # idea this exists — from its perspective, every return must
+        # come with supporting evidence or it gets rejected. Keyed on
+        # (goal, value_text) to keep cache hits goal-specific (an
+        # answer that satisfied "find the band" must NOT auto-pass for
+        # "find the drummer").
+        cache_key = (scope.goal, value_text)
+        if cache_key in self._verified_answers:
+            return True, "previously verified", claim, ""
+        if not pipeline:
             return True, "no evidence available — judge skipped", claim, ""
-        evidence = "\n\n".join(evidence_blocks)
+        evidence = "=== CODE PIPELINE ===\n" + "\n".join(pipeline)
         try:
-            verdict_text = self.primitives.llm.judge(
-                claim, evidence, caller="return_judge"
+            verdict_text = self.primitives.llm.return_judge(
+                scope.goal, value_text, evidence, caller="return_judge"
             ).strip()
         except Exception as e:  # noqa: BLE001
             # Judge call failed (network, model, etc.) — let the return
@@ -1993,6 +1965,9 @@ class Interpreter:
             return True, f"judge call errored: {e}", claim, evidence
         if "not supported" in verdict_text.lower():
             return False, verdict_text, claim, evidence
+        # Passed: cache so subsequent returns of the same answer for
+        # the same goal short-circuit at the top of this method.
+        self._verified_answers.add(cache_key)
         return True, verdict_text or "supported", claim, evidence
 
     def _execute_assert(self, line: AssertLine, scope: Scope) -> _AssertOutcome:

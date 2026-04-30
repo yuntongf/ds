@@ -417,9 +417,17 @@ _LAYERS: dict[int, LayerSpec] = {
     0: LayerSpec(
         name="Decomposer",
         role_text=(
-            "You receive a research question. Plan it as a sequence of hops, "
-            "then dispatch all hops.\n\n"
-            "When there's dependencies, substitute prior-hop values via `${var}`."
+            "You receive a research question. Plan the WHOLE decomposition "
+            "and emit every hop in ONE turn — every `sub`, any local "
+            "`list(...)` / `python(...)` composition, and the final "
+            "`return` all in a single fenced ```dsql block. The runtime "
+            "executes the lines top-to-bottom; later subs can reference "
+            "earlier hops via `${var}` substitution (the substitution "
+            "happens at execute time, after the earlier sub has bound).\n\n"
+            "Do NOT spread the decomposition across multiple turns. The "
+            "first turn is your only planning surface; subsequent turns "
+            "exist for recovering from failures (e.g. a sub returned "
+            "UNKNOWN), not for dribbling out one hop at a time."
             """
             ## Decomposition Rules (Decomposer)
 
@@ -445,6 +453,7 @@ _LAYERS: dict[int, LayerSpec] = {
             5. Per-item lookups: known short list → one `sub` per item, then `list(a, b, c)`. Unknown / large list → one aggregate `sub`.
             6. Verify before chaining when SELECT matched on only one of several constraints — a wrong entity cascades through every later hop.
             7. Fragile hop? Spawn two `sub`s with strategies that hit different retrieval surfaces (decomposition shape, anchor entity, or source prior — not synonym swaps).
+            8. EMIT THE WHOLE PLAN AT ONCE. All hops + the `return` in one fenced block on the first turn. Use later turns only to repair a failure surfaced by the runtime.
             """
         ),
         tools=(
@@ -455,184 +464,101 @@ _LAYERS: dict[int, LayerSpec] = {
             "return",
         ),
         examples=(
+            # Each example below is ONE turn — one fenced ```dsql block
+            # with the full plan + return inside. The Decomposer should
+            # emit the whole decomposition like this; subsequent turns
+            # are reserved for recovery, not for stretching the plan.
+            #
             # ---------------------------------------------------------------
             # Pattern A: SELECT → PROJECT → PROJECT (linear chain, scalars)
-            # Question shape: "What is the <attr2> of the <attr1> of the X
-            # described by <constraint>?"
             # ---------------------------------------------------------------
             "```dsql\n"
-            "# Hop 1 — SELECT the anchor entity from the description.\n"
-            'entity = sub "Identify the <entity-type> described by: <constraint phrase copied verbatim from parent goal>. Return scalar: name only."\n'
-            "```\n"
-            "```dsql\n"
-            "# Hop 2 — PROJECT first attribute. Constraints from the parent\n"
-            "# goal that still bind on this hop are carried verbatim.\n"
-            'attr1 = sub "For ${entity}, return the <attr1-description> during <time-window from parent>. Return scalar."\n'
-            "```\n"
-            "```dsql\n"
-            "# Hop 3 — PROJECT the final attribute off the previous hop.\n"
-            'attr2 = sub "For ${attr1}, return <attr2-description>. Return scalar."\n'
-            "```\n"
-            "```dsql\n"
+            "# SELECT — resolve the anchor entity from the description.\n"
+            'entity = sub "SELECT: identify the <entity-type> described by: <constraint phrase copied verbatim from parent goal>. Return scalar: name only."\n'
+            "# PROJECT — look up an attribute of the entity bound above.\n"
+            "# Constraints from the parent goal that still bind on this hop are carried verbatim.\n"
+            'attr1 = sub "PROJECT: for ${entity}, return the <attr1-description> during <time-window from parent>. Return scalar."\n'
+            "# PROJECT — chain the next attribute off the previous hop's value.\n"
+            'attr2 = sub "PROJECT: for ${attr1}, return <attr2-description>. Return scalar."\n'
             "return attr2\n"
             "```\n"
             "\n"
             # ---------------------------------------------------------------
             # Pattern B: SELECT with VERIFY before chaining
-            # Use this when the SELECT matches on only one of several
-            # constraints in the description — a wrong entity here cascades.
             # ---------------------------------------------------------------
             "```dsql\n"
-            "# Hop 1 — SELECT a candidate from the most distinctive constraint.\n"
-            'candidate = sub "Identify the <entity-type> that satisfies <distinctive constraint>. Return scalar."\n'
-            "```\n"
-            "```dsql\n"
-            "# Hop 2 — VERIFY the remaining constraints against the candidate.\n"
-            "# Returning a value or UNKNOWN lets the next hop branch on the result.\n"
-            'verified = sub "Confirm that ${candidate} also satisfies <remaining constraints>. Return scalar: ${candidate} if all constraints hold, else UNKNOWN."\n'
-            "```\n"
-            "```dsql\n"
-            "# Hop 3 — PROJECT off the verified entity, not the raw candidate.\n"
-            'answer = sub "For ${verified}, return <attribute>. Return scalar."\n'
-            "```\n"
-            "```dsql\n"
+            "# SELECT — resolve a candidate from the most distinctive constraint.\n"
+            'candidate = sub "SELECT: identify the <entity-type> that satisfies <distinctive constraint>. Return scalar."\n'
+            "# VERIFY — confirm the candidate satisfies the remaining constraints before chaining.\n"
+            'verified = sub "VERIFY: confirm that ${candidate} also satisfies <remaining constraints>. Return scalar: ${candidate} if all constraints hold, else UNKNOWN."\n'
+            "# PROJECT — chain off the verified entity, not the raw candidate.\n"
+            'answer = sub "PROJECT: for ${verified}, return <attribute>. Return scalar."\n'
             "return answer\n"
             "```\n"
             "\n"
             # ---------------------------------------------------------------
             # Pattern C: SELECT → PROJECT producing a list of fixed length
-            # When the parent goal asks for "the N <items>", the final sub's
-            # return shape must say "list of N", and the parent returns the list.
             # ---------------------------------------------------------------
             "```dsql\n"
-            'entity = sub "Identify the <entity-type> described by: <constraint>. Return scalar."\n'
-            "```\n"
-            "```dsql\n"
-            'items = sub "For ${entity}, return the <N> <items> that satisfy <list-constraint>. Return list of <N> scalars: <item-type> only, no annotations."\n'
-            "```\n"
-            "```dsql\n"
+            "# SELECT — resolve the anchor entity.\n"
+            'entity = sub "SELECT: identify the <entity-type> described by: <constraint>. Return scalar."\n'
+            "# PROJECT — final attribute is a fixed-length list.\n"
+            'items = sub "PROJECT: for ${entity}, return the <N> <items> that satisfy <list-constraint>. Return list of <N> scalars: <item-type> only, no annotations."\n'
             "return items\n"
             "```\n"
             "\n"
             # ---------------------------------------------------------------
-            # Pattern D: GROUP — per-item lookup over a known short list,
-            # then UNION via list(...). Use when the parent goal enumerates
-            # a small fixed set ("for each of A, B, C, find ...").
+            # Pattern D: GROUP per-item lookup, then UNION via list(...).
             # ---------------------------------------------------------------
             "```dsql\n"
-            'val_a = sub "For <item-A>, return <attribute>. Return scalar."\n'
-            'val_b = sub "For <item-B>, return <attribute>. Return scalar."\n'
-            'val_c = sub "For <item-C>, return <attribute>. Return scalar."\n'
-            "```\n"
-            "```dsql\n"
+            "# GROUP — one sub per known item; same op replicated, not different ops.\n"
+            'val_a = sub "PROJECT: for <item-A>, return <attribute>. Return scalar."\n'
+            'val_b = sub "PROJECT: for <item-B>, return <attribute>. Return scalar."\n'
+            'val_c = sub "PROJECT: for <item-C>, return <attribute>. Return scalar."\n'
+            "# UNION — combine the bound scalars into a list. No sub; pure local op.\n"
             "values = list(val_a, val_b, val_c)\n"
-            "```\n"
-            "```dsql\n"
             "return values\n"
             "```\n"
             "\n"
             # ---------------------------------------------------------------
             # Pattern E: AGGREGATE — list is unknown or too large to enumerate.
-            # One `sub` does the aggregate; do NOT decompose into per-item subs.
             # ---------------------------------------------------------------
             "```dsql\n"
-            'entity = sub "Identify the <set-description>. Return scalar: name of the set/category."\n'
-            "```\n"
-            "```dsql\n"
-            'answer = sub "For the <items> in ${entity}, return the <aggregate: count / sum / max / etc.> of <attribute>. Return scalar."\n'
-            "```\n"
-            "```dsql\n"
+            "# SELECT — resolve the set/category to aggregate over.\n"
+            'entity = sub "SELECT: identify the <set-description>. Return scalar: name of the set/category."\n'
+            "# AGGREGATE — single sub does the count/sum/max over the set.\n"
+            "# Do NOT decompose into per-item subs when the list is unknown.\n"
+            'answer = sub "AGGREGATE: for the <items> in ${entity}, return the <count / sum / max / etc.> of <attribute>. Return scalar."\n'
             "return answer\n"
             "```\n"
             "\n"
             # ---------------------------------------------------------------
             # Pattern F: ARITHMETIC / COMPARE after subs bind values.
-            # Math, ranking, and comparisons go in `python`, never in a `sub`.
             # ---------------------------------------------------------------
             "```dsql\n"
-            'val_x = sub "Return the <numeric-attribute> of <entity-X>. Return scalar: number with units."\n'
-            'val_y = sub "Return the <numeric-attribute> of <entity-Y>. Return scalar: number with units."\n'
-            "```\n"
-            "```dsql\n"
-            "# Mechanical compare — no sub. The values are already bound.\n"
+            "# PROJECT — one sub per numeric value to compare.\n"
+            'val_x = sub "PROJECT: return the <numeric-attribute> of <entity-X>. Return scalar: number with units."\n'
+            'val_y = sub "PROJECT: return the <numeric-attribute> of <entity-Y>. Return scalar: number with units."\n'
+            "# COMPARE — mechanical, no sub. Values are already bound.\n"
             "larger = python(\"print('X' if float(val_x.split()[0]) > float(val_y.split()[0]) else 'Y')\")\n"
-            "```\n"
-            "```dsql\n"
             "return larger\n"
             "```\n"
             "\n"
             # ---------------------------------------------------------------
-            # Pattern G: Diversification on a fragile hop.
-            # When the SELECT could resolve to the wrong entity, spawn TWO
-            # subs with DIFFERENT retrieval shapes (different anchor entity,
-            # different source prior — not synonym swaps).
+            # Pattern G: Diversification on a fragile SELECT.
             # ---------------------------------------------------------------
             "```dsql\n"
-            "# Strategy A: anchor on the named source/publication.\n"
-            'cand_a = sub "Find the <entity> mentioned in <named-source> as <role>. Return scalar."\n'
-            "# Strategy B: anchor on the year/event, ignoring the source.\n"
-            'cand_b = sub "Find the <entity> who <action> in <year/event>. Return scalar."\n'
-            "```\n"
-            "```dsql\n"
-            "# Reconcile via a verify hop that demands all original constraints hold.\n"
-            'reconciled = sub "Of {${cand_a}, ${cand_b}}, return the one that satisfies BOTH <constraint-1> AND <constraint-2>. Return scalar, or UNKNOWN if neither."\n'
-            "```\n"
-            "```dsql\n"
+            "# SELECT (strategy A) — anchor on the named source/publication.\n"
+            'cand_a = sub "SELECT: find the <entity> mentioned in <named-source> as <role>. Return scalar."\n'
+            "# SELECT (strategy B) — anchor on the year/event, ignoring the source.\n"
+            'cand_b = sub "SELECT: find the <entity> who <action> in <year/event>. Return scalar."\n'
+            "# VERIFY — reconcile the two candidates against ALL original constraints.\n"
+            'reconciled = sub "VERIFY: of {${cand_a}, ${cand_b}}, return the one that satisfies BOTH <constraint-1> AND <constraint-2>. Return scalar, or UNKNOWN if neither."\n'
             "return reconciled\n"
             "```"
         ),
     ),
-    # You may scope out the existing resouces and index on the web using `web_search` primitive.
-    # You should NOT bias the sub agent's search by restricting search to a very specific domain --- the
-    # web_search primitive is solely for you to understand broad categories of sources.
-    # Emit web_search primitive by itself, you will see the results and use them to understand the search space.
     1: LayerSpec(
-        name="Rewriter",
-        role_text=(
-            """
-            You receive an atomic reseasrch task. You don't solve it yourself; you emit goals for subagents.
-            The goals must contain different sources or angle of attack.
-            Once a subagent returns, you will see its execution history along with the result variables.
-
-            The end goal is to return a result that satisfies your given research task.
-            The result can come from a single subagent's answer if you deem it sufficient; or composed from
-            multiple subagents' answers if you deem it necessary.
-            Put your final answer in a variable and return it at the end.
-            You may use the `sub` primitive to spawn subagents.
-            You may use the `list(...)` primitive to bundle bound refs into a list.
-            You may use the `return` primitive to return the result. It can share a turn with prior statements.
-            """
-        ),
-        tools=(
-            # "primitive:web_search",
-            "sub",
-            "primitive:list",
-            "return",
-        ),
-        examples=(
-            # "```dsql\n"
-            # 'urls = web_search("search query")\n'
-            # "```\n"
-            "```dsql\n"
-            'first_answer = sub "task for sub agent"\n'
-            "```\n"
-            # "```dsql\n"
-            # "# If you are not too confident about the answer, you can search and dispatch more.\n"
-            # 'urls = web_search("different query to see more")\n'
-            # "```\n"
-            "```dsql\n"
-            'second_answer = sub "task for sub agent"\n'
-            "```\n"
-            "```dsql\n"
-            "# whenever you think you have enough information, return the result.\n"
-            "final = list(first_answer, second_answer)\n"
-            "```\n"
-            "```dsql\n"
-            "return final\n"
-            "```"
-        ),
-    ),
-    2: LayerSpec(
         name="Executor",
         role_text=(
             "You receive a research task. Use primitives to find the "
@@ -696,7 +622,7 @@ _LAYERS: dict[int, LayerSpec] = {
             "```"
         ),
     ),
-    3: LayerSpec(
+    2: LayerSpec(
         name="Sub-Executor",
         role_text=(
             "You receive an atomic task spawned by a parent Executor. "
