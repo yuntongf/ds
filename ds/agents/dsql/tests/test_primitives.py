@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from ds.agents.dsql.interfaces.llm import CallableLLM
 from ds.agents.dsql.primitives import (
     MockSearchProvider,
@@ -22,13 +24,6 @@ def test_fetch_is_a_primitive():
     ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider())
     assert ps.is_primitive("fetch")
     assert "fetch" in ps.DETERMINISTIC
-
-
-def test_pack_is_a_deterministic_primitive():
-    ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider())
-    assert ps.is_primitive("pack")
-    assert "pack" in ps.DETERMINISTIC
-    assert "pack" not in ps.SEMANTIC
 
 
 def test_download_is_a_deterministic_primitive():
@@ -111,6 +106,282 @@ def test_download_uses_suggested_filename_and_sanitizes_basename():
         ps.cleanup_scratch()
 
 
+def test_download_infers_extension_from_url_path_segment():
+    """If the URL ends in a known extension, that extension is kept
+    even when no `suggested_name` is given."""
+    downloader = _StubDownloader(
+        {"https://data.test/report.pdf": b"%PDF-1.4 ..."},
+        ctype="application/octet-stream",  # generic — URL wins
+    )
+    ps = PrimitiveSet(
+        llm=_llm(), search=MockSearchProvider(), downloader=downloader
+    )
+    try:
+        result = ps.execute(
+            "download", [Entity(value="https://data.test/report.pdf")]
+        )
+        assert result.success
+        assert result.value.value.endswith(".pdf")
+    finally:
+        ps.cleanup_scratch()
+
+
+def test_download_infers_extension_from_content_type_when_url_has_none():
+    """When the URL path has no extension (e.g. an opaque
+    `?download_id=...` endpoint), Content-Type drives the suffix."""
+    cases = [
+        ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".xlsx"),
+        ("text/csv", ".csv"),
+        ("text/tab-separated-values", ".tsv"),
+        ("application/pdf", ".pdf"),
+        ("application/json", ".json"),
+        ("text/html; charset=utf-8", ".html"),  # parameter stripped
+        ("application/zip", ".zip"),
+    ]
+    for ctype, expected_ext in cases:
+        downloader = _StubDownloader(
+            {"https://x.test/opaque?id=1": b"<bytes>"}, ctype=ctype
+        )
+        ps = PrimitiveSet(
+            llm=_llm(), search=MockSearchProvider(), downloader=downloader
+        )
+        try:
+            result = ps.execute(
+                "download", [Entity(value="https://x.test/opaque?id=1")]
+            )
+            assert result.success, f"{ctype!r} failed"
+            assert result.value.value.endswith(expected_ext), (
+                f"{ctype!r}: expected {expected_ext}, got {result.value.value}"
+            )
+        finally:
+            ps.cleanup_scratch()
+
+
+def test_download_infers_extension_from_magic_bytes_when_ctype_is_generic():
+    """Generic Content-Type (`application/octet-stream`) and an opaque
+    URL — magic bytes are the last line of defense before the `.bin`
+    fallback."""
+    cases = [
+        (b"%PDF-1.7\n...", ".pdf"),
+        (b"\x89PNG\r\n\x1a\n...", ".png"),
+        (b"\xff\xd8\xff\xe0...", ".jpg"),
+        (b"PAR1...", ".parquet"),
+        # XLSX is a zip with `xl/` directory — disambiguates from plain zip.
+        (b"PK\x03\x04" + b"\x00" * 20 + b"xl/workbook.xml" + b"\x00" * 100, ".xlsx"),
+        # Plain zip — no `xl/` peek hit.
+        (b"PK\x03\x04" + b"\x00" * 200, ".zip"),
+        # Truly unknown bytes → `.bin`.
+        (b"\x00\x01\x02\x03nothing magic here", ".bin"),
+    ]
+    for payload, expected_ext in cases:
+        downloader = _StubDownloader(
+            {"https://x.test/blob": payload},
+            ctype="application/octet-stream",
+        )
+        ps = PrimitiveSet(
+            llm=_llm(), search=MockSearchProvider(), downloader=downloader
+        )
+        try:
+            result = ps.execute(
+                "download", [Entity(value="https://x.test/blob")]
+            )
+            assert result.success, f"{payload[:8]!r} failed"
+            assert result.value.value.endswith(expected_ext), (
+                f"payload {payload[:8]!r}: expected {expected_ext}, "
+                f"got {result.value.value}"
+            )
+        finally:
+            ps.cleanup_scratch()
+
+
+def test_download_keeps_explicit_suggested_extension_over_inferred():
+    """If the agent explicitly specified a name with an extension,
+    don't second-guess it via Content-Type / magic bytes — they may
+    know something the headers don't."""
+    downloader = _StubDownloader(
+        {"https://x.test/blob": b"%PDF-1.4 ..."},
+        ctype="application/pdf",
+    )
+    ps = PrimitiveSet(
+        llm=_llm(), search=MockSearchProvider(), downloader=downloader
+    )
+    try:
+        result = ps.execute(
+            "download",
+            [Entity(value="https://x.test/blob"),
+             Entity(value="my_doc.html")],  # explicit, even though it's actually a PDF
+        )
+        assert result.success
+        assert result.value.value.endswith("my_doc.html")
+    finally:
+        ps.cleanup_scratch()
+
+
+def test_inspect_csv_shows_headers_and_first_rows(tmp_path):
+    csv_path = tmp_path / "data.csv"
+    csv_path.write_text(
+        "country,year,population\n"
+        "Iceland,2023,400000\n"
+        "Denmark,2023,5900000\n"
+        "Norway,2023,5500000\n"
+    )
+    ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider())
+    try:
+        result = ps.execute("inspect", [Entity(value=str(csv_path))])
+        assert result.success
+        out = result.value.value
+        assert "type: csv" in out
+        assert "['country', 'year', 'population']" in out
+        assert "Iceland" in out
+    finally:
+        ps.cleanup_scratch()
+
+
+def test_inspect_pdf_reports_page_count(tmp_path):
+    """Build a minimal valid 1-page PDF via pypdf and inspect it."""
+    import pypdf
+
+    writer = pypdf.PdfWriter()
+    writer.add_blank_page(width=612, height=792)
+    pdf_path = tmp_path / "doc.pdf"
+    with open(pdf_path, "wb") as fh:
+        writer.write(fh)
+    ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider())
+    try:
+        result = ps.execute("inspect", [Entity(value=str(pdf_path))])
+        assert result.success
+        out = result.value.value
+        assert "type: pdf" in out
+        assert "pages: 1" in out
+    finally:
+        ps.cleanup_scratch()
+
+
+def test_inspect_xlsx_lists_sheets_and_samples_first_sheet(tmp_path):
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Data"
+    ws.append(["country", "value"])
+    ws.append(["Iceland", 1])
+    ws.append(["Denmark", 2])
+    wb.create_sheet("Notes").append(["meta"])
+    xlsx_path = tmp_path / "table.xlsx"
+    wb.save(str(xlsx_path))
+
+    ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider())
+    try:
+        result = ps.execute("inspect", [Entity(value=str(xlsx_path))])
+        assert result.success
+        out = result.value.value
+        assert "type: xlsx" in out
+        assert "Data" in out
+        assert "Notes" in out
+        assert "Iceland" in out
+    finally:
+        ps.cleanup_scratch()
+
+
+def test_read_table_csv_returns_list_of_row_dicts(tmp_path):
+    csv_path = tmp_path / "rows.csv"
+    csv_path.write_text(
+        "name,age\n"
+        "Alice,30\n"
+        "Bob,25\n"
+    )
+    ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider())
+    try:
+        result = ps.execute("read_table", [Entity(value=str(csv_path))])
+        assert result.success
+        rows = result.value
+        assert isinstance(rows, list)
+        assert len(rows) == 2
+        # Each row's `.value` is a JSON string.
+        import json as _json
+        first = _json.loads(rows[0].value)
+        assert first == {"name": "Alice", "age": "30"}
+    finally:
+        ps.cleanup_scratch()
+
+
+def test_inspect_xlsx_falls_back_to_zip_when_openpyxl_raises(tmp_path, monkeypatch):
+    """Some publisher workbooks (ONS, Eurostat, etc.) have non-standard
+    style elements that trip openpyxl's parser with a TypeError on Fill.
+    `inspect` must still return useful structure (sheet names) by
+    reading `xl/workbook.xml` directly out of the XLSX zip — agents
+    can target a sheet via `read_table` even when openpyxl chokes."""
+    import openpyxl
+
+    # Build a real, valid workbook so the zip fallback can read the
+    # genuine workbook.xml. Then monkey-patch `load_workbook` to raise
+    # the specific failure the user hit in the wild — proving the
+    # fallback path is what's covering us.
+    wb = openpyxl.Workbook()
+    wb.active.title = "ONS Data"  # noqa: VNE003
+    wb.create_sheet("Local Authority Births")
+    wb.create_sheet("Notes")
+    xlsx_path = tmp_path / "broken.xlsx"
+    wb.save(str(xlsx_path))
+
+    def _raise(*_a, **_kw):
+        raise TypeError(
+            "expected <class 'openpyxl.styles.fills.Fill'>"
+        )
+
+    monkeypatch.setattr(openpyxl, "load_workbook", _raise)
+
+    ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider())
+    try:
+        result = ps.execute("inspect", [Entity(value=str(xlsx_path))])
+        assert result.success
+        out = result.value.value
+        # Sheets came from the zip-level peek, not openpyxl.
+        assert "ONS Data" in out
+        assert "Local Authority Births" in out
+        assert "Notes" in out
+        # The agent is told why we fell back AND given a concrete next move.
+        assert "openpyxl could not parse" in out
+        assert "calamine" in out  # pointer to the more tolerant pandas engine
+    finally:
+        ps.cleanup_scratch()
+
+
+def test_read_table_xlsx_with_sheet_name(tmp_path):
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "First"
+    ws.append(["a", "b"])
+    ws.append([1, 2])
+    second = wb.create_sheet("Second")
+    second.append(["x", "y"])
+    second.append([10, 20])
+    second.append([30, 40])
+    xlsx_path = tmp_path / "multi.xlsx"
+    wb.save(str(xlsx_path))
+
+    ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider())
+    try:
+        # No sheet → defaults to first.
+        result = ps.execute("read_table", [Entity(value=str(xlsx_path))])
+        assert result.success
+        assert len(result.value) == 1
+        # Explicit sheet name → other sheet.
+        result = ps.execute(
+            "read_table",
+            [Entity(value=str(xlsx_path)), Entity(value="Second")],
+        )
+        assert result.success
+        assert len(result.value) == 2
+        import json as _json
+        first_row = _json.loads(result.value[0].value)
+        assert first_row == {"x": 10, "y": 20}
+    finally:
+        ps.cleanup_scratch()
+
+
 def test_download_rejects_input_without_a_url():
     from ds.agents.dsql.primitives import PrimitiveError
 
@@ -141,35 +412,6 @@ def test_cleanup_scratch_is_idempotent_and_removes_directory():
     assert not _os.path.exists(scratch)
     # Idempotent — second cleanup is a no-op, no exception.
     ps.cleanup_scratch()
-
-
-def test_pack_bundles_entities_and_preserves_per_item_sources():
-    """`pack(a, b, c)` returns a list[Entity] where each item carries the
-    sources of the original variable. No source merging across items —
-    parent indexing (`bundle[0]`) gets back the original sourced scalar."""
-    a = Entity(value="A", sources=[Source.from_url("https://a", "snip A")])
-    b = Entity(value="B", sources=[Source.from_url("https://b", "snip B")])
-    c = Entity(value="C", sources=[Source.from_url("https://c", "snip C")])
-    ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider())
-    result = ps.execute("pack", [a, b, c])
-    assert result.success
-    assert isinstance(result.value, list)
-    assert [e.value for e in result.value] == ["A", "B", "C"]
-    # Each item kept its own source; no cross-contamination.
-    assert result.value[0].sources[0].url == "https://a"
-    assert result.value[1].sources[0].url == "https://b"
-    assert result.value[2].sources[0].url == "https://c"
-    assert "packed 3 items" in (result.content_summary or "")
-
-
-def test_pack_with_zero_args_is_a_hard_error():
-    ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider())
-    try:
-        ps.execute("pack", [])
-    except PrimitiveError as e:
-        assert "at least one variable" in str(e)
-        return
-    raise AssertionError("expected PrimitiveError for empty pack")
 
 
 class _MemoryFetcher:
@@ -306,7 +548,7 @@ def test_fetch_rejects_pdf_url_with_download_directive():
     except PrimitiveError as e:
         msg = str(e)
         assert "refusing to fetch a PDF" in msg
-        assert "download" in msg and "exec" in msg
+        assert "download" in msg and "python" in msg
         assert "pdfplumber" in msg or "pypdf" in msg
         assert fetcher.calls == 0
         return
@@ -343,10 +585,80 @@ def test_fetch_rejects_pdf_url_with_query_string():
     raise AssertionError("expected PrimitiveError for .pdf URL with query")
 
 
+def test_firecrawl_search_filters_out_deepsearchqa_urls():
+    """Benchmark-integrity filter at the SEARCH boundary: any result
+    whose URL contains `deepsearchqa` (case-insensitive) is dropped
+    silently before being returned. The agent never sees the URL or
+    snippet, so the fetch path doesn't need a blocklist downstream.
+    The provider over-requests so the visible result count still hits
+    `k` after filtering."""
+    from ds.agents.dsql.primitives import FirecrawlSearchProvider
+
+    class _Item:
+        def __init__(self, url: str) -> None:
+            self.url = url
+            self.title = "t"
+            self.description = "s"
+
+    class _Data:
+        def __init__(self, urls: list[str]) -> None:
+            self.web = [_Item(u) for u in urls]
+
+    class _FakeClient:
+        def __init__(self, urls: list[str]) -> None:
+            self.urls = urls
+            self.last_limit: int | None = None
+
+        def search(self, query, limit, sources, timeout):
+            del query, sources, timeout
+            self.last_limit = limit
+            return _Data(self.urls)
+
+    provider = FirecrawlSearchProvider(api_key="dummy")
+    provider._client = _FakeClient([
+        "https://deepsearchqa.kaggle.com/q/123",       # filtered (lowercase host)
+        "https://en.wikipedia.org/wiki/Foo",            # kept
+        "https://www.DeepSearchQA.org/answers",         # filtered (mixed case)
+        "https://en.wikipedia.org/wiki/Bar",            # kept
+        "https://example.com/deepsearchqa/page",        # filtered (in path)
+        "https://blog.example.com/post",                # kept
+    ])
+    out = provider.search("any query", k=3)
+    urls = [r["url"] for r in out]
+    # No deepsearchqa-host URLs leaked through.
+    assert all("deepsearchqa" not in u.lower() for u in urls)
+    # Still got `k` visible results because the provider over-requested.
+    assert urls == [
+        "https://en.wikipedia.org/wiki/Foo",
+        "https://en.wikipedia.org/wiki/Bar",
+        "https://blog.example.com/post",
+    ]
+    # Over-request: limit asked of the upstream API was > k.
+    assert provider._client.last_limit is not None
+    assert provider._client.last_limit > 3
+
+
+def test_fetch_does_not_reject_deepsearchqa_urls():
+    """The fetch-time blocklist was removed — fetch is now a clean,
+    content-only path. Filtering happens at search time, so the agent
+    can't construct a `deepsearchqa` URL through normal flow. Direct
+    fetch on such a URL just succeeds (or fails on real fetcher errors,
+    same as any other URL)."""
+    fetcher = _MemoryFetcher({"https://deepsearchqa.example.test/page": "body"})
+    ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider(), fetcher=fetcher)
+    result = ps.execute(
+        "fetch", [Entity(value="https://deepsearchqa.example.test/page")]
+    )
+    assert result.success
+    assert "body" in result.value.value
+
+
 def test_fetch_does_not_reject_url_with_pdf_in_query_only():
     """Mirror image of the above: a non-`.pdf` path that mentions `.pdf`
     in the query MUST NOT trigger the rejection."""
-    fetcher = _MemoryFetcher({"https://example.test/page": "html body"})
+    fetcher = _MemoryFetcher(
+        {"https://example.test/page?source=foo.pdf": "html body"}
+    )
     ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider(), fetcher=fetcher)
     result = ps.execute(
         "fetch", [Entity(value="https://example.test/page?source=foo.pdf")]
@@ -389,26 +701,24 @@ def test_fetch_preserves_web_search_lineage():
     )
 
 
-def test_fetch_primitive_empty_body_returns_warning_not_error():
-    """Empty body is a recoverable signal: bind a value with the error in
-    the FETCHED CONTENT field and surface a warning. Downstream
-    statements in the same batch can keep running."""
+def test_fetch_primitive_empty_body_is_a_hard_error():
+    """Empty body is a HARD ERROR — fetch returns success=False instead
+    of binding a placeholder value. Downstream statements that depend
+    on the bound page won't even attempt extraction."""
     fetcher = _MemoryFetcher({"https://a.test": ""})
     ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider(), fetcher=fetcher)
     result = ps.execute("fetch", [Entity(value="https://a.test")])
-    assert result.success
-    assert result.warning is not None
-    assert "empty body" in result.warning
-    text = result.value.value
-    assert "URL: https://a.test" in text
-    assert "FETCHED CONTENT:" in text
-    assert "ERROR: empty body" in text
+    assert not result.success
+    assert result.error is not None
+    assert "empty body" in result.error
+    assert "https://a.test" in result.error
 
 
-def test_fetch_primitive_fetcher_error_returns_warning_not_failure():
+def test_fetch_primitive_fetcher_error_is_a_hard_error():
     """When the underlying fetcher raises (e.g. firecrawl 'site not
-    supported'), `fetch` returns a successful warning result so
-    batched downstream statements still run."""
+    supported'), `fetch` surfaces a hard failure so the LLM picks a
+    different URL — there's no point trying to sem_extract from an
+    error placeholder."""
 
     class _ExplodingFetcher:
         def fetch(self, url: str, max_chars: int = 999_999) -> str:
@@ -421,13 +731,10 @@ def test_fetch_primitive_fetcher_error_returns_warning_not_failure():
         llm=_llm(), search=MockSearchProvider(), fetcher=_ExplodingFetcher()
     )
     result = ps.execute("fetch", [Entity(value="https://tiktok.com/x")])
-    assert result.success
-    assert result.warning is not None
-    assert "Website Not Supported" in result.warning
-    text = result.value.value
-    assert "URL: https://tiktok.com/x" in text
-    assert "FETCHED CONTENT:" in text
-    assert "ERROR: firecrawl fetch failed" in text
+    assert not result.success
+    assert result.error is not None
+    assert "Website Not Supported" in result.error
+    assert "https://tiktok.com/x" in result.error
 
 
 def test_fetch_argument_shape_errors_remain_hard_failures():
@@ -488,36 +795,21 @@ def test_web_search_respects_k_arg():
     assert len(result.value) == 3
 
 
-def test_web_search_rejects_inline_site_operator():
-    """Domain restriction is disabled in both forms — a `site:` (or
-    `-site:`) operator inlined in the query should be rejected with a
-    clear error so the LLM rewrites it as a plain keyword search."""
-    ps = PrimitiveSet(llm=_llm(), search=MockSearchProvider())
-    cases = [
-        'site:lawrenceks.org "MLK Park" IVNA',
-        'foo -site:tiktok.com bar',
-        'SITE:wikipedia.org dolphins',  # case-insensitive
-    ]
-    for query in cases:
-        try:
-            ps.execute("web_search", [Entity(value=query)])
-        except PrimitiveError as e:
-            assert "domain restriction is disabled" in str(e)
-            continue
-        raise AssertionError(f"expected PrimitiveError for query {query!r}")
+def test_web_search_passes_inline_site_operator_through():
+    """`site:` / `-site:` operators are forwarded to the search provider
+    verbatim — the primitive does not strip or reject them."""
+    captured: dict[str, str] = {}
 
+    class _S(MockSearchProvider):
+        def search(self, query: str, k: int = 8):
+            captured["query"] = query
+            return [{"title": "t", "url": "https://x", "snippet": "s"}]
 
-def test_web_search_allows_words_containing_site():
-    """Lookbehind in the rejection regex should let through tokens like
-    `website:` or `prerequisite:` — only stand-alone `site:` is banned."""
-    ps = PrimitiveSet(
-        llm=_llm(),
-        search=MockSearchProvider(
-            fixtures={"website:redesign": [{"title": "t", "url": "https://x", "snippet": "s"}]}
-        ),
-    )
-    result = ps.execute("web_search", [Entity(value="website:redesign")])
+    ps = PrimitiveSet(llm=_llm(), search=_S())
+    query = 'site:lawrenceks.org "MLK Park" IVNA'
+    result = ps.execute("web_search", [Entity(value=query)])
     assert result.success
+    assert captured["query"] == query
 
 
 def test_web_search_rejects_domain_filter_args():
@@ -564,18 +856,6 @@ def test_sem_filter_zero_kept_is_failure():
     assert "kept 0/2" in result.error
 
 
-def test_sem_summarize_empty_summary_is_failure():
-    text = Entity(value="some text", sources=[Source.from_url("https://a", "x")])
-    ps = PrimitiveSet(
-        llm=_llm(gen_fn=lambda p: ""),
-        search=MockSearchProvider(),
-    )
-    result = ps.execute("sem_summarize", [text])
-    assert not result.success
-    assert result.error is not None
-    assert "sem_summarize" in result.error
-
-
 def _first_url(text: str) -> str:
     """Pull the URL out of the URL/QUERY/SNIPPET block produced by
     web_search, for assertion convenience."""
@@ -585,48 +865,210 @@ def _first_url(text: str) -> str:
     return ""
 
 
-def test_sem_extract_scalar_binds_to_entity():
-    src = Source.from_url("https://p.test", "snippet")
-    text_entity = Entity(value="page body", sources=[src])
+def test_sem_extract_scalar_binds_to_entity_with_excerpt_passage():
+    """sem_extract now returns `{answer, excerpt}` JSON. The excerpt
+    must be verbatim in the input text; on success the bound Entity's
+    source carries the excerpt as its passage (replacing the broader
+    cropped body)."""
+    src = Source.from_url("https://p.test", "page body about Andrew Jackson Jihad")
+    text_entity = Entity(
+        value="The band Andrew Jackson Jihad won the award.", sources=[src]
+    )
     ps = PrimitiveSet(
-        llm=_llm(ask_fn=lambda q, d: "Andrew Jackson Jihad"),
+        llm=_llm(
+            ask_fn=lambda q, d: json.dumps(
+                {
+                    "answer": "Andrew Jackson Jihad",
+                    "excerpt": "The band Andrew Jackson Jihad won the award.",
+                }
+            )
+        ),
         search=MockSearchProvider(),
     )
     result = ps.execute("sem_extract", [Entity(value="Who?"), text_entity])
     assert result.success
     assert isinstance(result.value, Entity)
     assert result.value.value == "Andrew Jackson Jihad"
+    # The source.passage on the result carries the excerpt verbatim,
+    # NOT the original cropped page body.
+    assert (
+        result.value.sources[0].passage
+        == "The band Andrew Jackson Jihad won the award."
+    )
 
 
-def test_sem_extract_json_list_answer_binds_to_list():
-    src = Source.from_url("https://p.test", "snippet")
-    text_entity = Entity(value="document text", sources=[src])
+def test_sem_extract_json_list_answer_binds_to_list_with_per_item_excerpts():
+    src1 = Source.from_url("https://a.test", "")
+    src2 = Source.from_url("https://b.test", "")
+    text = (
+        "--- SOURCE 1 ---\n"
+        "Song A is a track from the album.\n"
+        "\n"
+        "--- SOURCE 2 ---\n"
+        "Song B is also on it."
+    )
+    text_entity = Entity(value=text, sources=[src1, src2])
     ps = PrimitiveSet(
-        llm=_llm(ask_fn=lambda q, d: '["Song A", "Song B"]'),
+        llm=_llm(
+            ask_fn=lambda q, d: json.dumps(
+                [
+                    {
+                        "answer": "Song A",
+                        "excerpt": "Song A is a track from the album.",
+                    },
+                    {
+                        "answer": "Song B",
+                        "excerpt": "Song B is also on it.",
+                    },
+                ]
+            )
+        ),
         search=MockSearchProvider(),
     )
     result = ps.execute("sem_extract", [Entity(value="two songs?"), text_entity])
     assert result.success
     assert isinstance(result.value, list)
     assert [e.value for e in result.value] == ["Song A", "Song B"]
-    # Both items inherit the text_entity's sources
-    for e in result.value:
-        assert e.sources[0].url == "https://p.test"
+    # Each item is anchored to the SPECIFIC source whose segment held
+    # its excerpt, not all the input sources.
+    assert result.value[0].sources[0].url == "https://a.test"
+    assert result.value[1].sources[0].url == "https://b.test"
+    assert result.value[0].sources[0].passage == "Song A is a track from the album."
+    assert result.value[1].sources[0].passage == "Song B is also on it."
 
 
-def test_sem_extract_malformed_list_falls_back_to_scalar():
-    # bind_auto is lenient: if the LLM returns something that LOOKS like a list
-    # but isn't valid JSON, we keep it as a scalar value instead of erroring.
-    src = Source.from_url("https://p.test", "s")
-    text_entity = Entity(value="doc", sources=[src])
+def test_sem_extract_fabricated_excerpt_fails_with_clear_redirect():
+    """If the model's `excerpt` isn't a substring of the input text
+    (after whitespace normalization + edit-distance tolerance), the
+    call hard-fails so the LLM can rephrase or pick a different source."""
+    src = Source.from_url("https://p.test", "")
+    text_entity = Entity(
+        value="The band Andrew Jackson Jihad won the award.", sources=[src]
+    )
+    ps = PrimitiveSet(
+        llm=_llm(
+            ask_fn=lambda q, d: json.dumps(
+                {
+                    "answer": "Mike Pace",
+                    "excerpt": "Mike Pace was the drummer of the band.",
+                }
+            )
+        ),
+        search=MockSearchProvider(),
+    )
+    result = ps.execute("sem_extract", [Entity(value="drummer?"), text_entity])
+    assert not result.success
+    assert "verbatim" in (result.error or "")
+
+
+def test_sem_extract_accepts_excerpts_spliced_with_ellipsis():
+    """The matcher aggregates over every contiguous matching block —
+    so an excerpt that splices two real source spans together with
+    `...` (or any other dropped material) between them passes without
+    a special case for ellipsis. Each span counts toward coverage."""
+    source = (
+        "Roar (musician) is an American drummer. "
+        "Born in Phoenix, Roar started playing locally before he gained "
+        "national attention with his second album. "
+        "During 2016, Evans joined band Andrew Jackson Jihad, which later "
+        "rebranded to AJJ, as their drummer.[8] He toured with them "
+        "extensively and contributed to their next two studio albums. "
+        "Evans left AJJ during 2021. He has since returned to solo work."
+    )
+    src = Source.from_url("https://en.wikipedia.org/wiki/Roar_(musician)", "")
+    text_entity = Entity(value=source, sources=[src])
+    spliced_excerpt = (
+        "During 2016, Evans joined band Andrew Jackson Jihad, which later "
+        "rebranded to AJJ, as their drummer.[8] ... Evans left AJJ during 2021."
+    )
+    ps = PrimitiveSet(
+        llm=_llm(
+            ask_fn=lambda q, d: json.dumps(
+                {"answer": "Owen Evans", "excerpt": spliced_excerpt}
+            )
+        ),
+        search=MockSearchProvider(),
+    )
+    result = ps.execute("sem_extract", [Entity(value="who?"), text_entity])
+    assert result.success
+    assert isinstance(result.value, Entity)
+    assert result.value.value == "Owen Evans"
+
+
+def test_sem_extract_rejects_paraphrase_with_no_long_verbatim_span():
+    """A reworded answer with no contiguous quoted span fails — the
+    matching-block coverage falls below threshold even though the
+    wording is semantically close."""
+    source = (
+        "The percussion duties in Andrew Jackson Jihad fell to Owen Evans "
+        "during the 2016 through 2021 period."
+    )
+    src = Source.from_url("https://p.test", "")
+    text_entity = Entity(value=source, sources=[src])
+    ps = PrimitiveSet(
+        llm=_llm(
+            ask_fn=lambda q, d: json.dumps(
+                {
+                    "answer": "Owen Evans",
+                    # Same FACT but rephrased — no long verbatim span.
+                    "excerpt": "Owen Evans was the drummer for AJJ from 2016 to 2021",
+                }
+            )
+        ),
+        search=MockSearchProvider(),
+    )
+    result = ps.execute("sem_extract", [Entity(value="who?"), text_entity])
+    assert not result.success
+    assert "verbatim" in (result.error or "")
+
+
+def test_sem_extract_excerpt_match_ignores_punctuation():
+    """The verbatim check normalizes punctuation away — smart quotes,
+    em-dashes, missing commas, etc., don't break a real quote. Same
+    wording in different punctuation = match."""
+    src = Source.from_url("https://p.test", "")
+    text_entity = Entity(
+        value=(
+            "Owen Evans, drums and percussion (2016\u20142021), AJJ."
+        ),
+        sources=[src],
+    )
+    ps = PrimitiveSet(
+        llm=_llm(
+            ask_fn=lambda q, d: json.dumps(
+                {
+                    "answer": "Owen Evans",
+                    # Same words, no commas, no parens, hyphen instead of em-dash.
+                    "excerpt": "Owen Evans drums and percussion 2016-2021 AJJ",
+                }
+            )
+        ),
+        search=MockSearchProvider(),
+    )
+    result = ps.execute("sem_extract", [Entity(value="who?"), text_entity])
+    assert result.success
+    assert isinstance(result.value, Entity)
+    assert result.value.value == "Owen Evans"
+    # Excerpt is stored on the source verbatim (we don't rewrite it on
+    # the way out — only the matching ignores punctuation).
+    assert (
+        result.value.sources[0].passage
+        == "Owen Evans drums and percussion 2016-2021 AJJ"
+    )
+
+
+def test_sem_extract_malformed_json_response_fails_clearly():
+    """The new contract demands JSON. An unparseable response surfaces
+    a clear error (no implicit fall-back to scalar / list)."""
+    src = Source.from_url("https://p.test", "")
+    text_entity = Entity(value="document text", sources=[src])
     ps = PrimitiveSet(
         llm=_llm(ask_fn=lambda q, d: '["unclosed'),
         search=MockSearchProvider(),
     )
     result = ps.execute("sem_extract", [Entity(value="q?"), text_entity])
-    assert result.success
-    assert isinstance(result.value, Entity)
-    assert result.value.value == '["unclosed'
+    assert not result.success
+    assert "JSON" in (result.error or "")
 
 
 def test_clean_html_uses_trafilatura_when_available(monkeypatch):
@@ -716,7 +1158,12 @@ def test_sem_extract_treats_second_arg_as_pure_text():
     def ask(q: str, docs: list[str]) -> str:
         del q
         seen_docs.append(list(docs))
-        return "Andrew Jackson Jihad"
+        return json.dumps(
+            {
+                "answer": "Andrew Jackson Jihad",
+                "excerpt": "Andrew Jackson Jihad",
+            }
+        )
 
     src = Source.from_url("https://pnt.test/page", "snippet about AJJ")
     text_entity = Entity(
@@ -737,7 +1184,12 @@ def test_sem_extract_does_not_fetch_urls():
     def ask(q: str, docs: list[str]) -> str:
         del q
         seen_docs.append(list(docs))
-        return "some answer"
+        return json.dumps(
+            {
+                "answer": "https://pnt.test/page",
+                "excerpt": "https://pnt.test/page",
+            }
+        )
 
     src = Source.from_url("https://pnt.test/page", "snippet")
     url_entity = Entity(value="https://pnt.test/page", sources=[src])
@@ -760,7 +1212,11 @@ def test_sem_extract_unknown_fails_with_concise_message():
     src = Source.from_url("https://x.test", "s")
     text_entity = Entity(value="some irrelevant content here", sources=[src])
     ps = PrimitiveSet(
-        llm=_llm(ask_fn=lambda q, d: "UNKNOWN"),
+        llm=_llm(
+            ask_fn=lambda q, d: json.dumps(
+                {"answer": "UNKNOWN", "excerpt": ""}
+            )
+        ),
         search=MockSearchProvider(),
     )
     result = ps.execute("sem_extract", [Entity(value="Q?"), text_entity])
@@ -795,5 +1251,7 @@ def test_sem_filter_via_helper_keeps_matching_items():
 def test_exec_sandbox_has_no_sandbox_helpers():
     from ds.agents.dsql.primitives import SubprocessSandbox
     sandbox = SubprocessSandbox()
-    output = sandbox.run_python("print('fetch' in globals())", timeout=5)
-    assert "False" in output
+    stdout, _stderr = sandbox.run_python(
+        "print('fetch' in globals())", timeout=5
+    )
+    assert "False" in stdout

@@ -7,7 +7,7 @@ from typing import Iterator
 from .ast_nodes import (
     AliasLine,
     Arg,
-    Assert,
+    AssertLine,
     ForLine,
     Line,
     PrimitiveLine,
@@ -22,6 +22,61 @@ class ParseError(Exception):
 
 
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+# Python string-prefix letters (raw, bytes, formatted, unicode). The
+# parser detects these followed by a quote so the redirect error can
+# name the exact shape — `r'...'`, `f"..."`, `rb"..."`, etc.
+_PY_STRING_PREFIXES = {"r", "b", "f", "u"}
+
+
+def _detect_python_string_literal(text: str, pos: int) -> str | None:
+    """Return a short label describing a Python-shaped string literal
+    at `text[pos:]`, or None when the next token is something else.
+
+    Catches:
+      - bare triple-SINGLE-quotes (`'''...'''`) — DSQL uses double quotes.
+      - single-letter Python prefixes (`r`, `b`, `f`, `u`) followed by
+        a double or single quote (and triple variants).
+      - two-letter combos (`rb`, `br`, `fr`, `rf`) followed by a quote.
+
+    Bare `\"\"\"...\"\"\"` is NOT flagged: DSQL natively supports
+    triple-double-quoted strings (handy when the content has embedded
+    `\"` characters, e.g. nested phrases inside a `web_search` query).
+
+    Used by `_parse_arg` to surface a clear redirect error before the
+    identifier path catches the prefix as a name.
+    """
+
+    def _quote_at(p: int) -> str | None:
+        if text.startswith("'''", p) or text.startswith('"""', p):
+            return "triple-quoted"
+        if p < len(text) and text[p] in ("'", '"'):
+            return "single- or double-quoted"
+        return None
+
+    # Bare triple-SINGLE-quotes — Python-only form.
+    if text.startswith("'''", pos):
+        return "triple-single-quoted Python string (`'''...'''`)"
+    # Two-letter prefix + quote.
+    if (
+        pos + 2 < len(text)
+        and text[pos].lower() in _PY_STRING_PREFIXES
+        and text[pos + 1].lower() in _PY_STRING_PREFIXES
+        and text[pos].lower() != text[pos + 1].lower()
+    ):
+        kind = _quote_at(pos + 2)
+        if kind is not None:
+            return f"Python {text[pos:pos+2]!r}-prefixed {kind} string"
+    # Single-letter prefix + quote.
+    if (
+        pos + 1 < len(text)
+        and text[pos].lower() in _PY_STRING_PREFIXES
+    ):
+        kind = _quote_at(pos + 1)
+        if kind is not None:
+            return f"Python {text[pos]!r}-prefixed {kind} string"
+    return None
 
 
 _STRING_ESCAPES: dict[str, str] = {
@@ -84,6 +139,21 @@ class _Cursor:
     def read_string(self) -> str:
         if self.peek() != '"':
             raise ParseError(f"expected string at position {self.pos}")
+        # Triple-double-quoted DSQL strings: `"""..."""`. Greedy — the
+        # first `"""` after the opener closes. Embedded `"` and `""`
+        # pass through as content, which is the whole point of this
+        # form (e.g. `web_search("""find "term A" in "term B" """)`
+        # without escaping every quote). No escape processing —
+        # backslashes are literal.
+        if self.text.startswith('"""', self.pos):
+            self.pos += 3
+            start = self.pos
+            close = self.text.find('"""', self.pos)
+            if close == -1:
+                raise ParseError("unterminated triple-quoted string")
+            value = self.text[start:close]
+            self.pos = close + 3
+            return value
         self.pos += 1
         out: list[str] = []
         while not self.eof():
@@ -164,13 +234,18 @@ class Parser:
             code_part, comment_on_line = _split_inline_comment(piece)
             stripped_piece = code_part.strip()
             if stripped_piece.startswith("@assert"):
-                if not buffer:
-                    raise ParseError(f"@assert without preceding line at {i + 1}")
-                buffer.append(stripped_piece)
-                if comment_on_line:
-                    trailing_comment = comment_on_line
-                i += consumed
-                continue
+                # The trailing-suffix `@assert(...)` form was removed.
+                # Asserts are now standalone `assert(...)` statements.
+                # The redirect below makes the LLM pivot quickly when
+                # it falls back to the old syntax from training memory.
+                raise ParseError(
+                    f"line {i + 1}: `@assert(...)` suffix syntax has been "
+                    f"removed. Use a standalone `assert(<predicate>)` line "
+                    f"instead — e.g. `assert(len(urls) == 5)` on its own "
+                    f"line. A failed standalone assert records the failure "
+                    f"but leaves the previously-bound variable available "
+                    f"for the next turn to use differently."
+                )
             if buffer:
                 yield first_line, " ".join(buffer), trailing_comment
                 buffer = []
@@ -232,28 +307,58 @@ class Parser:
     ) -> Line:
         cursor = _Cursor(text=text)
         cursor.skip_ws()
-        if cursor.text.startswith("return", cursor.pos):
+        if self._peek_keyword(cursor, "return"):
             cursor.advance(len("return"))
             cursor.skip_ws()
+            # Bare `return` (no variable) — forfeit the scope. The
+            # interpreter hands the parent an empty/forfeited trace so the
+            # parent treats this sub as failed rather than receiving a
+            # fabricated answer.
+            if cursor.eof():
+                return ReturnLine(
+                    variable="", line_number=line_num, comment=trailing_comment
+                )
             try:
                 var = cursor.read_ident()
             except ParseError as e:
                 raise ParseError(
                     f"`return` at line {line_num} expects a single bound "
-                    f"variable name (e.g. `return ans`), not a literal value "
-                    f"or an expression. Got {text.strip()!r}"
+                    f"variable name (e.g. `return ans`), or bare `return` "
+                    f"(no argument) to forfeit. Got {text.strip()!r}"
                 ) from e
             cursor.skip_ws()
             if not cursor.eof():
                 raise ParseError(
                     f"`return` at line {line_num} expects ONLY a single "
-                    f"variable name (e.g. `return ans`). Trailing content "
-                    f"after the name is not allowed (got {text.strip()!r}). "
-                    f"If the value lives across two words, bind it to a "
-                    f"variable first via a primitive, then `return <var>`."
+                    f"variable name (e.g. `return ans`) or bare `return` to "
+                    f"forfeit. Trailing content after the name is not allowed "
+                    f"(got {text.strip()!r}). If the value lives across two "
+                    f"words, bind it to a variable first via a primitive, "
+                    f"then `return <var>`."
                 )
             return ReturnLine(
                 variable=var, line_number=line_num, comment=trailing_comment
+            )
+        if self._peek_keyword(cursor, "assert", allow_paren=True):
+            cursor.advance(len("assert"))
+            cursor.skip_ws()
+            cursor.expect("(")
+            expression = self._read_balanced_expression(cursor)
+            cursor.expect(")")
+            cursor.skip_ws()
+            if not cursor.eof():
+                raise ParseError(
+                    f"`assert(...)` at line {line_num} expects ONLY the "
+                    f"predicate inside the parens (no trailing content). "
+                    f"Got {text.strip()!r}."
+                )
+            kind = "semantic" if expression.lstrip().startswith('"') else "deterministic"
+            value = self._unquote(expression) if kind == "semantic" else expression.strip()
+            return AssertLine(
+                expression=value,
+                kind=kind,
+                line_number=line_num,
+                comment=trailing_comment,
             )
         is_static = False
         if self._peek_keyword(cursor, "static"):
@@ -267,19 +372,28 @@ class Parser:
                 _statement_start_error(text, line_num)
             ) from e
         cursor.skip_ws()
-        is_list_typed = False
+        # `var[] = ...` LHS marker syntax has been removed. The runtime
+        # tracks list-vs-scalar implicitly from the actual bound value.
+        # Catch a stale `var[]` here with a redirect so the LLM rewrites.
         if cursor.peek() == "[":
-            cursor.advance(1)
-            cursor.skip_ws()
-            if cursor.peek() != "]":
-                raise ParseError(
-                    f"line {line_num}: list-typed declaration uses bare "
-                    f"`[]` (e.g. `years[] = sem_extract(...)`); no integer "
-                    f"or expression goes inside the brackets on the LHS."
-                )
-            cursor.advance(1)
-            cursor.skip_ws()
-            is_list_typed = True
+            raise ParseError(
+                f"line {line_num}: `{var}[]` LHS syntax has been removed. "
+                f"Drop the `[]` — write `{var} = <call>`. The runtime tracks "
+                f"list-vs-scalar implicitly from the value."
+            )
+        # Detect bare-call shapes like `web_search("q")` or `fetch(url)`
+        # — the LLM forgot the `var = ` binding. DSQL requires every
+        # call to bind a variable. Surface this with a clear redirect
+        # before the cursor.expect("=") fires its generic "expected '='"
+        # error, which doesn't tell the LLM what's actually wrong.
+        if cursor.peek() == "(":
+            raise ParseError(
+                f"line {line_num}: missing variable binding — `{var}(...)` "
+                f"is a bare call with no LHS. DSQL requires every call to "
+                f"bind a variable: write `result = {var}(...)`. Even "
+                f"one-shot scouting calls (e.g. `web_search`) need a "
+                f"binding so the result lands in CURRENT VARIABLES."
+            )
         cursor.expect("=")
         cursor.skip_ws()
         if cursor.peek() == '"':
@@ -301,13 +415,17 @@ class Parser:
         elif self._peek_keyword(cursor, "sub", allow_quote=True):
             cursor.advance(3)
             cursor.skip_ws()
-            goals = self._parse_sub_goals(cursor)
-            asserts = self._parse_asserts(cursor)
+            goal = self._parse_sub_goal(cursor, var, line_num)
             line = SubLine(
                 variable=var,
-                goals=goals,
-                asserts=asserts,
+                goal=goal,
                 line_number=line_num,
+            )
+        elif cursor.peek() == "[":
+            raise ParseError(
+                f"line {line_num}: array literal `[a, b, ...]` syntax has been "
+                f"removed. Use the `list(...)` primitive instead: "
+                f"`{var} = list(a, b, c)`."
             )
         else:
             ident = cursor.read_ident()
@@ -316,12 +434,10 @@ class Parser:
                 cursor.advance(1)
                 args = self._parse_args(cursor)
                 cursor.expect(")")
-                asserts = self._parse_asserts(cursor)
                 line = PrimitiveLine(
                     variable=var,
                     function_name=ident,
                     args=args,
-                    asserts=asserts,
                     line_number=line_num,
                 )
             elif cursor.peek() == "[":
@@ -330,23 +446,35 @@ class Parser:
                 idx = cursor.read_int()
                 cursor.skip_ws()
                 cursor.expect("]")
-                asserts = self._parse_asserts(cursor)
                 line = AliasLine(
                     variable=var,
                     source_name=ident,
                     source_index=idx,
-                    asserts=asserts,
                     line_number=line_num,
                 )
             else:
-                asserts = self._parse_asserts(cursor)
                 line = AliasLine(
                     variable=var,
                     source_name=ident,
                     source_index=None,
-                    asserts=asserts,
                     line_number=line_num,
                 )
+        cursor.skip_ws()
+        if not cursor.eof():
+            leftover = cursor.text[cursor.pos :].strip()
+            if leftover.startswith("@assert"):
+                raise ParseError(
+                    f"line {line_num}: `@assert(...)` suffix syntax has been "
+                    f"removed. Use a standalone `assert(<predicate>)` line "
+                    f"instead — e.g. emit `assert(len(urls) == 5)` on its "
+                    f"own line. A failed standalone assert records the "
+                    f"failure but leaves the previously-bound variable "
+                    f"available for the next turn to use differently."
+                )
+            raise ParseError(
+                f"line {line_num}: trailing content after the statement: "
+                f"{leftover!r}. Each DSQL statement is one logical line."
+            )
         if is_static:
             if not trailing_comment:
                 raise ParseError(
@@ -357,90 +485,106 @@ class Parser:
             line.comment = trailing_comment
         elif trailing_comment:
             line.comment = trailing_comment
-        line.is_list_typed = is_list_typed
         return line
 
     @staticmethod
-    def _peek_keyword(cursor: _Cursor, word: str, allow_quote: bool = False) -> bool:
+    def _peek_keyword(
+        cursor: _Cursor,
+        word: str,
+        allow_quote: bool = False,
+        allow_paren: bool = False,
+    ) -> bool:
         if not cursor.text.startswith(word, cursor.pos):
             return False
         follow = cursor.text[cursor.pos + len(word) : cursor.pos + len(word) + 1]
-        if follow in (" ", "\t"):
+        # Word boundary required: any whitespace counts (logical lines
+        # may glue raw lines with `\n`). Without this check, identifiers
+        # that START with a keyword (`returning_...`, `static_pool_...`,
+        # `sub_results`) would be misparsed as keywords. End-of-text
+        # also counts so a bare `return` (forfeit) is recognized.
+        if follow == "" or follow in (" ", "\t", "\n", "\r"):
             return True
         if allow_quote and follow == '"':
             return True
+        if allow_paren and follow == "(":
+            return True
         return False
 
-    def _parse_sub_goals(self, cursor: _Cursor) -> list[str]:
-        """Read one or more comma-separated goal strings after `sub`.
+    def _parse_sub_goal(self, cursor: _Cursor, var: str, line_num: int) -> str:
+        """Read the single goal string after `sub`.
 
-        Single-goal: `sub "find X"`
-        Diversified: `sub "find X via A", "find X via B", "find X via C"`
+        Multi-goal `sub` (the old diversified form `sub "a", "b"`) is
+        rejected at parse time — diversification is now an explicit
+        pattern: emit several single-goal `sub`s, then `merge(...)` their
+        results when you're ready.
         """
-        goals: list[str] = [cursor.read_string()]
-        while True:
-            cursor.skip_ws()
-            if cursor.peek() != ",":
-                break
+        goal = cursor.read_string()
+        cursor.skip_ws()
+        if cursor.peek() == "," and cursor.text[cursor.pos + 1 : cursor.pos + 2].strip() in ('"', ""):
+            # A trailing `"` after the comma is the legacy diversified
+            # form. We catch it here with a clear redirect instead of
+            # silently dropping branches.
             saved = cursor.pos
             cursor.advance(1)
             cursor.skip_ws()
-            if cursor.peek() != '"':
-                cursor.pos = saved
-                break
-            goals.append(cursor.read_string())
-        return goals
+            if cursor.peek() == '"':
+                raise ParseError(
+                    f"line {line_num}: multi-goal `sub` is no longer "
+                    f"supported. Emit each path as its own single-goal "
+                    f"`sub`, then merge: `r1 = sub \"...\"`, `r2 = sub "
+                    f"\"...\"`, `{var} = merge(r1, r2)`."
+                )
+            cursor.pos = saved
+        return goal
 
-    def _parse_for(self, cursor: _Cursor, var: str, line_num: int) -> ForLine:
-        cursor.advance(3)
+    def _parse_list_call_args(self, cursor: _Cursor) -> list[Arg]:
+        """Parse the args of an inline `list(...)` arg. Same shape rules
+        as a top-level `xs = list(...)` call: only `ref` / `index`
+        elements are accepted; literals (`"foo"`, `42`) and nested
+        `list(...)` are rejected so each element carries provenance into
+        the surrounding primitive's input edges.
+        """
+        args: list[Arg] = []
         cursor.skip_ws()
-        item_name = cursor.read_ident()
-        cursor.skip_ws()
-        if not self._peek_keyword(cursor, "in"):
-            raise ParseError(
-                f"expected 'in' after 'for {item_name}' at line {line_num}"
-            )
-        cursor.advance(2)
-        cursor.skip_ws()
-        list_name = cursor.read_ident()
-        cursor.skip_ws()
-        cursor.expect(":")
-        cursor.skip_ws()
-        body = self._parse_call(cursor, line_num)
-        asserts = self._parse_asserts(cursor)
-        return ForLine(
-            variable=var,
-            item_name=item_name,
-            list_name=list_name,
-            body=body,
-            asserts=asserts,
-            line_number=line_num,
-        )
-
-    def _parse_call(self, cursor: _Cursor, line_num: int) -> "SubLine | PrimitiveLine":
-        cursor.skip_ws()
-        if self._peek_keyword(cursor, "sub", allow_quote=True):
-            cursor.advance(3)
+        if cursor.peek() == ")":
+            return args
+        while True:
             cursor.skip_ws()
-            instruction = cursor.read_string()
-            return SubLine(
-                variable="_for_body",
-                goals=[instruction],
-                asserts=[],
-                line_number=line_num,
-            )
-        fn = cursor.read_ident()
-        cursor.skip_ws()
-        cursor.expect("(")
-        args = self._parse_args(cursor)
-        cursor.expect(")")
-        return PrimitiveLine(
-            variable="_for_body",
-            function_name=fn,
-            args=args,
-            asserts=[],
-            line_number=line_num,
-        )
+            if cursor.peek() == '"':
+                raise ParseError(
+                    f"position {cursor.pos}: inline `list(...)` rejects "
+                    f"string literals — every element must be a bound "
+                    f"variable name (`a`) or an indexed list ref (`xs[0]`)."
+                )
+            if self._peek_int(cursor):
+                raise ParseError(
+                    f"position {cursor.pos}: inline `list(...)` rejects "
+                    f"numeric literals — every element must be a bound "
+                    f"variable."
+                )
+            ident = cursor.read_ident()
+            cursor.skip_ws()
+            if cursor.peek() == "(":
+                raise ParseError(
+                    f"position {cursor.pos}: nested calls inside an "
+                    f"inline `list(...)` are not allowed — bind the "
+                    f"intermediate value first."
+                )
+            if cursor.peek() == "[":
+                cursor.advance(1)
+                cursor.skip_ws()
+                idx = cursor.read_int()
+                cursor.skip_ws()
+                cursor.expect("]")
+                args.append(Arg(kind="index", value=ident, index=idx))
+            else:
+                args.append(Arg(kind="ref", value=ident))
+            cursor.skip_ws()
+            if cursor.peek() == ",":
+                cursor.advance(1)
+                continue
+            break
+        return args
 
     def _parse_args(self, cursor: _Cursor) -> list[Arg]:
         args: list[Arg] = []
@@ -451,13 +595,146 @@ class Parser:
             cursor.skip_ws()
             args.append(self._parse_arg(cursor))
             cursor.skip_ws()
-            if cursor.peek() == ",":
+            ch = cursor.peek()
+            if ch == ",":
                 cursor.advance(1)
                 continue
+            if ch == ")":
+                break
+            # Anything else after a successfully-parsed arg means the
+            # LLM emitted prose without quotes — e.g.
+            # `web_search(There is a MMORPG game...)`. The first word
+            # parses as a `ref`, then we see another word-character.
+            # A clear redirect saves the LLM a turn.
+            if ch.isalpha() or ch == "_":
+                snippet = cursor.text[cursor.pos : cursor.pos + 60].strip()
+                raise ParseError(
+                    f"unquoted prose in arg list at position {cursor.pos} "
+                    f"(...{snippet!r}...): string arguments MUST be in "
+                    f"double quotes — e.g. `web_search(\"my full query "
+                    f"text\")`. The first arg of a primitive is parsed "
+                    f"as a bare identifier (variable reference) when not "
+                    f"quoted, and trailing words after the identifier "
+                    f"are a syntax error."
+                )
             break
         return args
 
+    def _parse_for(self, cursor: _Cursor, var: str, line_num: int) -> ForLine:
+        """`var = for x in xs: <call>`. Body is a single sub or
+        primitive call. The loop variable `x` is bound in the scope's
+        symbol table for each iteration; the body's bound result is
+        collected into the per-iteration output (one item per
+        successful iteration).
+        """
+        cursor.advance(3)  # consume "for"
+        cursor.skip_ws()
+        try:
+            item_name = cursor.read_ident()
+        except ParseError as e:
+            raise ParseError(
+                f"line {line_num}: `for` expects an identifier (the "
+                f"loop variable). Form: `var = for x in xs: <call>`."
+            ) from e
+        cursor.skip_ws()
+        if not self._peek_keyword(cursor, "in"):
+            raise ParseError(
+                f"line {line_num}: expected 'in' after `for {item_name}`. "
+                f"Form: `var = for {item_name} in <list_var>: <call>`."
+            )
+        cursor.advance(2)  # consume "in"
+        cursor.skip_ws()
+        try:
+            list_name = cursor.read_ident()
+        except ParseError as e:
+            raise ParseError(
+                f"line {line_num}: `for {item_name} in <name>` — the "
+                f"name after `in` must be a bound list-typed variable."
+            ) from e
+        cursor.skip_ws()
+        cursor.expect(":")
+        cursor.skip_ws()
+        body = self._parse_for_body(cursor, line_num)
+        return ForLine(
+            variable=var,
+            item_name=item_name,
+            list_name=list_name,
+            body=body,
+            line_number=line_num,
+        )
+
+    def _parse_for_body(
+        self, cursor: _Cursor, line_num: int
+    ) -> "SubLine | PrimitiveLine":
+        """Body of a for-loop: a single `sub "..."` or primitive call.
+        The bound `variable` is the sentinel `_for_body` — the
+        interpreter never writes it to the symbol table; per-iteration
+        results flow through the for-line's own `variable`."""
+        cursor.skip_ws()
+        if self._peek_keyword(cursor, "sub", allow_quote=True):
+            cursor.advance(3)
+            cursor.skip_ws()
+            goal = cursor.read_string()
+            return SubLine(
+                variable="_for_body", goal=goal, line_number=line_num
+            )
+        try:
+            ident = cursor.read_ident()
+        except ParseError as e:
+            raise ParseError(
+                f"line {line_num}: for-loop body must be a single "
+                f"`sub \"...\"` or primitive call, e.g. `for u in urls: "
+                f"fetch(u)` or `for c in countries: sub \"do something "
+                f"with ${{c}}\"`."
+            ) from e
+        cursor.skip_ws()
+        if cursor.peek() != "(":
+            raise ParseError(
+                f"line {line_num}: for-loop body `{ident}` must be a "
+                f"primitive call (e.g. `{ident}(...)`)."
+            )
+        cursor.advance(1)
+        args = self._parse_args(cursor)
+        cursor.expect(")")
+        return PrimitiveLine(
+            variable="_for_body",
+            function_name=ident,
+            args=args,
+            line_number=line_num,
+        )
+
     def _parse_arg(self, cursor: _Cursor) -> Arg:
+        if cursor.peek() == "[":
+            # Inline array `fetch([a, b])` syntax has been removed. Bind
+            # the list with the `list(...)` primitive on a prior line and
+            # pass the binding by name.
+            raise ParseError(
+                f"position {cursor.pos}: inline array `[a, b, ...]` syntax "
+                f"has been removed. Bind the list first via "
+                f"`xs = list(a, b, ...)` and pass `xs` by name."
+            )
+        # Detect Python-shaped string literals BEFORE the identifier
+        # path catches the `r` / `b` / `f` / `u` prefix as a name.
+        # DSQL only supports double-quoted single-line strings; escape
+        # newlines as `\n`, quotes as `\"`, backslashes as `\\`.
+        py_string_kind = _detect_python_string_literal(
+            cursor.text, cursor.pos
+        )
+        if py_string_kind is not None:
+            raise ParseError(
+                f"position {cursor.pos}: argument looks like a Python "
+                f"string literal ({py_string_kind}). DSQL primitives "
+                f"accept ONLY DOUBLE-QUOTED single-line strings — escape "
+                f"newlines as `\\n`, double quotes as `\\\"`, backslashes "
+                f"as `\\\\`. Rewrite e.g. `python(r'''import re\\nx=1''')` "
+                f"as `python(\"import re\\nx=1\")`."
+            )
+        if cursor.peek() == "'":
+            raise ParseError(
+                f"position {cursor.pos}: single-quoted strings are not "
+                f"supported. DSQL string literals MUST use double quotes "
+                f"— rewrite `'...'` as `\"...\"`."
+            )
         if cursor.peek() == '"':
             return Arg(kind="string", value=cursor.read_string())
         if self._peek_int(cursor):
@@ -465,6 +742,17 @@ class Parser:
             return Arg(kind="int", value=str(n))
         ident = cursor.read_ident()
         cursor.skip_ws()
+        if cursor.peek() == "(" and ident == "list":
+            # Inline `list(...)` arg: same shape rules as a top-level
+            # `xs = list(...)` — only `ref` / `index` elements, no
+            # literals, no further nesting. Lets the LLM splice
+            # individual refs into a primitive's arg list without
+            # having to bind a throwaway variable first
+            # (`fetch(list(urls[0], urls[1]))`).
+            cursor.advance(1)
+            elements = self._parse_list_call_args(cursor)
+            cursor.expect(")")
+            return Arg(kind="list_call", value="list", nested_args=elements)
         if cursor.peek() == "[":
             cursor.advance(1)
             cursor.skip_ws()
@@ -472,6 +760,19 @@ class Parser:
             cursor.skip_ws()
             cursor.expect("]")
             return Arg(kind="index", value=ident, index=idx)
+        # `<ident>=` in an arg position is the LLM trying Python-style
+        # keyword arguments (e.g. `web_search("q", k=10)`). DSQL is
+        # positional-only — surface this with a clear redirect instead
+        # of a downstream "expected ')'" message that doesn't tell the
+        # LLM what's actually wrong.
+        if cursor.peek() == "=" and cursor.text[cursor.pos + 1 : cursor.pos + 2] != "=":
+            raise ParseError(
+                f"keyword argument `{ident}=...` at position {cursor.pos} — "
+                f"DSQL primitives take positional arguments only. Drop the "
+                f"`{ident}=` and pass the value positionally (e.g. "
+                f'`web_search("query", 10)` instead of `web_search("query", '
+                f"k=10)`)."
+            )
         return Arg(kind="ref", value=ident)
 
     @staticmethod
@@ -482,22 +783,6 @@ class Parser:
         if ch == "-" and cursor.text[cursor.pos + 1 : cursor.pos + 2].isdigit():
             return True
         return False
-
-    def _parse_asserts(self, cursor: _Cursor) -> list[Assert]:
-        asserts: list[Assert] = []
-        while True:
-            cursor.skip_ws()
-            if not cursor.text.startswith("@assert", cursor.pos):
-                break
-            cursor.advance(len("@assert"))
-            cursor.skip_ws()
-            cursor.expect("(")
-            expr = self._read_balanced_expression(cursor)
-            cursor.expect(")")
-            kind = "semantic" if expr.lstrip().startswith('"') else "deterministic"
-            value = self._unquote(expr) if kind == "semantic" else expr.strip()
-            asserts.append(Assert(kind=kind, expression=value))
-        return asserts
 
     def _read_balanced_expression(self, cursor: _Cursor) -> str:
         depth = 1
@@ -528,23 +813,43 @@ class Parser:
 
 def _split_inline_comment(text: str) -> tuple[str, str | None]:
     in_string = False
+    in_triple = False
     escape = False
-    for i, ch in enumerate(text):
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
         if escape:
             escape = False
+            i += 1
+            continue
+        if in_triple:
+            if text.startswith('"""', i):
+                in_triple = False
+                i += 3
+                continue
+            i += 1
             continue
         if in_string:
             if ch == "\\":
                 escape = True
+                i += 1
                 continue
             if ch == '"':
                 in_string = False
+            i += 1
+            continue
+        if text.startswith('"""', i):
+            in_triple = True
+            i += 3
             continue
         if ch == '"':
             in_string = True
+            i += 1
             continue
         if ch == "#":
             return text[:i].rstrip(), text[i + 1 :].strip() or None
+        i += 1
     return text, None
 
 
@@ -589,18 +894,37 @@ def _ends_with_continuation_comma(text: str) -> bool:
 
 def _open_string_count(text: str) -> int:
     in_string = False
+    in_triple = False
     escape = False
-    for ch in text:
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
         if escape:
             escape = False
+            i += 1
+            continue
+        if in_triple:
+            if text.startswith('"""', i):
+                in_triple = False
+                i += 3
+                continue
+            i += 1
             continue
         if in_string:
             if ch == "\\":
                 escape = True
+                i += 1
                 continue
             if ch == '"':
                 in_string = False
+            i += 1
+            continue
+        if text.startswith('"""', i):
+            in_triple = True
+            i += 3
             continue
         if ch == '"':
             in_string = True
-    return 1 if in_string else 0
+        i += 1
+    return 1 if (in_string or in_triple) else 0

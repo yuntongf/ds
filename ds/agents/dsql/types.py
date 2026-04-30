@@ -52,11 +52,31 @@ class Source:
     def same_origin(self, other: "Source") -> bool:
         return self.source_id == other.source_id
 
+    def with_passage(self, passage: str) -> "Source":
+        """Return a new Source carrying the same identity but a
+        different `passage`. Used by `sem_extract` to narrow the
+        passage to the verbatim excerpt that supported the answer."""
+        return Source(
+            source_id=self.source_id,
+            url=self.url,
+            passage=passage,
+            query_used=self.query_used,
+            retrieved_at=self.retrieved_at,
+        )
+
 
 @dataclass
 class Entity:
     value: str
     sources: list[Source] = field(default_factory=list)
+    # The flat sequence of DSQL lines that produced this binding, walked
+    # back through the producing scope's variable graph and inlined
+    # across `sub` boundaries. Populated at sub-return crossings — local
+    # primitive bindings leave it empty (the scope's `var_graph` is the
+    # authoritative source if you want the pipeline of an in-scope
+    # variable; this field is the convenience copy that ships with
+    # values returned from a child scope).
+    pipeline: list[str] = field(default_factory=list)
 
     @staticmethod
     def unresolved() -> "Entity":
@@ -86,6 +106,11 @@ class ExecutionResult:
     warning: str | None = None
     content_summary: str | None = None
     child_history: object | None = None
+    # The child scope's pipeline for the returned variable, set only by
+    # `_execute_sub` when the child returned cleanly. Used by the parent
+    # scope to populate the new edge's `sub_pipeline` so its own
+    # pipeline walks can inline the child's code path.
+    child_pipeline: list[str] = field(default_factory=list)
 
     @property
     def entity(self) -> Entity | list[Entity] | None:

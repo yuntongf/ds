@@ -9,6 +9,9 @@ from ds.agents.dsql.interfaces.llm import CallableLLM
 def _ctx(
     depth: int = 0,
     ancestor_goals=None,
+    ancestor_turn_budgets=None,
+    turn_count: int = 0,
+    turn_cap: int = 0,
     root="root question",
     previous_failure=None,
     history_text="",
@@ -23,6 +26,9 @@ def _ctx(
         history_text=history_text,
         root_question=root,
         ancestor_goals=ancestor_goals or [],
+        ancestor_turn_budgets=ancestor_turn_budgets or [],
+        turn_count=turn_count,
+        turn_cap=turn_cap,
         max_depth=max_depth,
         previous_failure=previous_failure,
         static_pool=static_pool or {},
@@ -76,33 +82,19 @@ def test_multi_statement_response_is_accepted():
     assert "web_search" in out.code and "fetch" in out.code
 
 
-def test_return_bundled_with_other_statements_is_rejected():
-    """`return` must be on its own turn — bundling it with earlier
-    statements is rejected so the LLM has a chance to read the result
-    before deciding to return."""
-    bad = (
+def test_return_can_share_a_turn_with_prior_statements():
+    """`return` may be bundled with the calls that produced its value.
+    The interpreter runs the preceding lines, then evaluates the return
+    (and the implicit return-judge) at the boundary."""
+    response = (
         '```dsql\nurls = web_search("q")  # search\n'
         'return urls  # done\n```'
     )
-    good = '```dsql\nurls = web_search("q")  # search\n```'
-    gen = _gen_from_responses([bad, good])
+    gen = _gen_from_responses([response])
     out = gen.generate(_ctx())
-    assert len(out.lines) == 1
+    assert len(out.lines) == 2
     assert "web_search" in out.code
-
-
-def test_return_bundled_with_other_statements_exhausts_retries():
-    bad = (
-        '```dsql\nurls = web_search("q")  # search\n'
-        'return urls  # done\n```'
-    )
-    gen = _gen_from_responses([bad, bad, bad, bad])
-    try:
-        gen.generate(_ctx())
-    except CodeGenerationError as e:
-        assert "return" in str(e).lower()
-        return
-    raise AssertionError("expected CodeGenerationError")
+    assert "return" in out.code
 
 
 def test_bare_code_without_fence_also_works():
@@ -143,26 +135,149 @@ def test_retries_on_bad_output_then_succeeds():
     assert len(out.lines) == 1
 
 
-def test_response_missing_trailing_comment_is_rejected():
-    """Every DSQL statement must carry a trailing `# ...` comment. The
-    code generator rejects responses that omit it on any line."""
-    bad = '```dsql\nurls = web_search("q")\n```'  # no trailing comment
-    good = '```dsql\nurls = web_search("q")  # tight query, snippets carry the answer\n```'
-    gen = _gen_from_responses([bad, good])
+def test_response_without_trailing_comments_is_accepted():
+    """Trailing `# ...` comments are OPTIONAL — descriptive variable
+    names carry the documentation. The code generator must accept a
+    plain statement with no comment."""
+    response = '```dsql\nsearch_results = web_search("the question")\n```'
+    gen = _gen_from_responses([response])
+    out = gen.generate(_ctx())
+    assert len(out.lines) == 1
+
+
+def test_response_with_bare_return_is_accepted():
+    """A bare `return ans` (no comment) is a valid one-statement turn."""
+    response = "```dsql\nreturn band_name\n```"
+    gen = _gen_from_responses([response])
+    out = gen.generate(_ctx())
+    assert len(out.lines) == 1
+
+
+def test_trailing_comments_still_pass_through_when_provided():
+    """The LLM may still annotate with `# ...` when a choice isn't
+    obvious from the code; the parser preserves it for history."""
+    response = (
+        '```dsql\nresults = web_search("q")  # tight query, snippets carry the answer\n```'
+    )
+    gen = _gen_from_responses([response])
     out = gen.generate(_ctx())
     assert len(out.lines) == 1
     assert "tight query" in out.code
 
 
-def test_response_missing_trailing_comment_on_return_is_rejected():
-    """The rule applies to `return` lines too — comment justifies the
-    decision to stop / what backs the returned value."""
-    bad = "```dsql\nreturn ans\n```"
-    good = "```dsql\nreturn ans  # confirmed by both sources\n```"
-    gen = _gen_from_responses([bad, good])
-    out = gen.generate(_ctx())
-    assert len(out.lines) == 1
-    assert "confirmed by both sources" in out.code
+def test_parse_failure_emits_sink_event_with_full_error_and_full_code():
+    """When the LLM emits DSQL the parser can't read, a `parse_fail` event
+    fires with BOTH the full error message AND the full offending code,
+    untruncated. Surfacing both is invaluable when the LLM repeatedly
+    produces the same broken pattern across retries."""
+    from ds.agents.dsql.sinks import LogEvent, LogSink
+
+    class _RecordingSink(LogSink):
+        def __init__(self) -> None:
+            self.events: list[LogEvent] = []
+
+        def emit(self, event: LogEvent) -> None:
+            self.events.append(event)
+
+    # First response is unparseable; the second is a valid recovery.
+    bad_code = (
+        '```dsql\n'
+        'x = "raw string literal assignment"\n'
+        'y = web_search("ok")\n'
+        '```'
+    )
+    good_code = '```dsql\ny = web_search("ok")\n```'
+    gen = _gen_from_responses([bad_code, good_code])
+    sink = _RecordingSink()
+    gen.set_sink(sink)
+    gen.generate(_ctx())
+
+    parse_fails = [e for e in sink.events if e.kind == "parse_fail"]
+    assert len(parse_fails) == 1
+    pf = parse_fails[0]
+    # FULL error message is present (truthy, non-empty).
+    assert pf.data["error"]
+    # FULL code, including every offending line, present untruncated.
+    code = pf.data["code"]
+    assert 'x = "raw string literal assignment"' in code
+    assert 'y = web_search("ok")' in code
+
+
+def test_code_gen_reject_event_fires_for_each_silent_failure_branch():
+    """The four non-parse rejection paths each emit a structured
+    `code_gen_reject` event so a user reading logs can see WHAT the LLM
+    emitted and WHY it was rejected — not just an opaque retry."""
+    from ds.agents.dsql.sinks import LogEvent, LogSink
+
+    class _RecordingSink(LogSink):
+        def __init__(self) -> None:
+            self.events: list[LogEvent] = []
+
+        def emit(self, event: LogEvent) -> None:
+            self.events.append(event)
+
+    # 1. no dsql block (empty / whitespace-only LLM output — there's
+    # literally no code to parse). Non-empty prose without a fence
+    # falls through to the parser instead and surfaces as `parse_fail`.
+    sink_a = _RecordingSink()
+    gen_a = _gen_from_responses(["   \n  ", '```dsql\nx = web_search("ok")\n```'])
+    gen_a.set_sink(sink_a)
+    gen_a.generate(_ctx())
+    rejects_a = [e for e in sink_a.events if e.kind == "code_gen_reject"]
+    assert len(rejects_a) == 1
+    assert rejects_a[0].data["kind"] == "no_dsql_block"
+
+    # 2. comments-only is now ALLOWED — the codegen no longer rejects
+    # it. The interpreter classifies the resulting empty-lines output
+    # as an unproductive (uncounted) turn. So `code_gen_reject` should
+    # NOT fire here, and the codegen returns the empty-lines output on
+    # the very first call (no retry needed).
+    sink_b = _RecordingSink()
+    gen_b = _gen_from_responses(
+        ["```dsql\n# only a comment, no statement\n```"]
+    )
+    gen_b.set_sink(sink_b)
+    output_b = gen_b.generate(_ctx())
+    rejects_b = [e for e in sink_b.events if e.kind == "code_gen_reject"]
+    assert rejects_b == [], "comments-only must not fire a reject any more"
+    assert output_b.lines == []
+
+    # 3. too many lines (cap=1, emit 2)
+    sink_c = _RecordingSink()
+    too_many = (
+        '```dsql\n'
+        'x = web_search("a")\n'
+        'y = web_search("b")\n'
+        '```'
+    )
+    good = '```dsql\ny = web_search("ok")\n```'
+    gen_c = _gen_from_responses([too_many, good])
+    gen_c.set_sink(sink_c)
+    ctx_c = _ctx()
+    ctx_c.max_lines_per_turn = 1
+    gen_c.generate(ctx_c)
+    rejects_c = [e for e in sink_c.events if e.kind == "code_gen_reject"]
+    assert len(rejects_c) == 1
+    assert rejects_c[0].data["kind"] == "too_many_lines"
+    assert 'x = web_search("a")' in rejects_c[0].data["code"]
+    assert 'y = web_search("b")' in rejects_c[0].data["code"]
+
+    # 4. bundling `return` with other statements is now allowed — no
+    # rejection fires. The codegen returns the program intact and the
+    # interpreter handles the bundled return at the scope boundary.
+    sink_d = _RecordingSink()
+    bundled = (
+        '```dsql\n'
+        'x = web_search("a")\n'
+        'return x\n'
+        '```'
+    )
+    gen_d = _gen_from_responses([bundled])
+    gen_d.set_sink(sink_d)
+    out_d = gen_d.generate(_ctx())
+    assert len(out_d.lines) == 2
+    rejects_d = [e for e in sink_d.events if e.kind == "code_gen_reject"]
+    assert rejects_d == []
 
 
 def test_gives_up_after_max_retries():
@@ -173,47 +288,3 @@ def test_gives_up_after_max_retries():
     except CodeGenerationError:
         return
     raise AssertionError("expected CodeGenerationError")
-
-
-def test_prompt_includes_call_stack_and_history_and_static_pool():
-    seen: list[str] = []
-
-    def capture(prompt: str) -> str:
-        seen.append(prompt)
-        return '```dsql\n# reason\nx = web_search("q")  # initial probe\n```'
-
-    llm = CallableLLM(ask_fn=lambda q, d: "", generate_fn=capture, judge_fn=lambda c, e: "")
-    gen = LLMCodeGenerator(llm=llm)
-    gen.generate(
-        _ctx(
-            depth=2,
-            root="Who won the X award?",
-            ancestor_goals=["find the award", "find the winner"],
-            history_text="[1] (OK) urls = web_search(\"q\")\n    2 results:\n    [0] https://a\n        snippet",
-            static_pool={"ajj_wiki": ("https://wiki.test/ajj", "AJJ Wikipedia URL")},
-        )
-    )
-    prompt = seen[0]
-    assert "root question: Who won the X award?" in prompt
-    assert "depth 1: find the award" in prompt
-    assert "CURRENT GOAL (depth=2/5)" in prompt
-    assert "EXECUTION SO FAR" in prompt
-    assert "[1] (OK)" in prompt
-    assert "STATIC POOL" in prompt
-    assert "ajj_wiki" in prompt
-    assert "AJJ Wikipedia URL" in prompt
-    # Response format should advertise the pure-DSQL-with-comments shape
-    assert "```dsql" in prompt
-
-
-def test_prompt_surfaces_previous_failure():
-    seen: list[str] = []
-
-    def capture(prompt: str) -> str:
-        seen.append(prompt)
-        return '```dsql\nx = web_search("q")  # initial probe\n```'
-
-    llm = CallableLLM(ask_fn=lambda q, d: "", generate_fn=capture, judge_fn=lambda c, e: "")
-    gen = LLMCodeGenerator(llm=llm)
-    gen.generate(_ctx(previous_failure="the last program was invalid"))
-    assert "the last program was invalid" in seen[0]

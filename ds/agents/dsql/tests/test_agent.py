@@ -115,6 +115,32 @@ def test_resolve_model_no_openrouter_key_uses_direct_provider():
         assert resolve_model() == "openai/gpt-4o-mini"
 
 
+def test_resolve_model_strips_openrouter_prefix_when_key_is_unset():
+    """A stale `openrouter/...` id from a previous run must NOT trap the
+    user on openrouter once they unset OPENROUTER_API_KEY — the prefix
+    is peeled so litellm routes through the inner provider directly."""
+    with patch.dict(
+        os.environ,
+        {
+            **_clear_model_env(),
+            "DSQL_MODEL": "openrouter/openai/gpt-4o-mini",
+        },
+        clear=False,
+    ):
+        assert resolve_model() == "openai/gpt-4o-mini"
+    with patch.dict(
+        os.environ,
+        {
+            **_clear_model_env(),
+            "DSQL_SEMANTIC_MODEL": "openrouter/anthropic/claude-sonnet-4-5",
+        },
+        clear=False,
+    ):
+        assert (
+            resolve_model(role="semantic") == "anthropic/claude-sonnet-4-5"
+        )
+
+
 def test_resolve_model_role_none_skips_role_specific_lookup():
     """Without a role, role-specific env vars are ignored — backward
     compatibility for callers that don't pass `role`."""

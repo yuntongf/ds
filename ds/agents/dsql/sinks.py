@@ -43,7 +43,7 @@ class MultiSink(LogSink):
 
 class StreamSink(LogSink):
     def __init__(
-        self, stream: TextIO, indent: str = "  ", color: bool = False
+        self, stream: TextIO, indent: str = "    ", color: bool = False
     ) -> None:
         self.stream = stream
         self.indent = indent
@@ -61,7 +61,7 @@ class TerminalSink(StreamSink):
         self,
         stream: TextIO | None = None,
         color: bool | None = None,
-        indent: str = "  ",
+        indent: str = "    ",
     ) -> None:
         out = stream or sys.stderr
         super().__init__(
@@ -75,18 +75,17 @@ class TerminalSink(StreamSink):
         text = format_event(event, self.indent, color=self.color)
         if not text:
             return
-        # Pad scope boundaries with a blank line so each scope's events
-        # read as a single block. Skip the leading blank before the very
-        # first emitted event so the log doesn't start on a blank line.
-        if event.kind in ("scope_enter", "scope_exit") and self._emitted_any:
-            self.stream.write("\n")
+        # No padding between scope boundaries — the indentation already
+        # carries the structure (each event uses `event.depth` as its
+        # indent level, so a scope's events all line up at the same
+        # column and child scopes step in by one).
         self.stream.write(text + "\n")
         self.stream.flush()
         self._emitted_any = True
 
 
 class FileSink(LogSink):
-    def __init__(self, path: str | Path, indent: str = "  ") -> None:
+    def __init__(self, path: str | Path, indent: str = "    ") -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._fh: TextIO = open(self.path, "a", encoding="utf-8")
@@ -135,7 +134,7 @@ def _paint(text: str, codes: str, color: bool) -> str:
     return f"{codes}{text}{RESET}" if color else text
 
 
-def format_event(event: LogEvent, indent_unit: str = "  ", color: bool = False) -> str:
+def format_event(event: LogEvent, indent_unit: str = "    ", color: bool = False) -> str:
     pad = indent_unit * event.depth
     kind = event.kind
     data = event.data
@@ -178,35 +177,125 @@ def format_event(event: LogEvent, indent_unit: str = "  ", color: bool = False) 
             out.append(f"{pad}{indent_unit}{_highlight_dsql(ln, color)}")
         return "\n".join(out)
 
+    if kind == "return_judge":
+        # Implicit verdict on every `return <var>`. Passed → green hint,
+        # failed → red marker plus the judge's reason (the rejected
+        # return is recorded as a history failure separately). The full
+        # claim + evidence the judge saw are printed dim underneath so
+        # the user can debug why a verdict went the way it did.
+        var = data.get("var", "?")
+        passed = bool(data.get("passed", True))
+        reason = (data.get("reason") or "").strip()
+        claim = (data.get("claim") or "").strip()
+        evidence = (data.get("evidence") or "").strip()
+        if passed:
+            tag = _paint(f"[verdict d={event.depth} {var} OK]", BOLD + GREEN, color)
+        else:
+            tag = _paint(
+                f"[verdict d={event.depth} {var} REJECTED]", BOLD + RED, color
+            )
+        out: list[str] = [f"{pad}{tag} {reason}"]
+        if claim:
+            out.append(f"{pad}{indent_unit}{_paint('--- claim ---', DIM + GRAY, color)}")
+            for ln in claim.splitlines() or [""]:
+                out.append(f"{pad}{indent_unit}{_paint(ln, DIM, color)}")
+        if evidence:
+            out.append(
+                f"{pad}{indent_unit}{_paint('--- evidence ---', DIM + GRAY, color)}"
+            )
+            for ln in evidence.splitlines() or [""]:
+                out.append(f"{pad}{indent_unit}{_paint(ln, DIM, color)}")
+        return "\n".join(out)
+
+    if kind == "pipeline_summary":
+        # The flat DSQL code path that produced a sub's returned value,
+        # printed dim under the parent's `[bind]` so the trace shows how
+        # the answer was assembled inside the child scope.
+        var = data.get("var", "?")
+        pipeline = data.get("pipeline") or []
+        tag = _paint(f"[pipeline d={event.depth} {var}]", BOLD + GRAY, color)
+        out: list[str] = [f"{pad}{tag}"]
+        for ln in pipeline or ["(empty)"]:
+            out.append(f"{pad}{indent_unit}{_paint(ln, DIM, color)}")
+        return "\n".join(out)
+
+    if kind == "thought_turn":
+        # Comments-only turn — the LLM emitted a thought without
+        # executable lines. Surface the comment so the trace shows
+        # what the model was reasoning about, but flag it visually as
+        # "doesn't count against the budget".
+        tag = _paint(f"[thought d={event.depth}]", BOLD + GRAY, color)
+        code = (data.get("code") or "").strip()
+        out: list[str] = [f"{pad}{tag} (no code — turn not counted)"]
+        for ln in code.splitlines() or ["(empty)"]:
+            out.append(f"{pad}{indent_unit}{_paint(ln, GRAY, color)}")
+        return "\n".join(out)
+
     if kind == "gen_fail":
         tag = _paint(f"[gen-fail d={event.depth}]", BOLD + RED, color)
         return f"{pad}{tag} {data.get('reason', '')}"
+
+    if kind == "parse_fail":
+        tag = _paint(f"[parse-fail d={event.depth}]", BOLD + RED, color)
+        error = data.get("error", "")
+        code = data.get("code", "")
+        out: list[str] = [f"{pad}{tag} {error}"]
+        # Render the offending code verbatim — every line, no truncation,
+        # so the user can see exactly what the LLM emitted.
+        out.append(f"{pad}{indent_unit}{_paint('--- code ---', RED, color)}")
+        for ln in code.splitlines() or ["(empty)"]:
+            out.append(f"{pad}{indent_unit}{_highlight_dsql(ln, color)}")
+        out.append(f"{pad}{indent_unit}{_paint('--- end ---', RED, color)}")
+        return "\n".join(out)
+
+    if kind == "code_gen_reject":
+        reject_kind = data.get("kind", "?")
+        tag = _paint(
+            f"[code-gen-reject d={event.depth} {reject_kind}]", BOLD + RED, color
+        )
+        reason = data.get("reason", "")
+        code = data.get("code", "")
+        out = [f"{pad}{tag} {reason}"]
+        out.append(f"{pad}{indent_unit}{_paint('--- code ---', RED, color)}")
+        for ln in code.splitlines() or ["(empty)"]:
+            out.append(f"{pad}{indent_unit}{_highlight_dsql(ln, color)}")
+        out.append(f"{pad}{indent_unit}{_paint('--- end ---', RED, color)}")
+        return "\n".join(out)
 
     if kind == "exec":
         tag = _paint("[exec]", BLUE, color)
         return f"{pad}{tag} {data.get('line', '')}"
 
     if kind == "result":
-        warning = data.get("warning") or ""
-        if data.get("success") and warning:
-            tag = _paint("[warn]", BOLD + YELLOW, color)
-        elif data.get("success"):
-            tag = _paint("[ok]", BRIGHT_GREEN, color)
-        else:
-            tag = _paint("[FAIL]", BOLD + RED, color)
-        summary = data.get("summary") or ""
-        err = data.get("error") or ""
-        if err:
-            suffix = f" {_paint(f'[{err}]', RED, color)}"
-        elif warning:
-            suffix = f" {_paint(f'[{warning}]', YELLOW, color)}"
-        else:
-            suffix = ""
-        lines: list[str] = [f"{pad}  {tag}{suffix}"]
-        if summary:
-            for ln in summary.splitlines():
-                lines.append(f"{pad}    {ln}")
-        return "\n".join(lines)
+        # SUCCESSFUL results stay suppressed in the terminal — the
+        # surrounding `[exec]` / `[bind]` lines already convey the
+        # important shape, and `[code_gen_prompt]` shows the full LLM
+        # input. JSON / file sinks still see the full event.
+        #
+        # FAILED results, however, MUST be visible: a failed primitive
+        # (e.g. fetch on a dead URL) does NOT bind a variable — the
+        # downstream code-gen sees the failure in EXECUTION SO FAR but
+        # the user reading the terminal log used to see only an `[exec]`
+        # line followed by silence, then a fresh turn that pivoted away.
+        # Render `[fail]` with the error so the cause is visible.
+        if data.get("success", True):
+            return ""
+        tag = _paint(f"[fail d={event.depth}]", BOLD + RED, color)
+        error = (data.get("error") or "").rstrip()
+        if not error:
+            return f"{pad}{tag} (no error message)"
+        lines = error.splitlines()
+        out: list[str] = [f"{pad}{tag} {lines[0]}"]
+        for ln in lines[1:]:
+            out.append(f"{pad}{indent_unit}{ln}")
+        return "\n".join(out)
+
+    if kind == "code_gen_prompt":
+        # Suppressed from terminal output. The event still emits with
+        # both `prompt` (full LLM input) and `dynamic` (per-turn view)
+        # so JSON / file sinks can capture it; the terminal stays
+        # focused on execution events.
+        return ""
 
     if kind == "bind":
         var = data.get("var", "")
@@ -215,7 +304,7 @@ def format_event(event: LogEvent, indent_unit: str = "  ", color: bool = False) 
         tag = _paint("[bind]", GREEN, color)
         var_s = _paint(var, BOLD, color)
         meta = _paint(f"(sources={sources})", DIM, color)
-        return f"{pad}  {tag} {var_s} = {value}  {meta}"
+        return f"{pad}{tag} {var_s} = {value}  {meta}"
 
     if kind == "assert":
         passed = data.get("passed", False)
@@ -226,7 +315,7 @@ def format_event(event: LogEvent, indent_unit: str = "  ", color: bool = False) 
         expr = _shorten(data.get("expression", ""), 120)
         reason = data.get("reason", "")
         reason_suffix = f" {_paint('::', DIM, color)} {reason}" if reason else ""
-        return f"{pad}  {tag} {expr}{reason_suffix}"
+        return f"{pad}{tag} {expr}{reason_suffix}"
 
     if kind == "static_bind":
         var = data.get("var", "")
@@ -235,32 +324,22 @@ def format_event(event: LogEvent, indent_unit: str = "  ", color: bool = False) 
         tag = _paint("[static]", BOLD + MAGENTA, color)
         var_s = _paint(var, BOLD, color)
         meta = _paint(f"# {comment}", DIM, color) if comment else ""
-        return f"{pad}  {tag} {var_s} = {value}  {meta}"
-
-    if kind == "for_iter":
-        index = int(data.get("index", 0))
-        total = int(data.get("total", 0))
-        item = _shorten(data.get("item", ""), 120)
-        item_name = data.get("item_name", "")
-        ok = bool(data.get("success"))
-        status_tag = _paint("[ok]", BRIGHT_GREEN, color) if ok else _paint("[FAIL]", BOLD + RED, color)
-        tag = _paint(f"[iter {index + 1}/{total}]", DIM + YELLOW, color)
-        preview = data.get("summary") if ok else data.get("error")
-        body = _shorten(preview or "", 200)
-        return f"{pad}  {tag} {item_name}={item}  {status_tag} {body}"
+        return f"{pad}{tag} {var_s} = {value}  {meta}"
 
     if kind == "llm_call":
-        tag = _paint("[llm]", MAGENTA, color)
         prompt_t = int(data.get("prompt_tokens", 0))
         completion_t = int(data.get("completion_tokens", 0))
         cost = float(data.get("cost", 0.0))
         caller = data.get("caller", "?")
         model = data.get("model", "")
         call_num = data.get("call_num", 0)
-        call_tag = _paint(f"[call #{call_num} {caller}]", DIM, color)
-        model_tag = _paint(model, DIM, color)
-        body = f"in={prompt_t:,} out={completion_t:,}  ${cost:.4f}"
-        return f"{pad}{tag} {body}  {call_tag} {model_tag}"
+        # Whole line dimmed — the LLM call telemetry is ambient and
+        # shouldn't compete visually with execution events.
+        line = (
+            f"[llm] in={prompt_t:,} out={completion_t:,}  ${cost:.4f}  "
+            f"[call #{call_num} {caller}] {model}"
+        )
+        return f"{pad}{_paint(line, DIM, color)}"
 
     if kind == "assignment_fail":
         var = data.get("var", "?")
@@ -269,7 +348,7 @@ def format_event(event: LogEvent, indent_unit: str = "  ", color: bool = False) 
         tag = _paint("[assign FAIL]", BOLD + RED, color)
         var_s = _paint(var, BOLD, color)
         line_s = _paint(line_repr, DIM, color)
-        return f"{pad}  {tag} {var_s}  {line_s}\n{pad}    {reason}"
+        return f"{pad}{tag} {var_s}  {line_s}\n{pad}{indent_unit}{reason}"
 
     if kind == "cost_summary":
         calls = int(data.get("calls", 0))

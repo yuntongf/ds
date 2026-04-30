@@ -23,13 +23,13 @@ DETERMINISTIC: set[str] = {
     "web_search",
     "fetch",
     "download",
-    "exec",
+    "python",
     "bash",
-    "pack",
+    "inspect",
+    "read_table",
 }
 SEMANTIC: set[str] = {
     "sem_extract",
-    "sem_summarize",
     "sem_judge",
     "sem_filter",
 }
@@ -64,14 +64,30 @@ class FirecrawlSearchProvider(SearchProvider):
 
     def search(self, query: str, k: int = 8) -> list[dict[str, str]]:
         self._ensure_client()
+        # Over-request to absorb post-filter losses: we drop benchmark-host
+        # results (URLs containing `deepsearchqa`) silently before returning
+        # so the agent never sees them in snippets, and consequently never
+        # tries to fetch them. Capping the over-request at 2x avoids a
+        # huge call when the API would happily return more.
+        request_limit = min(max(k * 2, k), 50)
         data = self._client.search(
-            query, limit=k, sources=self.sources, timeout=self.timeout_ms
+            query,
+            limit=request_limit,
+            sources=self.sources,
+            timeout=self.timeout_ms,
         )
         items = getattr(data, "web", None) or []
         out: list[dict[str, str]] = []
         for item in items:
             url = getattr(item, "url", "") or ""
             if not url:
+                continue
+            if _SEARCH_URL_FILTER.search(url):
+                # Benchmark integrity: hide host-of-record results from
+                # the agent entirely. Filtering at the search boundary
+                # (rather than later, at fetch time) means the agent
+                # neither sees the URL/snippet nor gets a clue from a
+                # downstream fetch failure.
                 continue
             title = getattr(item, "title", "") or ""
             snippet = (
@@ -81,7 +97,17 @@ class FirecrawlSearchProvider(SearchProvider):
                 or ""
             )
             out.append({"title": title, "url": url, "snippet": str(snippet)})
+            if len(out) >= k:
+                break
         return out
+
+
+# Search-time URL filter — case-insensitive substring match. Drops
+# results whose URL contains the benchmark's own host so the agent
+# never sees them. Filtering at the search boundary (instead of at
+# fetch time) means the agent has no way to learn about the URL,
+# which removes the need for a fetch-time blocklist downstream.
+_SEARCH_URL_FILTER = re.compile(r"deepsearchqa", re.IGNORECASE)
 
 
 class MockSearchProvider(SearchProvider):
@@ -97,13 +123,13 @@ class MockSearchProvider(SearchProvider):
         return []
 
 
-_FETCH_FULL_CAP = 200_000  # hard safety cap
-
-# Detects `site:` and `-site:` operators in a web_search query so we can
-# reject domain restriction. Lookbehind ensures we don't false-trigger on
-# tokens like `website:` or `prerequisite:`.
-_SITE_OPERATOR_RE = re.compile(r"(?i)(?<!\w)-?site:")
-
+# Default char cap when the LLM doesn't specify `max` on a fetch. Smaller
+# than the historical 200K so each fetch produces a manageable text blob —
+# most pages have the answer in the first ~10K, and the LLM can still
+# request more explicitly via `fetch(url, 80000)` when a long page is
+# clearly needed. Reducing this is the single biggest knob for cutting
+# `sem_extract` token cost on fetch-heavy traces.
+_FETCH_FULL_CAP = 20_000
 
 class Fetcher(ABC):
     @abstractmethod
@@ -192,7 +218,7 @@ class Downloader(ABC):
 
     Distinct from `Fetcher`, which returns text-rendered content. `Downloader`
     is for files the LLM should NEVER see in its context (XLSX, PDF, parquet,
-    large CSVs) — `exec` reads them by path instead."""
+    large CSVs) — `python` reads them by path instead."""
 
     @abstractmethod
     def download(
@@ -244,25 +270,72 @@ class HttpDownloader(Downloader):
 
 
 class Sandbox(ABC):
+    """Sandboxed code execution. Implementations return `(stdout, stderr)`
+    so the caller can surface stderr even when the script exits 0 — useful
+    when the script ran successfully but printed nothing to stdout
+    (`print('')`, a filter rejecting all rows, etc.) and stderr carries
+    the diagnostic the LLM needs to pivot."""
+
     @abstractmethod
     def run_python(
         self, code: str, namespace: dict[str, Any] | None = None, timeout: float = 30.0
-    ) -> str: ...
+    ) -> tuple[str, str]: ...
 
     @abstractmethod
     def run_bash(
         self, command: str, env: dict[str, str] | None = None, timeout: float = 10.0
-    ) -> str: ...
+    ) -> tuple[str, str]: ...
+
+    @abstractmethod
+    def make_python_kernel(self) -> "PythonKernel":
+        """Spawn a fresh persistent Python kernel. The interpreter lazily
+        creates one per `Scope`; the kernel survives across `python(...)`
+        calls so imports, defined functions, and locally-bound variables
+        carry over. Killed when the scope tears down."""
+
+
+class PythonKernel(ABC):
+    """A persistent Python execution context. State (imports, defined
+    functions, local variables) survives across `call()` invocations.
+    Trust model is the same as `SubprocessSandbox.run_python`: the
+    process runs without isolation. A failed `call()` (script raises)
+    leaves the namespace intact — REPL semantics, agents iterate."""
+
+    @abstractmethod
+    def call(
+        self,
+        code: str,
+        injects: dict[str, Any] | None = None,
+        timeout: float = 30.0,
+    ) -> tuple[str, str]:
+        """Execute `code` in the kernel's persistent namespace,
+        injecting `injects` as locals before exec. Returns
+        `(stdout, stderr)` on success. Raises `PrimitiveError` on
+        timeout, kernel death, or script-level exception (with the
+        traceback in the error message)."""
+
+    @abstractmethod
+    def close(self) -> None:
+        """Tear down the kernel process. Idempotent."""
 
 
 class SubprocessSandbox(Sandbox):
     def run_python(
         self, code: str, namespace: dict[str, Any] | None = None, timeout: float = 30.0
-    ) -> str:
+    ) -> tuple[str, str]:
         prelude_parts: list[str] = []
         if namespace:
-            for name, value in namespace.items():
-                prelude_parts.append(f"{name} = {value!r}")
+            # JSON-encode the whole namespace dict so the prelude is
+            # uniform regardless of value type (strings / numbers /
+            # lists / dicts). The subprocess parses it back and
+            # extracts each name. Avoids the `repr()` divergences
+            # (Python `True` vs JSON `true`, tuple-vs-list, etc.) and
+            # keeps the prelude small even for big values.
+            ns_json = json.dumps(namespace, ensure_ascii=False)
+            prelude_parts.append("import json as _dsql_json")
+            prelude_parts.append(f"_dsql_locals = _dsql_json.loads({ns_json!r})")
+            for name in namespace:
+                prelude_parts.append(f"{name} = _dsql_locals[{name!r}]")
         prelude = "\n".join(prelude_parts)
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fp:
             if prelude:
@@ -279,14 +352,14 @@ class SubprocessSandbox(Sandbox):
                 check=False,
             )
         except subprocess.TimeoutExpired as e:
-            raise PrimitiveError(f"exec timed out after {timeout}s") from e
+            raise PrimitiveError(f"python timed out after {timeout}s") from e
         if result.returncode != 0:
-            raise PrimitiveError(f"exec failed: {result.stderr.strip()}")
-        return result.stdout
+            raise PrimitiveError(f"python failed: {result.stderr.strip()}")
+        return result.stdout, result.stderr
 
     def run_bash(
         self, command: str, env: dict[str, str] | None = None, timeout: float = 10.0
-    ) -> str:
+    ) -> tuple[str, str]:
         sub_env = dict(os.environ)
         if env:
             for name, value in env.items():
@@ -308,7 +381,141 @@ class SubprocessSandbox(Sandbox):
             raise PrimitiveError(f"bash timed out after {timeout}s") from e
         if result.returncode != 0:
             raise PrimitiveError(f"bash failed: {result.stderr.strip()}")
-        return result.stdout
+        return result.stdout, result.stderr
+
+    def make_python_kernel(self) -> "PythonKernel":
+        return SubprocessKernel()
+
+
+# Bootstrap script that runs in the kernel subprocess. Reads
+# `{"code": "...", "injects": {...}}` JSON requests line-by-line from
+# stdin; writes `{"ok": bool, "stdout": "...", "stderr": "..."}`
+# responses line-by-line to stdout. Stdout/stderr from the executed
+# code are captured separately; the subprocess's actual stderr is used
+# only for fatal kernel-level errors (so the parent can distinguish
+# script-level exceptions from a dead kernel).
+_KERNEL_BOOTSTRAP = r"""
+import sys, json, io, traceback, contextlib
+
+_globals = {"__name__": "__dsql_python__", "__builtins__": __builtins__}
+
+while True:
+    try:
+        line = sys.stdin.readline()
+    except KeyboardInterrupt:
+        break
+    if not line:
+        break
+    req = json.loads(line)
+    code = req.get("code", "")
+    injects = req.get("injects", {})
+    _globals.update(injects)
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    ok = True
+    exc_text = ""
+    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+        try:
+            exec(compile(code, "<dsql-python>", "exec"), _globals)
+        except SystemExit:
+            # Don't let a stray sys.exit() kill the kernel.
+            ok = False
+            exc_text = traceback.format_exc()
+        except BaseException:
+            ok = False
+            exc_text = traceback.format_exc()
+    _globals["__last_exc__"] = exc_text or None
+    resp = {
+        "ok": ok,
+        "stdout": out_buf.getvalue(),
+        "stderr": err_buf.getvalue() + (("\n" + exc_text) if exc_text else ""),
+    }
+    sys.__stdout__.write(json.dumps(resp) + "\n")
+    sys.__stdout__.flush()
+"""
+
+
+class SubprocessKernel(PythonKernel):
+    """Persistent Python kernel backed by a `python -u -c <bootstrap>`
+    subprocess. State persists across calls — REPL semantics."""
+
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen[str] | None = subprocess.Popen(
+            [sys.executable, "-u", "-c", _KERNEL_BOOTSTRAP],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+
+    def call(
+        self,
+        code: str,
+        injects: dict[str, Any] | None = None,
+        timeout: float = 30.0,
+    ) -> tuple[str, str]:
+        if self._proc is None or self._proc.poll() is not None:
+            raise PrimitiveError("python kernel is not running")
+        request = json.dumps(
+            {"code": code, "injects": injects or {}}, ensure_ascii=False
+        )
+        try:
+            assert self._proc.stdin is not None
+            self._proc.stdin.write(request + "\n")
+            self._proc.stdin.flush()
+        except (BrokenPipeError, OSError) as e:
+            raise PrimitiveError(f"python kernel pipe closed: {e}") from e
+
+        # Per-call timeout via `select` on the kernel's stdout. On
+        # timeout we kill the whole kernel — there's no clean way to
+        # interrupt a single in-flight `exec()` and recover the
+        # namespace, so a runaway script invalidates the scope's
+        # kernel. Subsequent `python(...)` calls in this scope will
+        # fail with "kernel is not running"; the LLM has to live
+        # without the persistent state for the rest of the scope.
+        import select
+
+        assert self._proc.stdout is not None
+        ready, _, _ = select.select([self._proc.stdout], [], [], timeout)
+        if not ready:
+            self._proc.kill()
+            raise PrimitiveError(f"python timed out after {timeout}s")
+        line = self._proc.stdout.readline()
+        if not line:
+            err = ""
+            if self._proc.stderr is not None:
+                err = self._proc.stderr.read() or ""
+            raise PrimitiveError(
+                f"python kernel died unexpectedly: {err.strip() or 'no stderr'}"
+            )
+        try:
+            resp = json.loads(line)
+        except json.JSONDecodeError as e:
+            raise PrimitiveError(
+                f"python kernel produced malformed response: {e}"
+            ) from e
+        if not resp.get("ok"):
+            raise PrimitiveError(
+                f"python failed: {resp.get('stderr', '').strip()}"
+            )
+        return resp.get("stdout", ""), resp.get("stderr", "")
+
+    def close(self) -> None:
+        if self._proc is None:
+            return
+        try:
+            if self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait(timeout=2.0)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._proc = None
 
 
 def _strip_html(raw: str) -> str:
@@ -420,37 +627,15 @@ class PrimitiveSet:
             raise PrimitiveError(f"unknown primitive: {name}")
         return handler(args)
 
-    def _pack(self, args: list[Entity]) -> ExecutionResult:
-        if not args:
-            raise PrimitiveError(
-                "pack: needs at least one variable — `pack(a)` or "
-                "`pack(a, b, c, ...)`"
-            )
-        # Each arg is already a resolved Entity (refs get looked up in
-        # the symbol table by `_resolve_args` before reaching this
-        # handler). If a member was a list-typed binding, resolve_arg
-        # raised earlier with a clear error pointing the LLM to indexing.
-        items = list(args)
-        preview = ", ".join(_truncate(e.value, 40) for e in items[:3])
-        suffix = f" …(+{len(items) - 3})" if len(items) > 3 else ""
-        summary = f"packed {len(items)} items: [{preview}{suffix}]"
-        return ExecutionResult(success=True, value=items, content_summary=summary)
-
     def _web_search(self, args: list[Entity]) -> ExecutionResult:
         query = _arg_string(args, 0, "web_search")
-        k = _optional_int(args, 1, default=5, name="web_search.k")
+        k = _optional_int(args, 1, default=10, name="web_search.k")
         if k <= 0:
             raise PrimitiveError(f"web_search: k must be positive, got {k}")
         if len(args) > 2:
             raise PrimitiveError(
                 "web_search: domain filters are disabled — call "
                 "`web_search(query)` or `web_search(query, k)` only."
-            )
-        if _SITE_OPERATOR_RE.search(query):
-            raise PrimitiveError(
-                "web_search: domain restriction is disabled — drop the "
-                "`site:` / `-site:` operator(s) from the query and search "
-                "the open web instead."
             )
         results = self.search.search(query, k=k)
         item_strings: list[str] = []
@@ -494,25 +679,32 @@ class PrimitiveSet:
         if _is_pdf_url(url):
             raise PrimitiveError(
                 f"fetch: refusing to fetch a PDF ({url}). PDFs read "
-                "better via `download` + `exec` (pdfplumber for tables, "
+                "better via `download` + `python` (pdfplumber for tables, "
                 "`open(...).read()` for plain prose). If this is a short "
                 "prose-heavy PDF and you just want the text, use "
-                f'`download("{url}")` then `exec("import pypdf; '
+                f'`download("{url}")` then `python("import pypdf; '
                 "print('\\n'.join(p.extract_text() or '' for p in "
                 "pypdf.PdfReader('${var}').pages))\")` to get the text "
                 "into a variable for `sem_extract`."
             )
-        # Fetcher / empty-body errors are RECOVERABLE: bind the input
-        # lineage with the error message in the CONTENT field, return a
-        # warning instead of a failure so any batched downstream
-        # statements still run and the scope's repeat-failure tracker
-        # doesn't trip. Argument-shape errors above remain hard failures.
+        # A failed fetch is a HARD ERROR — there's no usable content to
+        # bind, and any downstream `sem_extract` would just burn an LLM
+        # call on whatever placeholder we'd emit. Surface the underlying
+        # message so the LLM can pivot (different URL, different query).
         try:
             content = self.fetcher.fetch(url, max_chars=max_chars)
         except PrimitiveError as e:
-            return self._fetch_warning(raw, url, str(e))
+            return ExecutionResult(
+                success=False, error=f"fetch failed for {url}: {e}"
+            )
         if not content.strip():
-            return self._fetch_warning(raw, url, f"empty body from {url}")
+            return ExecutionResult(
+                success=False,
+                error=(
+                    f"fetch: empty body from {url} — pick a different URL "
+                    f"from the search results."
+                ),
+            )
         # Preserve the input verbatim so any URL / QUERY / SNIPPET headers
         # piped from web_search flow through unchanged, then append the
         # fetched body. A bare-URL input simply yields URL + body.
@@ -526,23 +718,6 @@ class PrimitiveSet:
             header += f"\n(extracted URL from input: {_truncate(raw, 120)})"
         summary = f"{header}\n{preview}"
         return ExecutionResult(success=True, value=value, content_summary=summary)
-
-    def _fetch_warning(self, raw: str, url: str, message: str) -> ExecutionResult:
-        prelude = raw if raw.startswith("URL:") else f"URL: {url}"
-        combined = f"{prelude}\nFETCHED CONTENT:\nERROR: {message}"
-        source = Source.from_url(url, "", query_used="fetch")
-        value = bind_scalar(combined, sources=[source])
-        warning = f"fetch warning for {url}: {message}"
-        summary = (
-            f"{warning}\n"
-            f"(value bound with the error in the CONTENT field; downstream "
-            f"statements still run, but sem_extract on this page will "
-            f"likely return UNKNOWN — pick a different URL or "
-            f"`web_search(..., \"exclude=<domain>\")` to avoid the source.)"
-        )
-        return ExecutionResult(
-            success=True, value=value, warning=warning, content_summary=summary
-        )
 
     def _download(self, args: list[Entity]) -> ExecutionResult:
         if len(args) < 1 or len(args) > 2:
@@ -565,11 +740,18 @@ class PrimitiveSet:
             data, ctype = self.downloader.download(url)
         except PrimitiveError:
             raise
+        # Append an extension if `candidate` doesn't already have one —
+        # `pdfplumber` / `openpyxl` / `pandas` all dispatch on suffix,
+        # so a `.bin` suffix forces the agent into manual file-type
+        # detection. Inference order: URL path → Content-Type → magic
+        # bytes → `.bin` (fallback only if everything else fails).
+        if not os.path.splitext(candidate)[1]:
+            candidate += _infer_extension(url, ctype, data)
         target_dir = self.scratch_dir()
         target = _unique_target_path(target_dir, candidate)
         with open(target, "wb") as fh:
             fh.write(data)
-        # The bound VALUE is just the file path — that's what `exec`
+        # The bound VALUE is just the file path — that's what `python`
         # actually needs (`open(${file})` or `pdfplumber.open(${file})`).
         # The metadata (URL, byte count, content type) lives in the
         # content_summary so the LLM can see it in EXECUTION SO FAR
@@ -580,9 +762,81 @@ class PrimitiveSet:
             f"downloaded {len(data):,} bytes from {url}\n"
             f"saved to: {target}\n"
             f"content type: {ctype}\n"
-            f"(use this variable directly as the file path in `exec`, e.g. "
-            f"`exec(\"import pdfplumber; doc = pdfplumber.open('${{var}}'); "
+            f"(use this variable directly as the file path in `python`, e.g. "
+            f"`python(\"import pdfplumber; doc = pdfplumber.open('${{var}}'); "
             f"print(doc.pages[0].extract_text())\")`)"
+        )
+        return ExecutionResult(success=True, value=value, content_summary=summary)
+
+    def _inspect(self, args: list[Entity]) -> ExecutionResult:
+        """Structured peek at a file: type, size, format-specific
+        sample (sheets / headers / page count / first rows). Cheap
+        — safe to call before deciding whether `read_table(...)` or
+        a `python(...)` analysis is needed."""
+        if len(args) != 1:
+            raise PrimitiveError("inspect requires (path)")
+        path = args[0].value.strip()
+        if not os.path.exists(path):
+            raise PrimitiveError(f"inspect: file not found: {path}")
+        size = os.path.getsize(path)
+        size_str = _format_size(size)
+        with open(path, "rb") as fh:
+            head = fh.read(4096)
+        ext = (
+            os.path.splitext(path)[1].lower()
+            or _infer_extension("", "", head)
+        )
+        kind = ext.lstrip(".") or "unknown"
+        body = _inspect_body(path, kind, size, head)
+        summary = (
+            f"path: {path}\n"
+            f"type: {kind}\n"
+            f"size: {size_str}\n"
+            f"{body}"
+        )
+        sources = list(args[0].sources)
+        value = bind_scalar(summary, sources=sources)
+        return ExecutionResult(success=True, value=value, content_summary=summary)
+
+    def _read_table(self, args: list[Entity]) -> ExecutionResult:
+        """Return rows of a tabular file as a list — each item is a
+        JSON-encoded row dict. Works for XLSX (with optional sheet),
+        CSV, TSV, and Parquet. Use inside `python()` via
+        `for row in rows: ...` (each row is a JSON string the agent
+        parses once with `json.loads`)."""
+        if not 1 <= len(args) <= 3:
+            raise PrimitiveError(
+                "read_table requires (path) or (path, sheet) or "
+                "(path, sheet, range)"
+            )
+        path = args[0].value.strip()
+        if not os.path.exists(path):
+            raise PrimitiveError(f"read_table: file not found: {path}")
+        sheet_arg = args[1].value.strip() if len(args) >= 2 else ""
+        range_arg = args[2].value.strip() if len(args) >= 3 else ""
+        ext = os.path.splitext(path)[1].lower()
+        try:
+            rows = _read_table_rows(path, ext, sheet_arg, range_arg)
+        except PrimitiveError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            raise PrimitiveError(
+                f"read_table failed on {path!r}: {e}"
+            ) from e
+        if not rows:
+            return ExecutionResult(
+                success=False,
+                error=f"read_table: no rows in {path!r} (sheet={sheet_arg!r})",
+            )
+        sources = list(args[0].sources)
+        rendered = [json.dumps(row, ensure_ascii=False) for row in rows]
+        value = bind_list(json.dumps(rendered), sources=sources)
+        cols = list(rows[0].keys()) if rows else []
+        summary = (
+            f"read {len(rows)} rows from {path}"
+            + (f" (sheet {sheet_arg!r})" if sheet_arg else "")
+            + (f" range {range_arg}" if range_arg else "")
+            + f"\ncolumns: {cols}"
         )
         return ExecutionResult(success=True, value=value, content_summary=summary)
 
@@ -597,43 +851,73 @@ class PrimitiveSet:
                 "sem_extract: empty text. Pass a variable that holds readable "
                 "content (a search result, a fetched page, a prior extraction)."
             )
-        answer = self.llm.ask(question, [text], caller="sem_extract").strip()
-        if is_unknown(answer):
+        raw = self.llm.ask(question, [text], caller="sem_extract").strip()
+        try:
+            pairs = _parse_extraction_response(raw)
+        except _ExtractionParseError as e:
             return ExecutionResult(
                 success=False,
-                error="sem_extract: UNKNOWN",
+                error=(
+                    f"sem_extract: model output did not parse as the "
+                    f"expected JSON shape ({e}). Raw response: {raw[:300]!r}"
+                ),
             )
-        value = bind_auto(answer, sources=list(text_entity.sources))
-        if isinstance(value, list):
-            summary = f"→ list[{len(value)}] " + ", ".join(
-                f'"{_truncate(e.value, 80)}"' for e in value[:3]
+        if not pairs:
+            return ExecutionResult(
+                success=False,
+                error="sem_extract: model returned an empty response.",
             )
+        if all(is_unknown(a) for a, _ in pairs):
+            return ExecutionResult(success=False, error="sem_extract: UNKNOWN")
+        # Source segments — for multi-fetch values the body is structured
+        # as `--- SOURCE N ---\n<body>` and `text_entity.sources` holds
+        # the corresponding Source objects in order. For single-source
+        # text, the whole `text` is the only segment.
+        segments = _split_source_segments(text, text_entity.sources)
+        item_entities: list[Entity] = []
+        for answer, excerpt in pairs:
+            if is_unknown(answer):
+                # The model was asked for a list and returned UNKNOWN
+                # for one item — drop it; the rest of the list still
+                # ships if non-empty.
+                continue
+            if not excerpt.strip():
+                return ExecutionResult(
+                    success=False,
+                    error=(
+                        f"sem_extract: answer {answer!r} has no excerpt — "
+                        f"every answer must come with a verbatim quote "
+                        f"from the source."
+                    ),
+                )
+            matched = _find_matching_source(excerpt, segments)
+            if matched is None:
+                return ExecutionResult(
+                    success=False,
+                    error=(
+                        f"sem_extract: excerpt is not verbatim in the "
+                        f"input text — the model either fabricated or "
+                        f"paraphrased.\n"
+                        f"  [answer]: {answer!r}\n"
+                        f"  [excerpt]: {_truncate(excerpt, 400)!r}\n"
+                        f"  [hint]: rewrite the question so the model "
+                        f"can quote a literal span from the source, or "
+                        f"point at a different source."
+                    ),
+                )
+            src = matched.with_passage(excerpt)
+            item_entities.append(Entity(value=answer, sources=[src]))
+        if not item_entities:
+            return ExecutionResult(success=False, error="sem_extract: UNKNOWN")
+        value: Entity | list[Entity]
+        if len(pairs) == 1 and len(item_entities) == 1:
+            value = item_entities[0]
+            summary = f'→ "{value.value}"\n   excerpt: {_truncate(value.sources[0].passage, 300)!r}'
         else:
-            grounding = _find_grounding(answer, text)
-            summary = f'→ "{answer}"'
-            if grounding:
-                summary += f"\n   grounded in: …{_truncate(grounding, 300)}…"
+            value = item_entities
+            preview = ", ".join(f'"{_truncate(e.value, 60)}"' for e in value[:3])
+            summary = f"→ list[{len(value)}] {preview}"
         return ExecutionResult(success=True, value=value, content_summary=summary)
-
-    def _sem_summarize(self, args: list[Entity]) -> ExecutionResult:
-        if len(args) != 1:
-            raise PrimitiveError("sem_summarize requires (text)")
-        text = args[0].value
-        if not text.strip():
-            raise PrimitiveError("sem_summarize: empty input")
-        summary_text = self.llm.generate(
-            f"Summarize the TEXT in 3-4 sentences.\nTEXT:\n{text}",
-            caller="sem_summarize",
-        ).strip()
-        if not summary_text:
-            return ExecutionResult(
-                success=False,
-                error="sem_summarize: empty summary",
-            )
-        value = bind_auto(summary_text, sources=list(args[0].sources))
-        return ExecutionResult(
-            success=True, value=value, content_summary=_truncate(summary_text, 400)
-        )
 
     def _sem_judge(self, args: list[Entity]) -> ExecutionResult:
         if len(args) != 2:
@@ -707,6 +991,405 @@ def _last_path_segment(url: str) -> str:
     return path.rstrip("/").rsplit("/", 1)[-1]
 
 
+# Extensions we recognize on URL path segments. If the URL already ends
+# in one of these, we keep it; otherwise we infer from Content-Type or
+# magic bytes. Limited to the formats the agent actually consumes via
+# `python` / `inspect` / `read_table`.
+_KNOWN_EXTENSIONS = frozenset({
+    ".xlsx", ".xls", ".csv", ".tsv", ".pdf", ".json", ".jsonl",
+    ".html", ".htm", ".zip", ".parquet", ".png", ".jpg", ".jpeg",
+    ".txt", ".xml", ".md",
+})
+
+
+# Maps lowercased Content-Type leaf to extension. Wildcard entries with
+# trailing keywords are matched via substring on the right-hand side
+# below — kept simple instead of a generic mime-type lib.
+_CTYPE_TO_EXT: dict[str, str] = {
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.ms-excel": ".xls",
+    "text/csv": ".csv",
+    "text/tab-separated-values": ".tsv",
+    "application/pdf": ".pdf",
+    "application/json": ".json",
+    "application/x-ndjson": ".jsonl",
+    "text/html": ".html",
+    "application/zip": ".zip",
+    "application/x-parquet": ".parquet",
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "text/plain": ".txt",
+    "application/xml": ".xml",
+    "text/xml": ".xml",
+    "text/markdown": ".md",
+}
+
+
+def _format_size(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n / 1:.1f} {unit}".replace(".0 ", " ")
+        n //= 1024
+    return f"{n} TB"
+
+
+def _inspect_body(path: str, kind: str, size: int, head: bytes) -> str:
+    """Format-specific body lines for `inspect`. Caller has already
+    rendered path / type / size; this returns the format-specific
+    sample (sheet list, headers, page count, etc.)."""
+    del size  # already rendered by caller; here for future use
+
+    if kind in ("xlsx", "xls"):
+        return _inspect_xlsx(path)
+    if kind in ("csv", "tsv"):
+        return _inspect_csv(path, "\t" if kind == "tsv" else ",")
+    if kind == "pdf":
+        return _inspect_pdf(path)
+    if kind in ("json", "jsonl"):
+        return _inspect_json(path, lines=(kind == "jsonl"))
+    if kind == "parquet":
+        return _inspect_parquet(path)
+    # Unknown — show hexdump of first 64 bytes.
+    hexes = " ".join(f"{b:02x}" for b in head[:64])
+    return f"first bytes (hex): {hexes}"
+
+
+def _inspect_xlsx(path: str) -> str:
+    try:
+        import openpyxl  # type: ignore[import]
+    except ImportError as e:
+        raise PrimitiveError(f"inspect: openpyxl not installed: {e}") from e
+    try:
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    except Exception as e:  # noqa: BLE001
+        # openpyxl is fragile against non-standard styles (common in
+        # publisher workbooks like ONS / Eurostat / OECD): a malformed
+        # Fill / Font element raises TypeError before sheet
+        # enumeration. XLSX is a zip; fall back to listing sheets via
+        # `xl/workbook.xml` directly so the agent at least sees the
+        # structure and can target a specific sheet via `read_table`.
+        return _inspect_xlsx_zip_fallback(path, openpyxl_error=str(e))
+    try:
+        lines: list[str] = ["sheets:"]
+        sheet_summaries: list[tuple[str, int, int]] = []
+        for name in wb.sheetnames:
+            ws = wb[name]
+            rows = ws.max_row or 0
+            cols = ws.max_column or 0
+            lines.append(f"  - {name} ({rows} rows × {cols} cols)")
+            sheet_summaries.append((name, rows, cols))
+        if sheet_summaries:
+            first_name = sheet_summaries[0][0]
+            ws = wb[first_name]
+            sample_rows: list[list[str]] = []
+            try:
+                for row in ws.iter_rows(min_row=1, max_row=5, values_only=True):
+                    sample_rows.append(["" if v is None else str(v) for v in row])
+            except Exception as e:  # noqa: BLE001
+                # Sheet enumeration succeeded but row iteration tripped
+                # on something. Surface what we have and explain.
+                lines.append(
+                    f"(could not sample first sheet {first_name!r}: {e})"
+                )
+            if sample_rows:
+                lines.append(
+                    f"sample (sheet {first_name!r}, first {len(sample_rows)} rows):"
+                )
+                for r in sample_rows:
+                    lines.append("  " + " | ".join(r))
+        return "\n".join(lines)
+    finally:
+        wb.close()
+
+
+def _inspect_xlsx_zip_fallback(path: str, openpyxl_error: str) -> str:
+    """When openpyxl can't parse the workbook (usually a non-standard
+    style element), enumerate sheets by reading `xl/workbook.xml`
+    directly out of the zip. No row sampling — the agent has to call
+    `read_table(path, sheet=N)` (which retries with calamine if
+    available) for actual rows."""
+    import xml.etree.ElementTree as _ET
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(path) as zf:
+            with zf.open("xl/workbook.xml") as fh:
+                root = _ET.parse(fh).getroot()
+    except (zipfile.BadZipFile, KeyError, _ET.ParseError) as e:
+        return (
+            f"(failed to parse XLSX: openpyxl error: "
+            f"{_truncate(openpyxl_error, 200)}; "
+            f"zip fallback also failed: {e})"
+        )
+    # The sheets element is namespaced; match suffix-only.
+    sheet_names: list[str] = []
+    for elem in root.iter():
+        tag = elem.tag.rsplit("}", 1)[-1]
+        if tag == "sheet":
+            name = elem.attrib.get("name")
+            if name:
+                sheet_names.append(name)
+    if not sheet_names:
+        return f"(no sheets found in workbook.xml; openpyxl error: {_truncate(openpyxl_error, 200)})"
+    lines = [
+        "(openpyxl could not parse workbook styles — falling back to zip peek)",
+        f"openpyxl error: {_truncate(openpyxl_error, 200)}",
+        "sheets:",
+    ]
+    for n in sheet_names:
+        lines.append(f"  - {n}")
+    lines.append(
+        "(no row sample available via fallback. Use "
+        "`read_table(path, sheet=\"<name>\")` to read rows; if that also "
+        "fails, try `python(\"import pandas as pd; "
+        "df = pd.read_excel(path, sheet_name='<name>', engine='calamine'); "
+        "print(df.head().to_string())\")` — the calamine engine is more "
+        "tolerant of non-standard styles.)"
+    )
+    return "\n".join(lines)
+
+
+def _inspect_csv(path: str, delim: str) -> str:
+    import csv as _csv
+
+    rows: list[list[str]] = []
+    headers: list[str] = []
+    with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+        reader = _csv.reader(fh, delimiter=delim)
+        for i, row in enumerate(reader):
+            if i == 0:
+                headers = row
+            rows.append(row)
+            if i >= 5:
+                break
+    if not rows:
+        return "(empty file)"
+    lines = [f"columns ({len(headers)}): {headers}"]
+    if len(rows) > 1:
+        lines.append("sample (first 5 data rows):")
+        for r in rows[1:6]:
+            lines.append("  " + " | ".join(r))
+    return "\n".join(lines)
+
+
+def _inspect_pdf(path: str) -> str:
+    try:
+        import pypdf  # type: ignore[import]
+    except ImportError as e:
+        raise PrimitiveError(f"inspect: pypdf not installed: {e}") from e
+    reader = pypdf.PdfReader(path)
+    page_count = len(reader.pages)
+    first_page_text = ""
+    if page_count:
+        try:
+            first_page_text = (reader.pages[0].extract_text() or "")[:1000]
+        except Exception:  # noqa: BLE001
+            first_page_text = "(failed to extract first page)"
+    return f"pages: {page_count}\nfirst page (first 1000 chars):\n{first_page_text}"
+
+
+def _inspect_json(path: str, lines: bool) -> str:
+    if lines:
+        # JSONL: count lines + sample first 3.
+        sample: list[str] = []
+        total = 0
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for i, ln in enumerate(fh):
+                total += 1
+                if i < 3:
+                    sample.append(ln.rstrip())
+        return f"records: {total}\nfirst 3:\n" + "\n".join(sample)
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        try:
+            data = json.load(fh)
+        except json.JSONDecodeError as e:
+            return f"(invalid JSON: {e})"
+    if isinstance(data, dict):
+        keys = list(data.keys())
+        return f"top-level: dict with {len(keys)} keys: {keys[:20]}"
+    if isinstance(data, list):
+        return f"top-level: list of {len(data)}"
+    return f"top-level: {type(data).__name__} = {str(data)[:200]}"
+
+
+def _inspect_parquet(path: str) -> str:
+    try:
+        import pyarrow.parquet as _pq  # type: ignore[import]
+    except ImportError as e:
+        raise PrimitiveError(f"inspect: pyarrow not installed: {e}") from e
+    md = _pq.read_metadata(path)
+    schema = md.schema
+    cols = [schema.column(i).name for i in range(schema.num_columns)]
+    return f"rows: {md.num_rows}\ncolumns ({len(cols)}): {cols}"
+
+
+def _read_table_rows(
+    path: str, ext: str, sheet: str, range_str: str
+) -> list[dict]:
+    """Read a tabular file as a list of row dicts. XLSX / CSV / TSV /
+    Parquet supported. Sheet / range optional (XLSX only)."""
+    if ext in (".xlsx", ".xls"):
+        try:
+            import openpyxl  # type: ignore[import]
+        except ImportError as e:
+            raise PrimitiveError(
+                f"read_table: openpyxl not installed: {e}"
+            ) from e
+        try:
+            wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        except Exception as e:  # noqa: BLE001
+            # openpyxl can't parse workbook (style element issue
+            # common in ONS / Eurostat publisher files). Fall back
+            # to pandas with the calamine engine, which is far more
+            # tolerant of non-standard styles.
+            return _read_xlsx_via_pandas_fallback(
+                path, sheet, openpyxl_error=str(e)
+            )
+        try:
+            if sheet:
+                if sheet.isdigit():
+                    ws = wb.worksheets[int(sheet)]
+                else:
+                    ws = wb[sheet]
+            else:
+                ws = wb.worksheets[0]
+            iterator = (
+                ws[range_str].__iter__()
+                if range_str
+                else ws.iter_rows(values_only=True)
+            )
+            rows_iter = []
+            for r in iterator:
+                if range_str:
+                    rows_iter.append(tuple(c.value for c in r))
+                else:
+                    rows_iter.append(r)
+            if not rows_iter:
+                return []
+            headers = [str(v) if v is not None else "" for v in rows_iter[0]]
+            out: list[dict] = []
+            for r in rows_iter[1:]:
+                out.append(
+                    {
+                        headers[i] if i < len(headers) else f"col{i}":
+                        ("" if v is None else _to_jsonable(v))
+                        for i, v in enumerate(r)
+                    }
+                )
+            return out
+        finally:
+            wb.close()
+    if ext in (".csv", ".tsv"):
+        import csv as _csv
+
+        delim = "\t" if ext == ".tsv" else ","
+        with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+            reader = _csv.DictReader(fh, delimiter=delim)
+            return list(reader)
+    if ext == ".parquet":
+        try:
+            import pyarrow.parquet as _pq  # type: ignore[import]
+        except ImportError as e:
+            raise PrimitiveError(
+                f"read_table: pyarrow not installed: {e}"
+            ) from e
+        return _pq.read_table(path).to_pylist()
+    raise PrimitiveError(
+        f"read_table: unsupported extension {ext!r} for {path}. "
+        f"Supported: .xlsx, .csv, .tsv, .parquet."
+    )
+
+
+def _read_xlsx_via_pandas_fallback(
+    path: str, sheet: str, openpyxl_error: str
+) -> list[dict]:
+    """Read an XLSX via pandas when openpyxl can't parse it. Tries
+    calamine first (most tolerant of non-standard styles), falls back
+    to default pandas engine, finally surfaces a clean error pointing
+    the agent at `python` if neither works."""
+    try:
+        import pandas as _pd  # type: ignore[import]
+    except ImportError as e:
+        raise PrimitiveError(
+            f"read_table: openpyxl failed parsing the workbook "
+            f"({openpyxl_error}); pandas not installed for fallback: {e}"
+        ) from e
+
+    sheet_arg: Any = 0
+    if sheet:
+        sheet_arg = int(sheet) if sheet.isdigit() else sheet
+
+    last_err: Exception | None = None
+    for engine in ("calamine", "openpyxl"):
+        try:
+            df = _pd.read_excel(path, sheet_name=sheet_arg, engine=engine)
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            continue
+        # Coerce timestamps / NaN / numpy scalars before JSON.
+        records = df.where(_pd.notnull(df), None).to_dict(orient="records")
+        return [
+            {k: _to_jsonable(v) for k, v in row.items()}
+            for row in records
+        ]
+    raise PrimitiveError(
+        f"read_table: openpyxl failed ({_truncate(openpyxl_error, 200)}); "
+        f"pandas fallback also failed (last engine error: {last_err}). "
+        f"Try `python(\"import pandas as pd; df = pd.read_excel('{path}', "
+        f"sheet_name='{sheet or 0}', engine='calamine'); print(df.head().to_string())\")` "
+        f"directly to surface the underlying error."
+    )
+
+
+def _to_jsonable(value: Any) -> Any:
+    """Coerce non-jsonable cell values (datetimes, Decimals, etc.) to
+    strings so JSON serialization doesn't choke."""
+    import datetime as _dt
+    import decimal as _dec
+
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    if isinstance(value, (_dt.date, _dt.datetime, _dt.time)):
+        return value.isoformat()
+    if isinstance(value, _dec.Decimal):
+        return str(value)
+    return str(value)
+
+
+def _infer_extension(url: str, ctype: str, head_bytes: bytes) -> str:
+    """Pick a file extension based on URL path → Content-Type → magic
+    bytes → ``.bin``. Always returns a leading-dot extension."""
+    # 1. URL path segment with a known extension wins.
+    segment = _last_path_segment(url)
+    if segment:
+        _, segment_ext = os.path.splitext(segment)
+        if segment_ext.lower() in _KNOWN_EXTENSIONS:
+            return segment_ext.lower()
+    # 2. Content-Type lookup. Strip parameters like `; charset=utf-8`.
+    ctype_main = (ctype or "").split(";", 1)[0].strip().lower()
+    if ctype_main in _CTYPE_TO_EXT:
+        return _CTYPE_TO_EXT[ctype_main]
+    # 3. Magic bytes — short list of formats the agent commonly sees.
+    head = head_bytes[:16]
+    if head.startswith(b"%PDF"):
+        return ".pdf"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if head.startswith(b"PAR1"):
+        return ".parquet"
+    if head.startswith(b"PK\x03\x04"):
+        # Either a generic zip or an XLSX (zip with `xl/` directory).
+        # Peek at the central directory to disambiguate without
+        # extracting; cheap and correct on well-formed XLSX.
+        if b"xl/" in head_bytes[:4096]:
+            return ".xlsx"
+        return ".zip"
+    # 4. Fallback.
+    return ".bin"
+
+
 def _unique_target_path(directory: str, name: str) -> str:
     """Return a path that doesn't already exist under `directory`. If
     `name` collides, append `-1`, `-2`, ... before the extension."""
@@ -728,6 +1411,169 @@ def _truncate(text: str, limit: int) -> str:
     if len(clean) <= limit:
         return clean
     return clean[:limit] + "…"
+
+
+# ---- sem_extract excerpt validation -------------------------------------
+
+
+class _ExtractionParseError(Exception):
+    pass
+
+
+_SOURCE_HEADER_RE = re.compile(r"^---\s*SOURCE\s+(\d+)\s*---\s*$", re.MULTILINE)
+_EXCERPT_LENIENT_CAP = 2000  # generous; extreme excerpts get clipped before matching
+# Multi-block matching tolerance:
+#   - At least `_EXCERPT_COVERAGE` fraction of the (normalized) excerpt
+#     must be covered by qualifying matching blocks against the source.
+#   - Each contributing block must be at least `_EXCERPT_MIN_BLOCK_FLOOR`
+#     chars (after normalization) so a long fabrication can't pass by
+#     accumulating many short common phrases.
+# Together these catch verbatim spans that the model spliced together
+# with `...` (or any other dropped material) without needing a regex
+# for ellipsis: punctuation normalization removes the marker, the gap
+# becomes whitespace, and `get_matching_blocks` finds the two real
+# spans separately and sums them.
+_EXCERPT_COVERAGE = 0.85
+_EXCERPT_MIN_BLOCK_FLOOR = 16
+
+
+def _parse_extraction_response(raw: str) -> list[tuple[str, str]]:
+    """Parse the JSON response from `LLMInterface.ask`. Accepts either a
+    single `{"answer": ..., "excerpt": ...}` object or a list of them.
+    Returns a list of (answer, excerpt) tuples — single-answer responses
+    yield a one-element list. Models that ignore the format and emit a
+    bare string fall through to a parse error so the caller can surface
+    a clear redirect."""
+    text = raw.strip()
+    if text.startswith("```"):
+        # Strip a fence that the model may have wrapped its JSON in.
+        body = text.strip("`")
+        # Drop a leading `json` language tag if present.
+        if body.lower().startswith("json"):
+            body = body[4:]
+        text = body.strip().strip("`").strip()
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise _ExtractionParseError(f"not valid JSON: {e}") from e
+    if isinstance(parsed, dict):
+        items = [parsed]
+    elif isinstance(parsed, list):
+        items = parsed
+    else:
+        raise _ExtractionParseError(
+            f"top-level JSON must be an object or array, got {type(parsed).__name__}"
+        )
+    out: list[tuple[str, str]] = []
+    for i, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise _ExtractionParseError(
+                f"item {i} is not an object (got {type(item).__name__})"
+            )
+        if "answer" not in item:
+            raise _ExtractionParseError(f"item {i} missing required key 'answer'")
+        answer = str(item.get("answer", "")).strip()
+        excerpt = str(item.get("excerpt", "")).strip()
+        if len(excerpt) > _EXCERPT_LENIENT_CAP:
+            excerpt = excerpt[:_EXCERPT_LENIENT_CAP]
+        out.append((answer, excerpt))
+    return out
+
+
+def _split_source_segments(
+    text: str, sources: list[Source]
+) -> list[tuple[Source, str]]:
+    """Pair each `Source` with the segment of `text` it produced.
+
+    For multi-fetch values, `text` is structured as
+    `--- SOURCE 1 ---\\n<body1>\\n\\n--- SOURCE 2 ---\\n<body2>` etc., and
+    `sources` contains one Source per segment in order.
+
+    For single-source values (one fetch, one web_search item, a prior
+    sem_extract output), the whole `text` is the only segment.
+
+    When the marker count and source count don't line up (e.g. `text`
+    came from a transformation we don't model), each source is paired
+    with the full text — fuzzy matching will still find the excerpt in
+    whichever segment actually contains it.
+    """
+    if not sources:
+        # No upstream provenance — synthesize one anchored to the text
+        # content itself so excerpt matching can still anchor and the
+        # result can carry a source-of-record.
+        return [(Source.from_code("text", text[:200], text), text)]
+    headers = list(_SOURCE_HEADER_RE.finditer(text))
+    if not headers or len(headers) != len(sources):
+        return [(src, text) for src in sources]
+    segments: list[tuple[Source, str]] = []
+    for i, m in enumerate(headers):
+        start = m.end()
+        end = headers[i + 1].start() if i + 1 < len(headers) else len(text)
+        segments.append((sources[i], text[start:end]))
+    return segments
+
+
+_PUNCT_RE = re.compile(r"[^\w\s]+", re.UNICODE)
+
+
+def _normalize_for_match(text: str) -> str:
+    """Lowercase, drop punctuation, collapse whitespace. Produces a
+    stable shape for substring / fuzzy matching — the goal is to make
+    the excerpt check tolerant of HTML scraping noise (NBSP, smart
+    quotes, hyphens, parentheses) without losing the actual wording.
+    Word characters and spaces are preserved; everything else
+    (`.,;:!?'"\\(\\)\\[\\]/—…`) becomes whitespace and then gets
+    collapsed."""
+    cleaned = _PUNCT_RE.sub(" ", text.lower())
+    return " ".join(cleaned.split()).strip()
+
+
+def _is_excerpt_match(excerpt: str, segment: str) -> bool:
+    """Return True if `excerpt` plausibly came from `segment`.
+
+    Two layers:
+      1. literal substring after whitespace-normalize + lowercase +
+         punctuation-strip — the common case (handles HTML scraping
+         noise: NBSPs, line breaks, double-spaces, smart quotes,
+         em-dashes, etc.).
+      2. multi-block fuzzy: aggregate over every contiguous matching
+         block between the normalized excerpt and segment. Blocks are
+         monotonic in both strings (`SequenceMatcher.get_matching_blocks`
+         guarantees order), so this catches verbatim spans the model
+         spliced together with `...` or other dropped material — the
+         excerpt is reconstructible as a concatenation of real source
+         spans. Accept when the qualifying blocks (each at least
+         `_EXCERPT_MIN_BLOCK_FLOOR` chars) cover at least
+         `_EXCERPT_COVERAGE` of the excerpt.
+    """
+    norm_excerpt = _normalize_for_match(excerpt)
+    if not norm_excerpt:
+        return False
+    norm_segment = _normalize_for_match(segment)
+    if not norm_segment:
+        return False
+    if norm_excerpt in norm_segment:
+        return True
+    from difflib import SequenceMatcher
+
+    sm = SequenceMatcher(None, norm_excerpt, norm_segment, autojunk=False)
+    blocks = sm.get_matching_blocks()  # always ends with a sentinel size=0
+    qualifying_total = sum(
+        b.size for b in blocks if b.size >= _EXCERPT_MIN_BLOCK_FLOOR
+    )
+    return qualifying_total >= int(len(norm_excerpt) * _EXCERPT_COVERAGE)
+
+
+def _find_matching_source(
+    excerpt: str, segments: list[tuple[Source, str]]
+) -> Source | None:
+    """Return the Source whose segment contains `excerpt` under
+    whitespace-normalized matching with edit-distance tolerance.
+    None when no segment matches — caller surfaces a clear failure."""
+    for src, segment in segments:
+        if _is_excerpt_match(excerpt, segment):
+            return src
+    return None
 
 
 _URL_RE = re.compile(r'https?://[^\s\'"<>\]}]+')

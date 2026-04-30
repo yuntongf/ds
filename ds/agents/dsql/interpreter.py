@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import uuid
 from dataclasses import dataclass, field
@@ -9,13 +10,14 @@ from .assignment import AssignmentChecker
 from .ast_nodes import (
     AliasLine,
     Arg,
+    AssertLine,
     ForLine,
     Line,
     PrimitiveLine,
     ReturnLine,
     SubLine,
 )
-from .binding import bind_auto
+from .binding import bind_scalar
 from .code_generator import (
     CodeGenerationError,
     CodeGenerator,
@@ -26,11 +28,6 @@ from .cost import CostTracker
 from .interfaces.llm import is_unknown
 from .predicates import evaluate as evaluate_predicate
 from .primitives import PrimitiveError, PrimitiveSet, run_sem_filter
-from .reconciliation import (
-    BranchRecord,
-    ReconciliationContext,
-    TraceEvent,
-)
 from .sinks import LogEvent, LogSink, NullSink
 from .static_pool import StaticPool
 from .symbol_table import SymbolTable
@@ -58,22 +55,158 @@ class RepeatedFailure(InterpreterError):
     approach."""
 
 
+class UnproductiveStreak(InterpreterError):
+    """Raised when the LLM produces N unproductive turns in a row — a
+    "turn" being unproductive when the codegen exhausted parse-error
+    retries (no parseable code) OR returned a program containing only
+    comments and no executable lines. Unproductive turns don't burn the
+    main `call_count` budget, but a streak of them means the LLM is
+    stuck and the scope should bail out so the parent can pivot."""
+
+
 @dataclass
 class InterpreterConfig:
+    # Default per-scope turn budget, applied when no per-depth override
+    # exists. See `calls_for(depth)`.
     max_calls: int = 30
+    # Per-depth turn budget. Keys are INTERPRETER depths (1 = d=0
+    # Decomposer's scope, 3 = d=2 Executor's scope). Missing keys fall
+    # back to `max_calls`. Example:
+    #     max_calls_per_depth={1: 10, 2: 15, 3: 20}
+    max_calls_per_depth: dict[int, int] = field(default_factory=dict)
+    # Default cap on the number of DSQL statements one turn may emit
+    # (comments don't count). 0 / None = unbounded. Per-depth override
+    # below; this is the fallback.
+    max_lines_per_turn: int = 0
+    # Per-depth statement cap, same key convention as max_calls_per_depth.
+    max_lines_per_turn_per_depth: dict[int, int] = field(default_factory=dict)
     # Depth budget. Depth 0 is the interpreter's synthetic root (no LLM
-    # turns). The LLM gets 4 nesting levels (depths 1 → 2 → 3 → 4):
-    #   1 — entry plan; pure decomposition, no diversification
-    #   2 — sub-plan; may decompose further OR diversify across sources
-    #   3 — sub-plan; may decompose further OR diversify across sources
-    #   4 — leaf; primitives only, no `sub`
-    max_depth: int = 5
+    # turn). The LLM gets up to 4 layered roles at depths 1 → 4:
+    #   1 — d=0 Decomposer:   LLM entry; plan + dispatch hops, math
+    #                         via `python`. Spawns `sub` to the
+    #                         Rewriter.
+    #   2 — d=1 Rewriter:     refines a hop into subagent goal(s);
+    #                         scouts via web_search; spawns `sub` to
+    #                         the Executor; can compose / pick across
+    #                         multiple subagent answers.
+    #   3 — d=2 Executor:     drives primitives (web_search, fetch,
+    #                         sem_extract, ...). May `sub` once more
+    #                         (or use `for x in xs:` fan-out) when
+    #                         the task is genuinely multi-hop.
+    #   4 — d=3 Sub-Executor: leaf — same primitive surface as the
+    #                         Executor but cannot `sub`. Spawned by
+    #                         the Executor's sub / for-loop.
+    #                         `max_depth=4` blocks `sub` here.
+    max_depth: int = 4
+    # Per-scope cap on how many `sub` statements one scope may spawn.
+    # Keys are INTERPRETER depths (the depth of the scope DOING the
+    # spawning). Missing keys = unlimited (subject only to `max_depth`
+    # and `max_calls_per_depth`). Used to cap the Rewriter's fan-out:
+    #     max_child_subs_per_depth={2: 4}
+    # caps the d=1 Rewriter at 4 child subs per scope. `max_depth=3`
+    # already prevents the d=2 Executor from spawning at all, so the
+    # only depth where a runtime cap is meaningful is depth 1 or 2.
+    max_child_subs_per_depth: dict[int, int] = field(default_factory=dict)
     max_consecutive_repeat_failures: int = 2
-    # The most recent N history entries render in full (multi-line bodies,
-    # full fetched-page previews, child sub histories). Older entries
-    # collapse to one line each — keeps the prompt bounded as the scope
-    # accumulates turns. Set to None / 0 to disable compaction.
-    history_verbose_window: int = 8
+    # Cap on consecutive UNPRODUCTIVE turns — turns where the codegen
+    # exhausted its parse-error retries OR the LLM emitted only comments
+    # and no executable lines. Unproductive turns don't count against
+    # `call_count`, but a streak this long means the LLM is stuck and
+    # the scope bails out via `UnproductiveStreak` so the parent can
+    # pivot. Default 3 leaves room for a thinking turn between two
+    # productive ones without burning out the scope.
+    max_consecutive_unproductive_turns: int = 3
+    # Inside-scope history rendering: the last N non-comment entries
+    # show their `content_summary` output; older successful entries
+    # show CODE ONLY (drops search snippets, fetched bodies, exec
+    # stdout, etc. that are stale for planning the next turn).
+    # Failed entries ALWAYS show their error regardless of position
+    # — so the LLM can still learn from past mistakes. Set to None /
+    # 0 to disable the window (every successful entry shows output).
+    history_verbose_window: int | None = 3
+
+    def calls_for(self, depth: int) -> int:
+        """Turn budget at this scope depth. Per-depth overrides win;
+        otherwise fall back to `max_calls`."""
+        return self.max_calls_per_depth.get(depth, self.max_calls)
+
+    def lines_for(self, depth: int) -> int:
+        """Per-turn statement cap at this scope depth. 0 means
+        unbounded. Per-depth overrides win; otherwise fall back to
+        `max_lines_per_turn`."""
+        return self.max_lines_per_turn_per_depth.get(depth, self.max_lines_per_turn)
+
+
+@dataclass
+class _GraphEdge:
+    """One edge in a scope's variable dependency graph.
+
+    Represents a single successful binding `output = <call>(...)` and
+    records WHICH variables that call read (`inputs`) so a backward walk
+    can reconstruct the pipeline.
+    """
+
+    output: str
+    inputs: list[str]
+    line_repr: str
+    step: int
+
+
+class VariableGraph:
+    """Per-scope DAG: producer[var] is the edge that bound `var`.
+
+    Only successful assignments are recorded (the assignment checker
+    must have passed). Static-pool reads count as input edges — the
+    backward walk simply terminates at any input that has no producer
+    in this scope (e.g. a static-pool var produced by a sibling).
+
+    `pipeline_for(var)` reports ONLY the LOCAL execution trace of this
+    scope — the lines that this scope itself ran to bind `var` (and
+    transitively its inputs). Code that ran inside a child `sub` scope
+    is NOT inlined here; it lives on the returned value's
+    `Entity.pipeline`, accessible directly on the binding. This keeps
+    each scope's pipeline tied to what THAT scope did, not what
+    happened across the boundary.
+    """
+
+    def __init__(self) -> None:
+        self.producer: dict[str, _GraphEdge] = {}
+
+    def record(
+        self,
+        output: str,
+        inputs: list[str],
+        line_repr: str,
+        step: int,
+    ) -> None:
+        if not output:
+            return
+        self.producer[output] = _GraphEdge(
+            output=output,
+            inputs=inputs,
+            line_repr=line_repr,
+            step=step,
+        )
+
+    def pipeline_for(self, var: str) -> list[str]:
+        """Walk back from `var`, collect every reachable edge, emit in
+        execution order. Local code only — sub edges contribute their
+        own `sub "..."` line, not the child's internals."""
+        seen: set[str] = set()
+        edges: list[_GraphEdge] = []
+        stack = [var]
+        while stack:
+            v = stack.pop()
+            if v in seen or v not in self.producer:
+                continue
+            seen.add(v)
+            edge = self.producer[v]
+            edges.append(edge)
+            for inp in edge.inputs:
+                if inp not in seen:
+                    stack.append(inp)
+        edges.sort(key=lambda e: e.step)
+        return [edge.line_repr for edge in edges]
 
 
 @dataclass
@@ -127,83 +260,152 @@ class ExecutionHistory:
             self.entries[-1].child_history = child_history
 
     def as_text(self, keep_verbose: int | None = None) -> str:
-        """Render this scope's history.
-
-        If `keep_verbose` is set, only the LAST `keep_verbose` entries
-        render in full. Older entries collapse to a single line each
-        (status + line + first non-empty body line, truncated). Fetched-
-        page bodies and nested child-scope histories drop entirely on
-        the compact entries — the LLM rarely re-reads them and they
-        dominate prompt size after a dozen turns. `None` (or non-positive)
-        disables compaction (full rendering for every entry)."""
-        return self._render_entries(self.entries, indent=0, keep_verbose=keep_verbose)
+        """Render this scope's history for the LLM running INSIDE this
+        scope. Code lines for every successful entry; the LAST
+        `keep_verbose` non-comment entries also show their output.
+        Failed entries always show their error so the LLM can learn
+        from past mistakes. `keep_verbose=None` (or 0) shows output
+        for every successful entry.
+        """
+        return self._render_entries(
+            self.entries, indent=0, compressed=False, verbose_window=keep_verbose
+        )
 
     def older_text(self, keep_verbose: int | None = None) -> str:
-        """Render every entry EXCEPT those from the most recent turn.
-
-        The most recent turn is rendered separately by `previous_turn_text`,
-        so the prompt can split it into its own section.
+        """Render every entry EXCEPT those from the most recent turn,
+        for the LLM running INSIDE this scope. The most recent turn is
+        rendered separately by `previous_turn_text` so the prompt can
+        split it into its own section. The `keep_verbose` window
+        applies GLOBALLY across the full history — older entries
+        outside the last-N window show code only.
         """
         if not self.entries:
             return ""
         last_turn = self.entries[-1].turn
         older = [e for e in self.entries if e.turn != last_turn]
-        return self._render_entries(older, indent=0, keep_verbose=keep_verbose)
+        return self._render_entries(
+            older, indent=0, compressed=False, verbose_window=keep_verbose
+        )
 
-    def previous_turn_text(self) -> str:
-        """Render only the entries from the most recent turn (always
-        verbose — this is what the LLM most needs to see)."""
+    def previous_turn_text(self, keep_verbose: int | None = None) -> str:
+        """Render only the entries from the most recent turn for the
+        LLM running INSIDE this scope. The `keep_verbose` window
+        applies GLOBALLY across the full history — entries outside
+        the last-N window show code only, even within the most recent
+        turn (uncommon, but possible if a single turn emits more than
+        N statements)."""
         if not self.entries:
             return ""
         last_turn = self.entries[-1].turn
         latest = [e for e in self.entries if e.turn == last_turn]
-        return self._render_entries(latest, indent=0, keep_verbose=None)
+        return self._render_entries(
+            latest, indent=0, compressed=False, verbose_window=keep_verbose
+        )
 
-    def _render(self, indent: int, keep_verbose: int | None = None) -> str:
-        return self._render_entries(self.entries, indent=indent, keep_verbose=keep_verbose)
+    def lines_only_text(self) -> str:
+        """One-line-per-entry header view of SUCCEEDED entries only:
+        `[step] (status) line_repr`.
+
+        Strips content_summary, error / warning bodies, and any attached
+        child histories. Used to give a CHILD scope visibility into what
+        its parent has executed so far — a cross-scope view, so failed
+        entries drop entirely (the child sees what the parent landed,
+        not what the parent fumbled). Doesn't leak the parent's
+        actual values, fetched content, or extracted answers. The child
+        sees what the parent landed; nothing more.
+        """
+        out: list[str] = []
+        for e in self.entries:
+            if not e.success:
+                continue  # cross-scope view: succeeded entries only
+            status = "WARN" if e.warning else "OK"
+            out.append(f"[{e.step}] ({status}) {e.line_repr}")
+        return "\n".join(out)
+
+    def _render(self, indent: int, compressed: bool = False) -> str:
+        return self._render_entries(self.entries, indent=indent, compressed=compressed)
 
     def _render_entries(
         self,
         entries: list[HistoryEntry],
         indent: int,
-        keep_verbose: int | None = None,
+        compressed: bool = False,
+        verbose_window: int | None = None,
     ) -> str:
+        """Render a scope's history for the LLM prompt.
+
+        Two views, controlled by `compressed`:
+
+        Inside-scope view (`compressed=False`): every successful entry
+        shows its CODE; the last `verbose_window` non-comment entries
+        of the FULL history additionally show their `content_summary`
+        (so recent action context survives, but older snippets /
+        fetched bodies / exec stdout drop). Failed entries always show
+        their error regardless of window position — past mistakes
+        remain visible so the LLM can pivot. `verbose_window=None`
+        (or 0) shows output for every successful entry.
+
+        Cross-scope view (`compressed=True`): only succeeded entries
+        render, and only the code (`line_repr`). Content summaries are
+        dropped, EXCEPT for sub lines whose `content_summary` is the
+        return-value printout (e.g. `→ "Andrew Jackson Jihad"`) —
+        that's the value the parent cares about. Nested child
+        histories within a child render with the same compressed view
+        all the way down.
+        """
         pad = "  " * indent
         out: list[str] = []
-        compact_until = (
-            len(entries) - keep_verbose
-            if keep_verbose is not None and keep_verbose > 0
-            else 0
-        )
-        for i, e in enumerate(entries):
+        # The verbose-window threshold is computed against the FULL
+        # history (`self.entries`), not the slice passed in — so a
+        # caller rendering only "older turns" or only "the most recent
+        # turn" still sees a globally-consistent view of which entries
+        # are recent enough to keep their output.
+        if compressed or verbose_window is None or verbose_window <= 0:
+            window_threshold = 0  # 0 = no threshold, all in-window
+        else:
+            window_threshold = max(0, len(self.entries) - verbose_window)
+        for e in entries:
+            # Cross-scope view drops failed entries entirely — the
+            # parent only needs to see what the child landed.
+            if compressed and not e.success:
+                continue
             if e.warning and e.success:
                 status = "WARN"
             elif e.success:
                 status = "OK"
             else:
                 status = "FAIL"
-            header = f"{pad}[{e.step}] ({status}) {e.line_repr}"
-            if i < compact_until:
-                preview = _first_nonempty_line(e.content_summary or e.error)
-                if preview:
-                    out.append(f"{header}  →  {_truncate_line(preview, 140)}")
+            out.append(f"{pad}[{e.step}] ({status}) {e.line_repr}")
+            if compressed:
+                # Cross-scope: code-only, with one exception — sub
+                # return values (content_summary on entries with
+                # attached child_history) ARE shown, since that's the
+                # printout of the variable the parent gets back.
+                if e.child_history is not None and e.content_summary:
+                    for line in e.content_summary.splitlines():
+                        out.append(f"{pad}    {line}")
+            else:
+                # Inside-scope:
+                # - Failed entries always show their error.
+                # - Successful entries show output ONLY if they're in
+                #   the verbose window (the last N entries globally).
+                if not e.success and e.error:
+                    body = e.error
+                elif e.success and e.step > window_threshold and e.content_summary:
+                    body = e.content_summary
                 else:
-                    out.append(header)
-                # Drop child histories and multi-line bodies on compact
-                # entries — the parent's preview already summarizes the
-                # sub's outcome and the LLM almost never re-reads old
-                # children.
-                continue
-            out.append(header)
-            body = e.content_summary or e.error
-            if body:
-                for line in body.splitlines():
-                    out.append(f"{pad}    {line}")
+                    body = ""
+                if body:
+                    for line in body.splitlines():
+                        out.append(f"{pad}    {line}")
             if e.child_history:
                 out.append(f"{pad}  (child scope:)")
-                out.append(
-                    e.child_history._render(indent + 2, keep_verbose=keep_verbose)
-                )
+                # Nested child histories ALWAYS render compressed —
+                # the current scope is "outside" the child looking in,
+                # regardless of whether THIS scope is being rendered
+                # inside-scope or cross-scope. The compressed view
+                # cascades all the way down.
+                out.append(e.child_history._render(indent + 2, compressed=True))
         return "\n".join(out)
 
     def to_json(self) -> list[dict[str, Any]]:
@@ -229,16 +431,64 @@ class Scope:
     depth: int
     name: str = ""
     call_count: int = 0
-    events: list[TraceEvent] = field(default_factory=list)
+    # Counts `sub` statements this scope has spawned (whether they
+    # succeeded or failed). Enforced against
+    # `InterpreterConfig.max_child_subs_per_depth[scope.depth]` in
+    # `_execute_sub`. Failed spawns still consume the budget — otherwise
+    # the LLM could hammer the budget by retrying bad goals.
+    child_sub_count: int = 0
     last_failed_line: str = ""
     consecutive_repeat_failures: int = 0
+    # Tracks consecutive turns where the LLM either failed to produce
+    # parseable code (codegen raised) or emitted only comments. Reset to
+    # 0 the moment the scope sees a productive turn. Capped by
+    # `InterpreterConfig.max_consecutive_unproductive_turns` —
+    # `_run_scope` raises `UnproductiveStreak` when it crosses.
+    consecutive_unproductive: int = 0
+    # Snapshot of the parent scope's history (line headers only — no
+    # values, errors, or attached child histories) at the moment THIS
+    # scope was spawned. Empty for the root LLM scope. Surfaced to the
+    # child's prompt so it knows what the parent has already tried,
+    # without leaking the parent's bound values.
+    parent_history_lines: str = ""
+    # Persistent Python kernel for this scope. Lazily spawned on the
+    # first `python(...)` call; killed in `_run_scope`'s finally
+    # block. Sub-scopes get their OWN kernel (no sharing) so child
+    # scopes can't see / mutate the parent's Python state. Typed as
+    # `Any` to avoid a forward reference cycle with `primitives.py`.
+    python_kernel: Any = None
+    # Per-scope variable dependency graph. Successful bindings register
+    # edges (output, inputs, line_repr); on `return <var>` the scope's
+    # pipeline_for(var) is computed and shipped across the sub boundary
+    # so the parent can inline the child's code path.
+    var_graph: VariableGraph = field(default_factory=VariableGraph)
 
 
 @dataclass
 class ExecutionTrace:
+    # Joined-scalar view of the returned value. Always an Entity — list
+    # bindings collapse here to a comma-joined scalar so downstream readers
+    # (run loop, sinks, tests asserting `trace.answer.value`) keep working.
     answer: Entity
+    # Shape-preserving view of the returned value. `Entity` for scalar
+    # returns, `list[Entity]` for list returns. The parent's `_execute_sub`
+    # always reads this so whatever shape the child returned flows
+    # through the sub boundary intact (the runtime tracks list-vs-scalar
+    # implicitly).
+    binding: Entity | list[Entity]
     history: ExecutionHistory
     symbol_table: SymbolTable
+    # The scope hit `return` with no argument — forfeit. The parent's
+    # `_execute_sub` treats this as a sub failure (distinct from a child
+    # that returned UNKNOWN), so the parent can pivot rather than wire
+    # an empty answer into downstream work.
+    forfeited: bool = False
+    # The flat DSQL pipeline (line reprs) that produced the returned
+    # variable, walked back through the scope's `var_graph`. Empty for
+    # the root run and for forfeit traces. The parent's `_execute_sub`
+    # ships this in `ExecutionResult.child_pipeline` and the parent
+    # records it as the new edge's `sub_pipeline`.
+    pipeline: list[str] = field(default_factory=list)
 
 
 class Interpreter:
@@ -258,9 +508,21 @@ class Interpreter:
         self.static_pool = StaticPool()
         self.call_stack: list[Scope] = []
         self._fetch_cache: dict[tuple[str, int], ExecutionResult] = {}
-        self._unknown_extract_counts: dict[tuple[str, frozenset[str]], int] = {}
+        # Per-source UNKNOWN counter. Keyed by the text variable's
+        # `source_ids` (frozenset) — NOT by (question, source). So a
+        # source that produced UNKNOWN three times across DIFFERENT
+        # questions trips the same guard as three repeats of one
+        # question. The signal we want to catch is "this source doesn't
+        # carry the answer the agent is looking for," which holds
+        # regardless of how the question is phrased.
+        self._unknown_extract_counts: dict[frozenset[str], int] = {}
         self._max_unknown_per_source = 3
         self.assignment_checker = AssignmentChecker(primitives.llm)
+        # Share the sink with the code generator so it can emit the
+        # rendered prompt before every LLM call. Test fixtures that
+        # don't implement `set_sink` (e.g. `_ScriptedGen`) are skipped.
+        if hasattr(code_gen, "set_sink"):
+            code_gen.set_sink(self.sink)
 
     def run(self, question: str) -> ExecutionTrace:
         """Drive a question through the interpreter.
@@ -302,10 +564,11 @@ class Interpreter:
         try:
             try:
                 trace = self._run_scope(child)
-            except (MaxCallsExceeded, RepeatedFailure) as e:
-                # The LLM scope failed terminally (max_calls hit, or a
-                # nested sub bubbled up RepeatedFailure). Synthesize an
-                # empty trace carrying the partial history so the agent
+            except (MaxCallsExceeded, RepeatedFailure, UnproductiveStreak) as e:
+                # The LLM scope failed terminally (max_calls hit, a
+                # nested sub bubbled up RepeatedFailure, or the LLM got
+                # stuck producing parse errors / comments-only). Synthesize
+                # an empty trace carrying the partial history so the agent
                 # still surfaces SOMETHING instead of crashing.
                 self.sink.emit(
                     LogEvent(
@@ -314,8 +577,10 @@ class Interpreter:
                         data={"reason": str(e), "kind": type(e).__name__},
                     )
                 )
+                empty = Entity(value="", sources=[])
                 trace = ExecutionTrace(
-                    answer=Entity(value="", sources=[]),
+                    answer=empty,
+                    binding=empty,
                     history=child.history,
                     symbol_table=child.symbol_table,
                 )
@@ -344,7 +609,8 @@ class Interpreter:
         )
         try:
             while True:
-                if scope.call_count >= self.config.max_calls:
+                cap = self.config.calls_for(scope.depth)
+                if scope.call_count >= cap:
                     self.sink.emit(
                         LogEvent(
                             kind="scope_fail",
@@ -353,13 +619,16 @@ class Interpreter:
                         )
                     )
                     raise MaxCallsExceeded(
-                        f"scope at depth {scope.depth} exceeded max_calls={self.config.max_calls}"
+                        f"scope at depth {scope.depth} exceeded max_calls={cap}"
                     )
 
                 try:
                     output = self.gen.generate(self._build_context(scope))
                 except CodeGenerationError as e:
-                    scope.call_count += 1
+                    # Parse-error retries exhausted — UNPRODUCTIVE turn:
+                    # don't burn the budget, but track the streak so a
+                    # genuinely-stuck LLM can't loop forever.
+                    self._note_unproductive_turn(scope)
                     scope.history.entries.append(
                         HistoryEntry(
                             step=len(scope.history.entries) + 1,
@@ -378,6 +647,24 @@ class Interpreter:
                     )
                     continue
 
+                if not output.lines:
+                    # Comments-only — ALLOWED, but UNPRODUCTIVE: the
+                    # turn is a pure thought, no executable work, so
+                    # `call_count` stays put. Surface it in the trace
+                    # via `[turn]` so the comment shows in the log.
+                    self._note_unproductive_turn(scope)
+                    self._emit_turn(scope, output)
+                    self.sink.emit(
+                        LogEvent(
+                            kind="thought_turn",
+                            depth=scope.depth,
+                            data={"code": output.code},
+                        )
+                    )
+                    continue
+
+                # Productive turn — reset the streak and tick the budget.
+                scope.consecutive_unproductive = 0
                 scope.call_count += 1
                 self._emit_turn(scope, output)
 
@@ -385,12 +672,36 @@ class Interpreter:
                 if trace is not None:
                     return trace
         finally:
+            # Kill the scope's persistent Python kernel (if one was
+            # spawned by a `python(...)` call). Sub-scopes get fresh
+            # kernels, so we never want this process to outlive the
+            # scope it was created for. Idempotent — `close()` no-ops
+            # if the kernel is already dead.
+            if scope.python_kernel is not None:
+                try:
+                    scope.python_kernel.close()
+                except Exception:  # noqa: BLE001
+                    pass  # teardown is best-effort
+                scope.python_kernel = None
             self.call_stack.pop()
 
     def _run_lines(self, scope: Scope, lines: list[Line]) -> ExecutionTrace | None:
         for line in lines:
             if isinstance(line, ReturnLine):
+                self.sink.emit(
+                    LogEvent(
+                        kind="exec",
+                        depth=scope.depth,
+                        data={"line": _format_line(line)},
+                    )
+                )
                 trace = self._finalize(line, scope)
+                if trace is None:
+                    # Implicit return-judge rejected the answer. The
+                    # failure is already in history; loop back so the
+                    # LLM can pivot on the next turn (the variable is
+                    # still bound for re-use).
+                    return None
                 self.sink.emit(
                     LogEvent(
                         kind="scope_exit",
@@ -399,6 +710,51 @@ class Interpreter:
                     )
                 )
                 return trace
+
+            if isinstance(line, AssertLine):
+                # Standalone `assert(...)` — evaluate the predicate but
+                # NEVER touch the symbol table. A failed assert records
+                # a (FAIL) entry; a passed assert records a (OK) entry.
+                # The previously-bound variable referenced by the
+                # predicate stays available for the next turn either
+                # way, so the LLM can pivot on a wrong-format binding
+                # (e.g. wrap a scalar in a list) without re-fetching.
+                self.sink.emit(
+                    LogEvent(
+                        kind="exec",
+                        depth=scope.depth,
+                        data={"line": _format_line(line)},
+                    )
+                )
+                outcome = self._execute_assert(line, scope)
+                self.sink.emit(
+                    LogEvent(
+                        kind="assert",
+                        depth=scope.depth,
+                        data={
+                            "passed": outcome.passed,
+                            "assert_kind": line.kind,
+                            "expression": line.expression,
+                            "reason": outcome.reason,
+                        },
+                    )
+                )
+                if outcome.passed:
+                    scope.history.record(
+                        line,
+                        ExecutionResult(
+                            success=True, content_summary=outcome.reason or "ok"
+                        ),
+                        turn=scope.call_count,
+                    )
+                    scope.last_failed_line = ""
+                    scope.consecutive_repeat_failures = 0
+                    continue
+                scope.history.record_failure(
+                    line, outcome.reason, turn=scope.call_count
+                )
+                self._note_repeat_failure(scope, line)
+                return None
 
             self.sink.emit(
                 LogEvent(
@@ -434,6 +790,8 @@ class Interpreter:
 
             binding = result.value
             assignment_outcome = self.assignment_checker.check(line, binding)
+            if assignment_outcome.binding is not None:
+                binding = assignment_outcome.binding
             if not assignment_outcome.passed:
                 self.sink.emit(
                     LogEvent(
@@ -475,34 +833,35 @@ class Interpreter:
                     )
                 )
 
-            assert_outcome = self._check_asserts(line, binding, scope)
-            if not assert_outcome.passed:
-                scope.history.record_failure(
-                    line, assert_outcome.reason, turn=scope.call_count
-                )
-                self.sink.emit(
-                    LogEvent(
-                        kind="assert",
-                        depth=scope.depth,
-                        data={
-                            "passed": False,
-                            "assert_kind": assert_outcome.assert_kind,
-                            "expression": assert_outcome.expression,
-                            "reason": assert_outcome.reason,
-                        },
-                    )
-                )
-                self._note_repeat_failure(scope, line)
-                return None
-
             # Successful line — clear the repeat-failure tracker.
             scope.last_failed_line = ""
             scope.consecutive_repeat_failures = 0
 
+            # Record the variable-graph edge BEFORE history. Successful
+            # bindings only — failed lines never produce edges. Sub
+            # edges record their LOCAL line repr; the child's pipeline
+            # rides on the returned binding via `Entity.pipeline`.
+            scope.var_graph.record(
+                output=line.variable,
+                inputs=_input_vars(line),
+                line_repr=_format_line(line),
+                step=len(scope.history.entries) + 1,
+            )
+
+            # If the binding came across a sub boundary it carries the
+            # child's pipeline; attach it to the value(s) so downstream
+            # consumers reading `entity.pipeline` see how the answer was
+            # assembled. Local primitive bindings leave it empty.
+            if result.child_pipeline:
+                if isinstance(binding, list):
+                    for item in binding:
+                        item.pipeline = list(result.child_pipeline)
+                else:
+                    binding.pipeline = list(result.child_pipeline)
+
             scope.history.record(line, result, turn=scope.call_count)
             if isinstance(result.child_history, ExecutionHistory):
                 scope.history.attach_child(result.child_history)
-            scope.events.append(_event_for(line, result, binding))
             self.sink.emit(
                 LogEvent(
                     kind="bind",
@@ -515,6 +874,37 @@ class Interpreter:
                 )
             )
         return None
+
+    def _note_unproductive_turn(self, scope: Scope) -> None:
+        """Track consecutive unproductive turns (parse failure exhausted
+        OR comments-only). Raises `UnproductiveStreak` once the streak
+        crosses `max_consecutive_unproductive_turns`.
+
+        Called only after the unproductive event has been recorded /
+        emitted by the caller — this method is just bookkeeping and
+        the bail-out trigger.
+        """
+        scope.consecutive_unproductive += 1
+        cap = self.config.max_consecutive_unproductive_turns
+        if scope.consecutive_unproductive >= cap:
+            self.sink.emit(
+                LogEvent(
+                    kind="scope_fail",
+                    depth=scope.depth,
+                    data={
+                        "reason": (
+                            f"unproductive streak: {scope.consecutive_unproductive} "
+                            f"turns in a row produced no executable code "
+                            f"(parse failures or comments-only)"
+                        )
+                    },
+                )
+            )
+            raise UnproductiveStreak(
+                f"scope at depth {scope.depth} stalled — "
+                f"{scope.consecutive_unproductive} consecutive unproductive "
+                f"turns (cap={cap})"
+            )
 
     def _note_repeat_failure(self, scope: Scope, line: Line) -> None:
         """Track consecutive identical failed statements.
@@ -559,18 +949,29 @@ class Interpreter:
 
     def _build_context(self, scope: Scope) -> GenerationContext:
         ancestors = [s.goal for s in self.call_stack[:-1]]
+        ancestor_budgets = [
+            (s.call_count, self.config.calls_for(s.depth)) for s in self.call_stack[:-1]
+        ]
         root = self.call_stack[0].goal if self.call_stack else scope.goal
         return GenerationContext(
             goal=scope.goal,
             variables=scope.symbol_table.snapshot(),
+            variable_sources=scope.symbol_table.sources_snapshot(),
             depth=scope.depth,
             history_text=scope.history.older_text(
                 keep_verbose=self.config.history_verbose_window
             ),
-            previous_turn_text=scope.history.previous_turn_text(),
+            previous_turn_text=scope.history.previous_turn_text(
+                keep_verbose=self.config.history_verbose_window
+            ),
             root_question=root,
             ancestor_goals=ancestors,
+            ancestor_turn_budgets=ancestor_budgets,
+            turn_count=scope.call_count,
+            turn_cap=self.config.calls_for(scope.depth),
+            parent_history_lines=scope.parent_history_lines,
             max_depth=self.config.max_depth,
+            max_lines_per_turn=self.config.lines_for(scope.depth),
             static_pool=self.static_pool.snapshot(),
         )
 
@@ -581,7 +982,7 @@ class Interpreter:
                 depth=scope.depth,
                 data={
                     "call_num": scope.call_count,
-                    "max_calls": self.config.max_calls,
+                    "max_calls": self.config.calls_for(scope.depth),
                     "code": output.code,
                 },
             )
@@ -592,11 +993,106 @@ class Interpreter:
             return self._execute_sub(line, scope)
         if isinstance(line, PrimitiveLine):
             return self._execute_primitive(line, scope)
-        if isinstance(line, ForLine):
-            return self._execute_for(line, scope)
         if isinstance(line, AliasLine):
             return self._execute_alias(line, scope)
+        if isinstance(line, ForLine):
+            return self._execute_for(line, scope)
         return ExecutionResult(success=False, error=f"unsupported line: {line!r}")
+
+    def _execute_for(self, line: ForLine, scope: Scope) -> ExecutionResult:
+        """Iterate `line.list_name` (a list-typed binding), executing
+        `line.body` once per item with `line.item_name` bound to the
+        current element. Successful per-iteration results are
+        collected into a list-typed binding for `line.variable`.
+
+        Loop semantics:
+          - Each iteration runs the body in the current scope's
+            symbol table; the loop variable is bound BEFORE the body
+            runs and restored / removed AFTER (so the loop doesn't
+            leak its iteration var beyond the for-line).
+          - Failed iterations are SKIPPED (the for-line records its
+            own success based on whether ANY iteration produced a
+            result).
+          - When every iteration fails, the for-line fails too — the
+            error message lists how many iterations were attempted.
+        """
+        binding = scope.symbol_table.lookup(line.list_name)
+        if binding is None:
+            binding = self.static_pool.lookup(line.list_name)
+        if binding is None:
+            return ExecutionResult(
+                success=False,
+                error=(
+                    f"for: {line.list_name!r} is not bound — declare it "
+                    f"first via a primitive that returns a list (e.g. "
+                    f"`urls = web_search(...)`)."
+                ),
+            )
+        if not isinstance(binding, list):
+            return ExecutionResult(
+                success=False,
+                error=(
+                    f"for: {line.list_name!r} is a scalar, not a list. "
+                    f"`for` only iterates list-valued bindings — re-bind "
+                    f"the source from a list-producing call (e.g. "
+                    f"`web_search`, `list(...)`)."
+                ),
+            )
+        if not binding:
+            return ExecutionResult(
+                success=False,
+                error=f"for: {line.list_name!r} is an empty list",
+            )
+
+        had_prior = scope.symbol_table.is_bound(line.item_name)
+        prior = scope.symbol_table.lookup(line.item_name) if had_prior else None
+
+        results: list[Entity] = []
+        failures: list[str] = []
+        try:
+            for i, item_entity in enumerate(binding):
+                scope.symbol_table.bind(line.item_name, item_entity)
+                result = self._execute_line(line.body, scope)
+                self.sink.emit(
+                    LogEvent(
+                        kind="for_iter",
+                        depth=scope.depth,
+                        data={
+                            "index": i,
+                            "total": len(binding),
+                            "item_name": line.item_name,
+                            "item": _preview(item_entity),
+                            "success": result.success,
+                            "summary": result.content_summary or "",
+                            "error": result.error or "",
+                        },
+                    )
+                )
+                if result.success and isinstance(result.value, Entity):
+                    results.append(result.value)
+                elif result.success and isinstance(result.value, list):
+                    results.extend(result.value)
+                else:
+                    failures.append(result.error or "unknown")
+        finally:
+            if had_prior and prior is not None:
+                scope.symbol_table.bind(line.item_name, prior)
+            else:
+                scope.symbol_table._bindings.pop(line.item_name, None)
+
+        if not results:
+            return ExecutionResult(
+                success=False,
+                error=(
+                    f"for: all {len(binding)} iterations failed. First "
+                    f"error: {failures[0] if failures else 'unknown'}"
+                ),
+            )
+        summary = (
+            f"for {line.item_name} in {line.list_name}: "
+            f"{len(results)} succeeded, {len(failures)} failed"
+        )
+        return ExecutionResult(success=True, value=results, content_summary=summary)
 
     def _execute_alias(self, line: AliasLine, scope: Scope) -> ExecutionResult:
         binding = scope.symbol_table.lookup(line.source_name)
@@ -629,109 +1125,48 @@ class Interpreter:
             success=True, value=binding, content_summary=f"alias → {preview}"
         )
 
-    def _execute_for(self, line: ForLine, scope: Scope) -> ExecutionResult:
-        binding = scope.symbol_table.lookup(line.list_name)
-        if binding is None:
-            binding = self.static_pool.lookup(line.list_name)
-        if binding is None:
-            return ExecutionResult(
-                success=False,
-                error=f"for: {line.list_name!r} is not bound (check spelling)",
-            )
-        if not isinstance(binding, list):
-            return ExecutionResult(
-                success=False,
-                error=(
-                    f"for: {line.list_name!r} is a scalar, not a list — "
-                    f"only list-typed variables can be iterated"
-                ),
-            )
-        if not binding:
-            return ExecutionResult(
-                success=False, error=f"for: {line.list_name!r} is empty"
-            )
-
-        had_prior = scope.symbol_table.is_bound(line.item_name)
-        prior = scope.symbol_table.lookup(line.item_name) if had_prior else None
-
-        results: list[Entity] = []
-        failures: list[str] = []
-        try:
-            for i, item_entity in enumerate(binding):
-                scope.symbol_table.bind(line.item_name, item_entity)
-                result = self._execute_line(line.body, scope)
-                preview = _preview(item_entity)
-                self.sink.emit(
-                    LogEvent(
-                        kind="for_iter",
-                        depth=scope.depth,
-                        data={
-                            "index": i,
-                            "total": len(binding),
-                            "item_name": line.item_name,
-                            "item": preview,
-                            "success": result.success,
-                            "summary": result.content_summary or "",
-                            "error": result.error or "",
-                        },
-                    )
-                )
-                if result.success and isinstance(result.value, Entity):
-                    results.append(result.value)
-                elif result.success and isinstance(result.value, list):
-                    results.extend(result.value)
-                else:
-                    failures.append(result.error or "unknown")
-        finally:
-            if had_prior and prior is not None:
-                scope.symbol_table.bind(line.item_name, prior)
-            else:
-                scope.symbol_table._bindings.pop(line.item_name, None)
-
-        if not results:
-            return ExecutionResult(
-                success=False,
-                error=f"for: all {len(binding)} iterations failed",
-            )
-        summary = (
-            f"for {line.item_name} in {line.list_name}: "
-            f"{len(results)} succeeded, {len(failures)} failed"
-        )
-        return ExecutionResult(success=True, value=results, content_summary=summary)
-
     def _execute_sub(self, line: SubLine, scope: Scope) -> ExecutionResult:
-        if not line.goals:
-            return ExecutionResult(success=False, error="sub: empty goal list")
+        if not line.goal:
+            return ExecutionResult(success=False, error="sub: empty goal")
         if scope.depth >= self.config.max_depth:
             return ExecutionResult(
                 success=False, error=f"max_depth={self.config.max_depth} reached"
             )
-        if line.is_diversified:
-            if scope.depth != 3:
-                return ExecutionResult(
-                    success=False,
-                    error=(
-                        "diversified `sub` is only allowed at the cross-"
-                        "validation tier (depth 3). Depths 1 and 2 are "
-                        "for atomic decomposition; depth 4 is the leaf "
-                        "primitives tier. Use a single-goal `sub` here."
-                    ),
-                )
-            return self._execute_diversified_sub(line, scope)
-        return self._execute_single_sub(
-            line.goals[0], child_name_suffix=line.variable, parent=scope
-        )
-
-    def _execute_single_sub(
-        self, raw_goal: str, child_name_suffix: str, parent: Scope
-    ) -> ExecutionResult:
-        instruction = self._substitute_with_static(raw_goal, parent)
+        child_sub_cap = self.config.max_child_subs_per_depth.get(scope.depth)
+        if child_sub_cap is not None and scope.child_sub_count >= child_sub_cap:
+            return ExecutionResult(
+                success=False,
+                error=(
+                    f"sub: this scope has already spawned {child_sub_cap} child "
+                    f"sub(s) — its budget is exhausted. Inline the remaining "
+                    f"work with primitives (web_search / fetch / sem_extract) "
+                    f"and return."
+                ),
+            )
+        scope.child_sub_count += 1
+        instruction = self._substitute_with_static(line.goal, scope)
+        # Child scopes INHERIT a copy of the parent's symbol table at
+        # spawn time, so they can reference any parent binding by name.
+        # The copy is one-way: bindings the child makes during its run
+        # do NOT flow back to the parent — the only value that crosses
+        # the boundary is the one named by the child's `return <var>`.
+        # Inherited entries land in `child.symbol_table` directly, so
+        # they appear in the prompt's VARIABLES section and the
+        # variable graph treats them like any other ref (lookups
+        # succeed; the producer edge lives in the parent's graph, so
+        # the child's `pipeline_for` will stop at the inherited node
+        # the same way it stops at static-pool reads).
+        #
+        # The child also sees a line-headers-only snapshot of the
+        # parent's history (no values, no fetched content, no child
+        # histories) — enough to know what the parent has tried.
         child = Scope(
             goal=instruction,
-            symbol_table=parent.symbol_table.copy(),
+            symbol_table=scope.symbol_table.copy(),
             history=ExecutionHistory(),
-            depth=parent.depth + 1,
-            name=f"{parent.name}/{child_name_suffix}",
+            depth=scope.depth + 1,
+            name=f"{scope.name}/{line.variable}",
+            parent_history_lines=scope.history.lines_only_text(),
         )
         try:
             child_trace = self._run_scope(child)
@@ -747,130 +1182,134 @@ class Interpreter:
                 error=f"sub aborted: {e}",
                 child_history=child.history,
             )
-        answer = child_trace.answer
-        if is_unknown(answer.value):
+        except UnproductiveStreak as e:
+            return ExecutionResult(
+                success=False,
+                error=f"sub stalled: {e}",
+                child_history=child.history,
+            )
+        # Forfeit: child hit bare `return`, judging the task unsolvable.
+        # Surface to the parent as a sub failure so it can pivot rather
+        # than wire an empty answer into downstream work.
+        if child_trace.forfeited:
+            return ExecutionResult(
+                success=False,
+                error=f"sub forfeited (returned no answer) for: {instruction}",
+                child_history=child.history,
+            )
+        # Hand the parent whatever shape the child actually returned —
+        # the runtime tracks list-vs-scalar implicitly, so use the
+        # shape-preserving `binding` unconditionally. Downstream
+        # primitives / assertions can inspect the value to decide what
+        # to do (index, iterate, fan out, etc.).
+        result_value: Entity | list[Entity] = child_trace.binding
+        if isinstance(result_value, Entity) and is_unknown(result_value.value):
             return ExecutionResult(
                 success=False,
                 error=f"sub returned UNKNOWN for: {instruction}",
                 child_history=child.history,
             )
-        summary = f'→ "{_preview(answer)}"'
-        return ExecutionResult(
-            success=True,
-            value=answer,
-            content_summary=summary,
-            child_history=child.history,
-        )
-
-    def _execute_diversified_sub(self, line: SubLine, scope: Scope) -> ExecutionResult:
-        ctx = ReconciliationContext()
-        for i, raw_goal in enumerate(line.goals, start=1):
-            instruction = self._substitute_with_static(raw_goal, scope)
-            child = Scope(
-                goal=instruction,
-                symbol_table=scope.symbol_table.copy(),
-                history=ExecutionHistory(),
-                depth=scope.depth + 1,
-                name=f"{scope.name}/{line.variable}#{i}",
-            )
+        if isinstance(result_value, list):
+            preview = ", ".join(_preview(e) for e in result_value[:3])
+            count = f"[{len(result_value)}] "
+            summary = f"→ {count}{preview}"
+        else:
+            summary = f'→ "{_preview(result_value)}"'
+        if child_trace.pipeline:
             self.sink.emit(
                 LogEvent(
-                    kind="branch_start",
+                    kind="pipeline_summary",
                     depth=scope.depth,
-                    data={"branch": i, "of": len(line.goals), "goal": instruction},
+                    data={
+                        "var": line.variable,
+                        "pipeline": list(child_trace.pipeline),
+                    },
                 )
             )
-            try:
-                child_trace = self._run_scope(child)
-            except MaxCallsExceeded as e:
-                ctx.add_branch(
-                    BranchRecord(
-                        goal=instruction,
-                        status="failed",
-                        error=f"max_calls: {e}",
-                        events=list(child.events),
-                    )
-                )
-                continue
-            except RepeatedFailure as e:
-                ctx.add_branch(
-                    BranchRecord(
-                        goal=instruction,
-                        status="failed",
-                        error=f"aborted: {e}",
-                        events=list(child.events),
-                    )
-                )
-                continue
-            answer = child_trace.answer
-            if is_unknown(answer.value) or not answer.is_nonempty():
-                ctx.add_branch(
-                    BranchRecord(
-                        goal=instruction,
-                        status="failed",
-                        error="UNKNOWN",
-                        events=list(child.events),
-                    )
-                )
-                continue
-            ctx.add_branch(
-                BranchRecord(
-                    goal=instruction,
-                    status="ok",
-                    value=answer.value,
-                    events=list(child.events),
-                    sources=list(answer.sources),
-                )
-            )
-
-        ok_count = sum(1 for b in ctx.branches if b.status == "ok")
-        if ok_count == 0:
-            return ExecutionResult(
-                success=False,
-                error=f"all {len(line.goals)} diversified paths failed",
-            )
-
-        # Reconciliation + binding + check pipeline live in the assignment
-        # operator — that's the natural home for "merge multiple RHS results
-        # into one bound value." This call may fire one LLM call (the
-        # reconciler) and short-circuits on UNKNOWN / type / shape failures.
-        merged = self.assignment_checker.merge_branches(
-            line, ctx, parent_goal=scope.goal
-        )
-        self.sink.emit(
-            LogEvent(
-                kind="reconcile",
-                depth=scope.depth,
-                data={
-                    "ok": merged.ok_count,
-                    "total": merged.total,
-                    "sources": merged.unique_sources,
-                    "preview": merged.preview,
-                    "reasoning": merged.reasoning,
-                },
-            )
-        )
-        if not merged.passed:
-            return ExecutionResult(success=False, error=merged.error)
         return ExecutionResult(
             success=True,
-            value=merged.binding,
-            content_summary=merged.summary,
+            value=result_value,
+            content_summary=summary,
+            child_history=child.history,
+            child_pipeline=list(child_trace.pipeline),
         )
 
+    def _execute_list_primitive(
+        self, line: PrimitiveLine, scope: Scope
+    ) -> ExecutionResult:
+        """`var = list(a, b, xs[0], ...)` — bundle bound scalars into a list.
+
+        Same shape as the old `[a, b, ...]` literal: every arg must be a
+        bound variable reference (`ref`) or indexed list ref (`index`).
+        String / int literals are rejected so each element carries
+        provenance into the resulting list.
+        """
+        if not line.args:
+            return ExecutionResult(
+                success=False,
+                error="list: at least one bound variable is required — "
+                "`list()` with no args is not allowed.",
+            )
+        items: list[Entity] = []
+        for arg in line.args:
+            if arg.kind not in ("ref", "index"):
+                return ExecutionResult(
+                    success=False,
+                    error=(
+                        "list: every arg must be a bound variable name "
+                        f"(`a`) or an indexed list ref (`xs[0]`). Got "
+                        f"{arg.kind!r} arg {arg.value!r}."
+                    ),
+                )
+            try:
+                items.append(self._resolve_scalar_arg(arg, scope.symbol_table))
+            except (KeyError, IndexError, TypeError) as e:
+                return ExecutionResult(success=False, error=f"list: {e}")
+        preview = ", ".join(_truncate_line(e.value, 40) for e in items[:3])
+        suffix = f" …(+{len(items) - 3})" if len(items) > 3 else ""
+        summary = f"bundled {len(items)} items: [{preview}{suffix}]"
+        return ExecutionResult(success=True, value=items, content_summary=summary)
+
+    def _resolve_scalar_arg(self, arg: Arg, st: SymbolTable) -> Entity:
+        """Like `resolve_arg` but also consults the static pool, mirroring
+        the lookup logic primitives use."""
+        try:
+            return st.resolve_arg(arg)
+        except KeyError:
+            if arg.kind == "ref":
+                static_binding = self.static_pool.lookup(arg.value)
+                if isinstance(static_binding, Entity):
+                    return static_binding
+            elif arg.kind == "index":
+                static_binding = self.static_pool.lookup(arg.value)
+                if isinstance(static_binding, list) and arg.index is not None:
+                    if 0 <= arg.index < len(static_binding):
+                        return static_binding[arg.index]
+            raise
+
     def _execute_primitive(self, line: PrimitiveLine, scope: Scope) -> ExecutionResult:
+        if line.function_name == "list":
+            return self._execute_list_primitive(line, scope)
         if line.function_name == "sem_filter":
             return self._execute_sem_filter(line, scope)
-        if line.function_name == "exec":
-            return self._execute_exec_or_bash(line, scope, is_bash=False)
+        if line.function_name == "python":
+            return self._execute_python_or_bash(line, scope, is_bash=False)
         if line.function_name == "bash":
-            return self._execute_exec_or_bash(line, scope, is_bash=True)
+            return self._execute_python_or_bash(line, scope, is_bash=True)
+        if line.function_name == "fetch":
+            # `fetch` always goes through the multi-source path — the
+            # surface requires ≥ 2 URLs so a downstream `sem_extract`
+            # can cross-check across sources. `_maybe_execute_multi_fetch`
+            # returns an error result for scalar / single-item inputs;
+            # it never returns None in practice for the arg shapes the
+            # parser emits, but if it does we fall through to the
+            # single-URL `_fetch` (which is also the per-iteration
+            # backend used by the multi path).
+            multi = self._maybe_execute_multi_fetch(line, scope)
+            if multi is not None:
+                return multi
         if line.function_name == "sem_extract":
             err = self._check_sem_extract_args(line)
-            if err is not None:
-                return err
-        if line.function_name == "pack":
-            err = self._check_pack_args(line)
             if err is not None:
                 return err
         if not self.primitives.is_primitive(line.function_name):
@@ -889,9 +1328,6 @@ class Interpreter:
             if cached is not None:
                 return cached
         if line.function_name == "sem_extract":
-            guard = self._check_fetch_warning_text(resolved)
-            if guard is not None:
-                return guard
             guard = self._check_extraction_loop(resolved)
             if guard is not None:
                 return guard
@@ -909,6 +1345,187 @@ class Interpreter:
         ):
             self._record_extraction_failure(resolved)
         return result
+
+    _MULTI_FETCH_MAX = 5
+    _MULTI_FETCH_MIN = 1
+
+    def _maybe_execute_multi_fetch(
+        self, line: PrimitiveLine, scope: Scope
+    ) -> ExecutionResult | None:
+        """Fan `fetch(list_var, ...)` over each item in the list.
+
+        `fetch` requires AT LEAST 2 URLs — single-source fetches were
+        too brittle (one weak page → wrong answer with no corroboration),
+        so the surface forces multi-source from the start.
+
+        Surface form: `fetch(my_urls, ...)` — `my_urls` must be a
+        list-typed binding (≥ 2 items). Inline `[a, b]` arrays were
+        removed; build the list with `xs = list(a, b)` first if you
+        need to splice individual refs.
+
+        Scalar / single-item inputs are rejected with a redirect error
+        instead of falling through to a single-URL path.
+
+        Partial failures are TOLERATED: a per-source error is recorded
+        in the content_summary and the source is omitted from the
+        concatenated body, but the call still succeeds as long as at
+        least one source fetched successfully. Only when EVERY source
+        fails does the call hard-fail — at that point the LLM has no
+        usable content and needs to pivot.
+        """
+        if not line.args:
+            return ExecutionResult(
+                success=False, error="fetch: missing required URL list argument"
+            )
+        first = line.args[0]
+        items: list[Entity]
+        source_label: str
+        if first.kind == "ref":
+            binding = scope.symbol_table.lookup(first.value)
+            if binding is None:
+                binding = self.static_pool.lookup(first.value)
+            if binding is None:
+                return ExecutionResult(
+                    success=False,
+                    error=(
+                        f"fetch: {first.value!r} is not bound — pass a "
+                        f"scalar URL binding, a list-valued binding, or "
+                        f"an inline `list(a, b, ...)`."
+                    ),
+                )
+            if isinstance(binding, list):
+                items = binding
+            else:
+                # Scalar binding — fetch accepts a single URL too. Wrap
+                # in a list so the multi-source loop below treats it
+                # uniformly.
+                items = [binding]
+            source_label = repr(first.value)
+        elif first.kind == "index":
+            try:
+                items = [self._resolve_scalar_arg(first, scope.symbol_table)]
+            except (KeyError, IndexError, TypeError) as e:
+                return ExecutionResult(success=False, error=f"arg resolution: {e}")
+            source_label = f"{first.value}[{first.index}]"
+        elif first.kind == "list_call":
+            # `fetch(list(a, b, ...))` — resolve each nested ref/index
+            # to a scalar Entity inline, treat the bundle as the URL
+            # list. Same shape rules apply (parser already enforced
+            # ref/index only). Source-tracking still works because each
+            # element keeps its own provenance.
+            try:
+                items = [
+                    self._resolve_scalar_arg(elem, scope.symbol_table)
+                    for elem in (first.nested_args or [])
+                ]
+            except (KeyError, IndexError, TypeError) as e:
+                return ExecutionResult(success=False, error=f"arg resolution: {e}")
+            source_label = "inline list(...)"
+        else:
+            return ExecutionResult(
+                success=False,
+                error=(
+                    f"fetch: first arg must be a bound URL ref (scalar or "
+                    f"list), an indexed list ref (`urls[0]`), or an inline "
+                    f"`list(a, b, ...)`. Got {first.kind!r}."
+                ),
+            )
+        if len(items) < self._MULTI_FETCH_MIN:
+            return ExecutionResult(
+                success=False,
+                error=(
+                    f"fetch: {source_label} resolved to an empty URL list. "
+                    f"At least {self._MULTI_FETCH_MIN} URL is required."
+                ),
+            )
+        if len(items) > self._MULTI_FETCH_MAX:
+            return ExecutionResult(
+                success=False,
+                error=(
+                    f"fetch: {source_label} has {len(items)} items — at most "
+                    f"{self._MULTI_FETCH_MAX} are allowed (more sources make "
+                    f"batched sem_extract unreliable). Trim the list to "
+                    f"the top {self._MULTI_FETCH_MAX} URLs."
+                ),
+            )
+        try:
+            extras = self._resolve_args(line.args[1:], scope.symbol_table)
+        except (KeyError, IndexError, TypeError) as e:
+            return ExecutionResult(success=False, error=f"arg resolution: {e}")
+
+        parts: list[str] = []
+        seen: set[str] = set()
+        merged_sources: list = []
+        per_item_summaries: list[str] = []
+        total_chars = 0
+        success_count = 0
+        failures: list[str] = []
+        for i, item_entity in enumerate(items, start=1):
+            per_item_args = [item_entity, *extras]
+            cached = self._lookup_fetch_cache(per_item_args)
+            if cached is not None:
+                result = cached
+            else:
+                try:
+                    result = self.primitives.execute("fetch", per_item_args)
+                except PrimitiveError as e:
+                    msg = f"source {i}/{len(items)}: {e}"
+                    failures.append(msg)
+                    per_item_summaries.append(f"[{i}] FAILED — {e}")
+                    continue
+                if result.success:
+                    self._store_fetch_cache(per_item_args, result)
+            if not result.success:
+                err = result.error or "unknown error"
+                failures.append(f"source {i}/{len(items)}: {err}")
+                per_item_summaries.append(f"[{i}] FAILED — {err}")
+                continue
+            body = result.value
+            if not isinstance(body, Entity):
+                failures.append(
+                    f"source {i}/{len(items)}: fetch returned non-scalar value"
+                )
+                per_item_summaries.append(
+                    f"[{i}] FAILED — non-scalar fetch result (this is a bug)"
+                )
+                continue
+            success_count += 1
+            parts.append(f"--- SOURCE {i} ---\n{body.value}")
+            for s in body.sources:
+                if s.source_id in seen:
+                    continue
+                seen.add(s.source_id)
+                merged_sources.append(s)
+            total_chars += len(body.value)
+            summary_text = (result.content_summary or "").strip()
+            if cached is not None:
+                # Preserve the full cached marker so callers can see
+                # `[cached]` + `replayed cached fetch for <url>`.
+                indented = "\n      ".join(summary_text.splitlines())
+                per_item_summaries.append(f"[{i}] {indented}")
+            else:
+                first_line = _first_nonempty_line(summary_text)
+                per_item_summaries.append(f"[{i}] {first_line}")
+
+        if success_count == 0:
+            # Every source failed — there's no usable content to bind,
+            # surface the combined errors so the LLM can pivot.
+            return ExecutionResult(
+                success=False,
+                error=(
+                    f"multi-fetch: all {len(items)} sources failed.\n"
+                    + "\n".join(failures)
+                ),
+            )
+
+        combined = "\n\n".join(parts)
+        value = Entity(value=combined, sources=merged_sources)
+        header = (
+            f"multi-fetch: {success_count}/{len(items)} sources succeeded, "
+            f"{total_chars:,} chars total"
+        )
+        summary = "\n".join([header, *per_item_summaries])
+        return ExecutionResult(success=True, value=value, content_summary=summary)
 
     def _lookup_fetch_cache(self, resolved: list[Entity]) -> ExecutionResult | None:
         key = self._fetch_cache_key(resolved)
@@ -953,58 +1570,20 @@ class Interpreter:
                 max_chars = 0
         return (url, max_chars)
 
-    def _extraction_key(
-        self, resolved: list[Entity]
-    ) -> tuple[str, frozenset[str]] | None:
+    def _extraction_key(self, resolved: list[Entity]) -> frozenset[str] | None:
+        """Return the per-source key for the loop guard.
+
+        Identifies the TEXT variable (arg 1) by its `source_ids`. The
+        question is intentionally NOT part of the key — once a source
+        has produced UNKNOWN N times, asking different questions of it
+        is unlikely to recover, and the right move is to swap sources.
+        """
         if len(resolved) != 2:
             return None
-        question = resolved[0].value.strip().lower()
         text_entity = resolved[1]
         if text_entity.sources:
-            ids = frozenset(s.source_id for s in text_entity.sources)
-        else:
-            ids = frozenset({f"hash:{hash(text_entity.value)}"})
-        return (question, ids)
-
-    def _check_fetch_warning_text(
-        self, resolved: list[Entity]
-    ) -> ExecutionResult | None:
-        """Block `sem_extract` from running on a fetch-warning Entity.
-
-        `_fetch_warning` produces an Entity whose value is just a
-        `URL:` prelude plus `FETCHED CONTENT:\\nERROR: <msg>` — there
-        is no real page content to extract from, so calling sem_extract
-        on it would burn an LLM call to produce a near-certain UNKNOWN.
-        Return a fast failure with a concrete next-step instead.
-
-        For list inputs (concatenated by `_resolve_sem_extract_args`),
-        we only block when EVERY item is a warning — a mixed list with
-        at least one good fetch still has content worth extracting.
-        """
-        if len(resolved) < 2:
-            return None
-        text = resolved[1].value or ""
-        if "FETCHED CONTENT:" not in text:
-            return None
-        # Each item ends with `FETCHED CONTENT:` followed by either an
-        # ERROR line (warning) or real content. Split and inspect each
-        # post-marker chunk; if any chunk starts with non-error content,
-        # there's something worth extracting.
-        chunks = text.split("FETCHED CONTENT:")
-        if not all(chunk.lstrip().startswith("ERROR:") for chunk in chunks[1:]):
-            return None
-        return ExecutionResult(
-            success=False,
-            error=(
-                "sem_extract: refusing to run on a fetch warning. The "
-                "passed text holds an ERROR in its FETCHED CONTENT field "
-                "(the underlying fetch failed); calling the LLM on it "
-                "would burn a turn for a near-certain UNKNOWN. Pick a "
-                "different URL from the search results, or re-run "
-                '`web_search(query, k, "exclude=that-domain.com")` to '
-                "drop the unfetchable domain."
-            ),
-        )
+            return frozenset(s.source_id for s in text_entity.sources)
+        return frozenset({f"hash:{hash(text_entity.value)}"})
 
     def _check_extraction_loop(self, resolved: list[Entity]) -> ExecutionResult | None:
         key = self._extraction_key(resolved)
@@ -1012,14 +1591,16 @@ class Interpreter:
             return None
         count = self._unknown_extract_counts.get(key, 0)
         if count >= self._max_unknown_per_source:
-            question, ids = key
             return ExecutionResult(
                 success=False,
                 error=(
-                    f"sem_extract loop guard: this (question, source) pair has "
-                    f"already returned UNKNOWN {count} times. Stop retrying — "
-                    f"the answer is not in this source. "
-                    f"question={question!r}, source_ids={sorted(ids)}"
+                    f"sem_extract loop guard: this source has already "
+                    f"returned UNKNOWN {count} times (across any number of "
+                    f"questions). Stop retrying — the answer is not in "
+                    f"this source. Pick a different URL from the search "
+                    f"results, or rewrite the web_search query to surface "
+                    f"different sources. "
+                    f"source_ids={sorted(key)}"
                 ),
             )
         return None
@@ -1042,37 +1623,37 @@ class Interpreter:
             )
         return None
 
-    def _check_pack_args(self, line: PrimitiveLine) -> ExecutionResult | None:
-        if not line.args:
-            return ExecutionResult(
-                success=False,
-                error="pack: needs at least one variable, e.g. `pack(a, b, c)`",
-            )
-        allowed = {"ref", "index"}
-        for arg in line.args:
-            if arg.kind not in allowed:
-                return ExecutionResult(
-                    success=False,
-                    error=(
-                        "pack: every argument must be a bound variable "
-                        "name (`a`) or an indexed list ref (`mylist[0]`). "
-                        "String literals and numbers are not allowed — "
-                        "pack composes already-bound scalars (with their "
-                        f"sources) into a list. Got {arg.kind!r} arg "
-                        f"{arg.value!r}."
-                    ),
-                )
-        return None
-
-    def _execute_exec_or_bash(
+    def _execute_python_or_bash(
         self, line: PrimitiveLine, scope: Scope, is_bash: bool
     ) -> ExecutionResult:
-        name = "bash" if is_bash else "exec"
+        name = "bash" if is_bash else "python"
         if not line.args or line.args[0].kind != "string":
             return ExecutionResult(
                 success=False, error=f"{name}: first arg must be a string literal"
             )
         raw_code = line.args[0].value
+        if not is_bash:
+            # `python(...)` runs the string DIRECTLY as Python — there's
+            # no shell layer underneath. Common LLM mistake: emitting a
+            # shell wrapper (heredoc / `python -c` / shebang) that
+            # would only make sense if a shell was about to interpret
+            # it. Catch the most common shapes here so the LLM gets a
+            # clear redirect instead of a generic Python SyntaxError.
+            redirect = _detect_shell_wrapper_in_python_code(raw_code)
+            if redirect is not None:
+                return ExecutionResult(
+                    success=False,
+                    error=(
+                        f"python: looks like a shell wrapper ({redirect}). "
+                        f"`python(...)` runs the string AS PYTHON — there is "
+                        f"no shell underneath. Drop the wrapper and pass "
+                        f"the bare Python source: e.g. instead of "
+                        f"`python(\"python - <<'PY'\\nimport x\\n...\\nPY\")`, "
+                        f'write `python("import x\\n...")`. If you genuinely '
+                        f"need a shell command (e.g. piping `curl` into "
+                        f"`jq`), use `bash(...)` instead."
+                    ),
+                )
         try:
             clean_code, namespace, inherited = self._extract_template_refs(
                 raw_code, scope.symbol_table, is_bash=is_bash
@@ -1081,24 +1662,62 @@ class Interpreter:
             return ExecutionResult(success=False, error=str(e))
         try:
             if is_bash:
-                output = self.primitives.sandbox.run_bash(clean_code, env=namespace)
-            else:
-                output = self.primitives.sandbox.run_python(
-                    clean_code, namespace=namespace
+                stdout, stderr = self.primitives.sandbox.run_bash(
+                    clean_code, env=namespace
                 )
+            else:
+                # Lazy-spawn the per-scope kernel on first python() call.
+                # State persists across subsequent calls in this scope:
+                # imports, def-ed functions, locally-bound variables.
+                # The kernel is killed in `_run_scope`'s finally block.
+                if scope.python_kernel is None:
+                    scope.python_kernel = self.primitives.sandbox.make_python_kernel()
+                stdout, stderr = scope.python_kernel.call(clean_code, injects=namespace)
         except PrimitiveError as e:
             return ExecutionResult(success=False, error=str(e))
-        if not output.strip():
+        if not stdout.strip():
+            # The script ran successfully (exit 0) but stdout was empty
+            # or whitespace-only. This is NOT necessarily "the LLM
+            # forgot `print(...)`" — `print('')`, joining an empty list
+            # with newlines, or a filter rejecting every row all give
+            # empty stdout. The earlier message was misleading. Surface
+            # stderr (if any) and list the real causes so the LLM can
+            # diagnose without immediately re-emitting the same script.
+            stderr_blurb = (
+                f" stderr was:\n{_truncate_line(stderr.strip(), 800)}"
+                if stderr.strip()
+                else " stderr was empty too."
+            )
             return ExecutionResult(
                 success=False,
                 error=(
-                    f"{name}: no output. Add a `print(...)` at the end of "
-                    f"your code so the result reaches stdout."
+                    f"{name} ran successfully (exit 0) but printed nothing "
+                    f"to stdout.{stderr_blurb}\nLikely causes: (1) you "
+                    f"`print(...)`-ed an empty value (e.g. `'\\n'.join([])` "
+                    f"on a list that ended up empty); (2) a filter / regex "
+                    f"matched zero rows; (3) you forgot the `print(...)` "
+                    f"at the end. Add a diagnostic print (e.g. "
+                    f"`print('matched', len(rows))`) to localize the issue."
                 ),
             )
         deduped = _dedupe_sources(inherited)
-        value = bind_auto(output, sources=deduped)
-        summary = f"stdout ({len(output):,} chars):\n{_truncate_line(output, 500)}"
+        # `python()` / `bash()` always bind raw stdout as a scalar.
+        # The previous auto-list coercion (based on stdout shape
+        # starting with `[`) was unpredictable — agents couldn't tell
+        # whether `print('[a, b]')` would land as a list or a scalar.
+        # Cleaner contract: always scalar; if the agent wants a list,
+        # they parse stdout themselves (`json.loads(scalar)`) or keep
+        # the structure inside the persistent kernel (Phase 4).
+        value = bind_scalar(stdout, sources=deduped)
+        summary = f"stdout ({len(stdout):,} chars):\n{_truncate_line(stdout, 500)}"
+        # Surface stderr too when the script wrote to it (warnings,
+        # informational logs). Don't fail the call — exit 0 + stdout
+        # content already says "this worked", but the LLM might want
+        # to see deprecation warnings or progress logs.
+        if stderr.strip():
+            summary += (
+                f"\nstderr ({len(stderr):,} chars):\n{_truncate_line(stderr, 500)}"
+            )
         return ExecutionResult(success=True, value=value, content_summary=summary)
 
     def _substitute_with_static(self, template: str, scope: Scope) -> str:
@@ -1118,69 +1737,130 @@ class Interpreter:
     def _extract_template_refs(
         self, code: str, st: SymbolTable, is_bash: bool
     ) -> tuple[str, dict[str, Any], list]:
+        """Wire DSQL variables into a `python(...)` / `bash(...)` call.
+
+        Python: every DSQL binding the script references by NAME (as a
+        Python identifier) is injected as a local. Detection uses
+        `ast.parse` to find `Name(Load)` nodes. In-string `${name}` is
+        rejected with a clean redirect error — agents write `print(x)`,
+        not `print('${x}')`.
+
+        Bash: scalar DSQL bindings become env-var strings; list /
+        structured bindings are written as JSON to a scratch file and
+        the env var holds the file path. Bash uses its own `${var}`
+        syntax to expand env vars, so we leave the script unchanged
+        and just provision the env.
+
+        Returns `(clean_code, namespace, inherited_sources)`. For
+        Python `clean_code` is the original code (no rewriting needed
+        — bare identifiers are how Python references things). For bash
+        `clean_code` is also the original code.
+        """
         namespace: dict[str, Any] = {}
         sources: list = []
-        # Pre-resolve every referenced name once. Records sources so
-        # repeat lookups during in-string substitution don't duplicate
-        # provenance entries.
-        scalar_value: dict[str, str] = {}
-        original_binding: dict[str, Any] = {}
-        for name in dict.fromkeys(re.findall(r"\$\{(\w+)\}", code)):
-            # Special template var: `${__scratch__}` resolves to the
-            # per-run scratch directory path so exec/bash can read files
-            # written by `download(...)`. Lazy-creates the dir on first
-            # use; no entry in the symbol table.
+        # Names the agent referenced via `${name}` (regex scan of the
+        # source text). For BASH this is the explicit "inject this env
+        # var" signal; for PYTHON it's used purely to detect in-string
+        # rejection (see below).
+        explicit_template_refs: list[str] = list(
+            dict.fromkeys(re.findall(r"\$\{(\w+)\}", code))
+        )
+
+        if is_bash:
+            # bash: only the names explicitly referenced via `${name}`
+            # become env vars. Scalars → string; lists → JSON file
+            # path. The script body is left unchanged.
+            for name in explicit_template_refs:
+                if name == "__scratch__":
+                    namespace[name] = self.primitives.scratch_dir()
+                    continue
+                binding = st.lookup(name)
+                if binding is None:
+                    binding = self.static_pool.lookup(name)
+                if binding is None:
+                    raise PrimitiveError(f"unbound variable in template: ${{{name}}}")
+                if isinstance(binding, list):
+                    for entity in binding:
+                        sources.extend(entity.sources)
+                    json_path = self._write_bash_json_file(
+                        name, [e.value for e in binding]
+                    )
+                    namespace[name] = json_path
+                else:
+                    sources.extend(binding.sources)
+                    namespace[name] = binding.value
+            return code, namespace, sources
+
+        # Python path.
+        # 1. Reject in-string `${name}` outright.
+        in_string_names = _detect_in_string_template_refs(code)
+        if in_string_names:
+            offender = sorted(in_string_names)[0]
+            raise PrimitiveError(
+                f"python: `${{{offender}}}` inside a Python string "
+                f"literal is not supported. DSQL variables are injected "
+                f"as Python LOCALS — write `print({offender})`, not "
+                f"`print('${{{offender}}}')`. If you need the value "
+                f"as a literal in source code, use `repr({offender})` "
+                f'or an f-string: `f"prefix {{{offender}}}"`.'
+            )
+        # 2. Out-of-string `${name}` is shorthand for the bare
+        #    identifier `name` — rewrite to bare names so the
+        #    rewritten body parses as plain Python. The agent can
+        #    write either form; both end up referring to the local.
+        clean_code = re.sub(r"\$\{(\w+)\}", r"\1", code)
+        # 3. Detect which DSQL names the script actually references
+        #    via `ast.parse`. Inject only those — keeps the namespace
+        #    tight and provenance accurate. Names defined by the
+        #    script itself (assignments, function args, comprehension
+        #    vars) are excluded so a local `for url in urls:` doesn't
+        #    double-count the DSQL `urls` against the loop variable.
+        referenced_names = _python_referenced_names(clean_code)
+        injected_names: list[str] = []
+        for name in referenced_names:
             if name == "__scratch__":
-                scalar_value[name] = self.primitives.scratch_dir()
+                namespace[name] = self.primitives.scratch_dir()
+                injected_names.append(name)
                 continue
             binding = st.lookup(name)
             if binding is None:
                 binding = self.static_pool.lookup(name)
             if binding is None:
-                raise PrimitiveError(f"unbound variable in template: ${{{name}}}")
-            original_binding[name] = binding
+                continue  # not a DSQL var; could be a Python builtin
             if isinstance(binding, list):
                 for entity in binding:
                     sources.extend(entity.sources)
-                # Single string view used for in-string substitution.
-                # Bash uses space-separated, Python uses newline-separated
-                # (matches the existing bash convention).
-                scalar_value[name] = (
-                    " ".join(e.value for e in binding)
-                    if is_bash
-                    else "\n".join(e.value for e in binding)
-                )
+                namespace[name] = [e.value for e in binding]
             else:
                 sources.extend(binding.sources)
-                scalar_value[name] = binding.value
-
-        if is_bash:
-            # bash's own `${var}` syntax expands env vars; leave the
-            # template untouched and inject every name as an env var.
-            for name, value in scalar_value.items():
-                namespace[name] = value
-            return code, namespace, sources
-
-        # Python path: distinguish in-string vs out-of-string occurrences.
-        # `${name}` INSIDE a string literal is replaced with the value,
-        # escaped for the surrounding quote type. `${name}` OUTSIDE any
-        # string is replaced with the bare identifier `name` and gets
-        # injected into the namespace as a Python variable.
-        clean_code, names_as_var = _resolve_python_template(
-            code, lambda n: scalar_value[n]
-        )
-        for name in names_as_var:
-            if name == "__scratch__":
-                namespace[name] = scalar_value[name]
-                continue
-            binding = original_binding.get(name)
-            if isinstance(binding, list):
-                namespace[name] = [e.value for e in binding]
-            elif binding is not None:
                 namespace[name] = binding.value
-            else:
-                namespace[name] = scalar_value[name]
+            injected_names.append(name)
+        # Surface unbound `${name}` references explicitly even though
+        # we no longer rewrite them — the agent still uses `${...}`
+        # sometimes in transitional code, and a clean error is
+        # better than an obscure NameError once injection runs.
+        for name in explicit_template_refs:
+            if name == "__scratch__" or name in namespace:
+                continue
+            if st.lookup(name) is None and self.static_pool.lookup(name) is None:
+                raise PrimitiveError(f"unbound variable in template: ${{{name}}}")
+        del injected_names  # available for future provenance work
         return clean_code, namespace, sources
+
+    def _write_bash_json_file(self, name: str, value: Any) -> str:
+        """Write `json.dumps(value)` to a uniquely-named file in the
+        per-run scratch dir and return the path. Used for bash env vars
+        that need to carry list / structured values."""
+        import json as _json
+
+        scratch = self.primitives.scratch_dir()
+        # Unique-per-call filename — different calls with the same var
+        # name get distinct paths, so `bash` scripts don't accidentally
+        # clobber each other's files.
+        path = os.path.join(scratch, f"_dsql_bash_{name}_{uuid.uuid4().hex[:8]}.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(_json.dumps(value, ensure_ascii=False))
+        return path
 
     def _execute_sem_filter(self, line: PrimitiveLine, scope: Scope) -> ExecutionResult:
         if len(line.args) != 2:
@@ -1258,47 +1938,158 @@ class Interpreter:
         question_entity = st.resolve_arg(args[0])
         return [question_entity, _concatenate_list_entities(binding)]
 
-    def _check_asserts(
-        self, line: Line, binding: Binding, scope: Scope
-    ) -> _AssertOutcome:
-        asserts = getattr(line, "asserts", [])
-        scalar_for_predicate = binding if isinstance(binding, Entity) else None
-        for assertion in asserts:
-            if assertion.kind == "deterministic":
-                result = evaluate_predicate(
-                    assertion.expression, scalar_for_predicate, scope.symbol_table
-                )
-                if not result.passed:
-                    return _AssertOutcome(
-                        False, result.reason, "deterministic", assertion.expression
-                    )
-                continue
-            claim = scope.symbol_table.substitute(assertion.expression)
-            evidence = _sources_text(binding)
-            judge_args = [
-                Entity(value=claim, sources=[]),
-                Entity(value=evidence, sources=list(_binding_sources(binding))),
-            ]
-            verdict = self.primitives.execute("sem_judge", judge_args)
-            verdict_entity = verdict.value
-            text = verdict_entity.value if isinstance(verdict_entity, Entity) else ""
-            if "not supported" in text.lower():
-                return _AssertOutcome(False, text, "semantic", assertion.expression)
-        return _AssertOutcome(True, "ok")
+    def _judge_return(
+        self,
+        scope: Scope,
+        var: str,
+        binding: Entity | list[Entity],
+        pipeline: list[str],
+    ) -> tuple[bool, str, str, str]:
+        """Run sem_judge against the scope's goal to verify the returned
+        value is supported by its accumulated evidence.
 
-    def _finalize(self, line: ReturnLine, scope: Scope) -> ExecutionTrace:
-        binding = scope.symbol_table.lookup(line.variable)
-        if binding is None:
+        Evidence is the union of: every source's `passage` text attached
+        to the binding, plus the flat DSQL pipeline that produced it.
+        When BOTH are empty there is no evidence to judge against —
+        the judge is skipped and the return is allowed through (judging
+        without evidence is theater).
+
+        Returns `(passed, reason, claim, evidence)`.
+        """
+        if isinstance(binding, list):
+            value_text = ", ".join(e.value for e in binding)
+            sources = [s for e in binding for s in e.sources]
+        else:
+            value_text = binding.value
+            sources = list(binding.sources)
+        passages: list[str] = []
+        seen_ids: set[str] = set()
+        for src in sources:
+            if src.source_id in seen_ids:
+                continue
+            seen_ids.add(src.source_id)
+            passage = (src.passage or "").strip()
+            if not passage:
+                continue
+            passages.append(f"{passage}")
+        evidence_blocks: list[str] = []
+        if passages:
+            evidence_blocks.append("=== SOURCE PASSAGES ===\n" + "\n\n".join(passages))
+        if pipeline:
+            evidence_blocks.append("=== CODE PIPELINE ===\n" + "\n".join(pipeline))
+        del var  # used only for the event payload at the call site
+        claim = f"Q: {scope.goal}\nA: {value_text}"
+        if not evidence_blocks:
+            return True, "no evidence available — judge skipped", claim, ""
+        evidence = "\n\n".join(evidence_blocks)
+        try:
+            verdict_text = self.primitives.llm.judge(
+                claim, evidence, caller="return_judge"
+            ).strip()
+        except Exception as e:  # noqa: BLE001
+            # Judge call failed (network, model, etc.) — let the return
+            # through rather than punish the scope for a flaky external
+            # call. Surface the reason so it shows in the trace.
+            return True, f"judge call errored: {e}", claim, evidence
+        if "not supported" in verdict_text.lower():
+            return False, verdict_text, claim, evidence
+        return True, verdict_text or "supported", claim, evidence
+
+    def _execute_assert(self, line: AssertLine, scope: Scope) -> _AssertOutcome:
+        """Evaluate a standalone `assert(<predicate>)` line. Never
+        modifies the symbol table — caller is responsible for recording
+        the success / failure entry."""
+        if line.kind == "deterministic":
+            result = evaluate_predicate(line.expression, None, scope.symbol_table)
+            return _AssertOutcome(
+                result.passed, result.reason, "deterministic", line.expression
+            )
+        # Semantic: substitute `${var}` references in the claim, then
+        # call sem_judge with the substituted text as both claim and
+        # evidence (the variable values are inlined directly into the
+        # claim by substitution, so the LLM sees the values it needs
+        # to judge the statement against).
+        claim = scope.symbol_table.substitute(line.expression)
+        judge_args = [
+            Entity(value=claim, sources=[]),
+            Entity(value=claim, sources=[]),
+        ]
+        verdict = self.primitives.execute("sem_judge", judge_args)
+        verdict_entity = verdict.value
+        text = verdict_entity.value if isinstance(verdict_entity, Entity) else ""
+        if "not supported" in text.lower():
+            return _AssertOutcome(False, text, "semantic", line.expression)
+        return _AssertOutcome(True, text or "supported", "semantic", line.expression)
+
+    def _finalize(self, line: ReturnLine, scope: Scope) -> ExecutionTrace | None:
+        # Bare `return` (no variable) = forfeit: the scope judged the task
+        # unsolvable and is handing the parent an empty trace instead of
+        # fabricating an answer.
+        if not line.variable:
+            empty = Entity.unresolved()
+            return ExecutionTrace(
+                answer=empty,
+                binding=empty,
+                history=scope.history,
+                symbol_table=scope.symbol_table,
+                forfeited=True,
+            )
+        raw = scope.symbol_table.lookup(line.variable)
+        binding: Entity | list[Entity]
+        if raw is None:
+            binding = Entity.unresolved()
             answer = Entity.unresolved()
-        elif isinstance(binding, list):
+        elif isinstance(raw, list):
+            binding = raw
             answer = Entity(
-                value=", ".join(e.value for e in binding),
-                sources=[s for e in binding for s in e.sources],
+                value=", ".join(e.value for e in raw),
+                sources=[s for e in raw for s in e.sources],
             )
         else:
-            answer = binding
+            binding = raw
+            answer = raw
+        pipeline = scope.var_graph.pipeline_for(line.variable)
+        # Implicit return-judge: every non-forfeit, non-empty return is
+        # checked against the scope's goal using the value's sources +
+        # the pipeline as evidence. If sem_judge says "not supported",
+        # the return is REJECTED — the failure is recorded in history,
+        # the variable stays bound, and the scope keeps running so the
+        # LLM can pivot (gather more evidence, return a different
+        # variable, or eventually forfeit).
+        if raw is not None and answer.is_nonempty():
+            (
+                verdict_passed,
+                verdict_reason,
+                judge_claim,
+                judge_evidence,
+            ) = self._judge_return(scope, line.variable, binding, pipeline)
+            self.sink.emit(
+                LogEvent(
+                    kind="return_judge",
+                    depth=scope.depth,
+                    data={
+                        "var": line.variable,
+                        "passed": verdict_passed,
+                        "reason": verdict_reason,
+                        "claim": judge_claim,
+                        "evidence": judge_evidence,
+                    },
+                )
+            )
+            if not verdict_passed:
+                scope.history.record_failure(
+                    line,
+                    f"return rejected by judge: {verdict_reason}",
+                    turn=scope.call_count,
+                )
+                self._note_repeat_failure(scope, line)
+                return None
         return ExecutionTrace(
-            answer=answer, history=scope.history, symbol_table=scope.symbol_table
+            answer=answer,
+            binding=binding,
+            history=scope.history,
+            symbol_table=scope.symbol_table,
+            pipeline=pipeline,
         )
 
 
@@ -1310,34 +2101,101 @@ class _AssertOutcome:
     expression: str = ""
 
 
+def _input_vars(line: Line) -> list[str]:
+    """Return the variable names this line READ, in source order, with
+    duplicates dropped. Powers the per-scope variable graph: every name
+    here becomes an input edge for `line.variable`. Static-pool reads
+    are included by name (the backward walk simply terminates if the
+    name has no producer in the local scope)."""
+    seen: set[str] = set()
+    out: list[str] = []
+
+    def _add(name: str) -> None:
+        if name and name not in seen:
+            seen.add(name)
+            out.append(name)
+
+    if isinstance(line, AliasLine):
+        _add(line.source_name)
+        return out
+    if isinstance(line, SubLine):
+        for name in _TEMPLATE_RE.findall(line.goal):
+            _add(name)
+        return out
+    if isinstance(line, ForLine):
+        _add(line.list_name)
+        # The body's bound name (`_for_body`) is the loop's per-iteration
+        # output — NOT an input. The body's args may reference outside
+        # vars, but the loop variable itself shadows in scope; we
+        # surface only the iterated list and the body's other inputs.
+        body = line.body
+        if isinstance(body, PrimitiveLine):
+            for arg in body.args:
+                if arg.kind in ("ref", "index") and arg.value != line.item_name:
+                    _add(arg.value)
+        elif isinstance(body, SubLine):
+            for name in _TEMPLATE_RE.findall(body.goal):
+                if name != line.item_name:
+                    _add(name)
+        return out
+    if isinstance(line, PrimitiveLine):
+        for arg in line.args:
+            if arg.kind in ("ref", "index"):
+                _add(arg.value)
+            elif arg.kind == "list_call":
+                # Inline `list(...)` arg — recurse into nested ref/index
+                # elements so each spliced variable becomes an input
+                # edge for the surrounding primitive.
+                for elem in arg.nested_args or []:
+                    if elem.kind in ("ref", "index"):
+                        _add(elem.value)
+            elif arg.kind == "string":
+                # `${var}` substitutions inside string args (e.g. inside
+                # `python(...)` source) read those variables — count as
+                # inputs.
+                for name in _TEMPLATE_RE.findall(arg.value):
+                    _add(name)
+        return out
+    return out
+
+
 def _format_line(line: Line) -> str:
     if isinstance(line, SubLine):
         prefix = "static " if line.static else ""
-        suffix = "[]" if line.is_list_typed else ""
-        goals_repr = ", ".join(f'"{g}"' for g in line.goals) if line.goals else '""'
+        goal_repr = f'"{line.goal}"' if line.goal else '""'
         if line.variable == "_for_body":
-            return f"{prefix}sub {goals_repr}"
-        return f"{prefix}{line.variable}{suffix} = sub {goals_repr}"
+            return f"{prefix}sub {goal_repr}"
+        return f"{prefix}{line.variable} = sub {goal_repr}"
     if isinstance(line, PrimitiveLine):
         args = ", ".join(_format_arg(a) for a in line.args)
         prefix = "static " if line.static else ""
-        suffix = "[]" if line.is_list_typed else ""
         if line.variable == "_for_body":
             return f"{prefix}{line.function_name}({args})"
-        return f"{prefix}{line.variable}{suffix} = {line.function_name}({args})"
+        return f"{prefix}{line.variable} = {line.function_name}({args})"
     if isinstance(line, AliasLine):
         prefix = "static " if line.static else ""
-        suffix = "[]" if line.is_list_typed else ""
         if line.source_index is not None:
-            return f"{prefix}{line.variable}{suffix} = {line.source_name}[{line.source_index}]"
-        return f"{prefix}{line.variable}{suffix} = {line.source_name}"
+            return f"{prefix}{line.variable} = {line.source_name}[{line.source_index}]"
+        return f"{prefix}{line.variable} = {line.source_name}"
+    if isinstance(line, ReturnLine):
+        if not line.variable:
+            return "return"
+        return f"return {line.variable}"
+    if isinstance(line, AssertLine):
+        if line.kind == "semantic":
+            return f'assert("{line.expression}")'
+        return f"assert({line.expression})"
     if isinstance(line, ForLine):
         body = _format_line(line.body)
+        # Strip the `_for_body = ` sentinel prefix so the rendered
+        # form looks like a real for-loop, not an internal assignment.
+        if body.startswith("_for_body = "):
+            body = body[len("_for_body = ") :]
         prefix = "static " if line.static else ""
-        suffix = "[]" if line.is_list_typed else ""
-        return f"{prefix}{line.variable}{suffix} = for {line.item_name} in {line.list_name}: {body}"
-    if isinstance(line, ReturnLine):
-        return f"return {line.variable}"
+        return (
+            f"{prefix}{line.variable} = "
+            f"for {line.item_name} in {line.list_name}: {body}"
+        )
     return repr(line)
 
 
@@ -1345,71 +2203,141 @@ _TEMPLATE_RE = re.compile(r"\$\{(\w+)\}")
 _TEMPLATE_PLACEHOLDER_PREFIX = "_DSQLTPL_"
 
 
-def _resolve_python_template(code: str, lookup: "Any") -> tuple[str, set[str]]:
-    """Substitute `${name}` in Python `code`, distinguishing in-string
-    vs out-of-string occurrences.
+def _python_referenced_names(code: str) -> set[str]:
+    """Return the set of identifier names the Python `code` reads
+    from outside (i.e. NOT defined by the script itself).
 
-    Inside a string literal: replace with `lookup(name)`'s value,
-    escaped so it can't break out of the surrounding quote. The name
-    does NOT need to be a Python identifier in scope, so the caller
-    skips namespace injection for these.
+    Used to decide which DSQL bindings to inject as Python locals.
+    Walks `ast.parse(code)` once; collects:
+      - Names defined locally (assignments, function defs, function
+        args, for-loop targets, with-statement bindings, except
+        clause `as`, comprehension targets, walrus assignments).
+      - Names READ as `Name(Load)` anywhere.
+    Returns `read - defined` — names the script consumes from outside.
 
-    Outside any string: replace with the bare identifier `name`. The
-    caller is expected to inject `name = <value>` into the sandbox
-    namespace so the rewritten code resolves it as a Python variable.
+    On parse error, returns an empty set; the actual run will surface
+    a clearer SyntaxError from the subprocess.
+    """
+    import ast as _ast
 
-    Returns `(rewritten_code, names_used_as_variable)`. If tokenize
-    fails (despite the placeholder trick) the function falls back to
-    the old behavior — every `${name}` becomes the bare identifier.
+    try:
+        tree = _ast.parse(code)
+    except SyntaxError:
+        return set()
+
+    defined: set[str] = set()
+    read: set[str] = set()
+
+    def _record_target(node: _ast.AST) -> None:
+        # Assignment / for-target / with-target etc. may be a Name,
+        # Tuple, List, Starred, Subscript, or Attribute. Only Name
+        # nodes (and Names inside Tuple/List/Starred) bind.
+        if isinstance(node, _ast.Name):
+            defined.add(node.id)
+        elif isinstance(node, (_ast.Tuple, _ast.List)):
+            for elt in node.elts:
+                _record_target(elt)
+        elif isinstance(node, _ast.Starred):
+            _record_target(node.value)
+
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.Name) and isinstance(node.ctx, _ast.Load):
+            read.add(node.id)
+        elif isinstance(node, _ast.Assign):
+            for tgt in node.targets:
+                _record_target(tgt)
+        elif isinstance(node, (_ast.AugAssign, _ast.AnnAssign)):
+            _record_target(node.target)
+        elif isinstance(node, _ast.NamedExpr):  # walrus :=
+            _record_target(node.target)
+        elif isinstance(node, (_ast.For, _ast.AsyncFor)):
+            _record_target(node.target)
+        elif isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+            defined.add(node.name)
+            for arg in (
+                *node.args.args,
+                *node.args.posonlyargs,
+                *node.args.kwonlyargs,
+            ):
+                defined.add(arg.arg)
+            if node.args.vararg:
+                defined.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                defined.add(node.args.kwarg.arg)
+        elif isinstance(node, _ast.Lambda):
+            for arg in (
+                *node.args.args,
+                *node.args.posonlyargs,
+                *node.args.kwonlyargs,
+            ):
+                defined.add(arg.arg)
+            if node.args.vararg:
+                defined.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                defined.add(node.args.kwarg.arg)
+        elif isinstance(node, _ast.ClassDef):
+            defined.add(node.name)
+        elif isinstance(node, (_ast.Import, _ast.ImportFrom)):
+            for alias in node.names:
+                defined.add(alias.asname or alias.name.split(".", 1)[0])
+        elif isinstance(node, (_ast.With, _ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    _record_target(item.optional_vars)
+        elif isinstance(node, _ast.ExceptHandler):
+            if node.name:
+                defined.add(node.name)
+        elif isinstance(
+            node, (_ast.ListComp, _ast.SetComp, _ast.DictComp, _ast.GeneratorExp)
+        ):
+            for gen in node.generators:
+                _record_target(gen.target)
+
+    return read - defined
+
+
+def _detect_in_string_template_refs(code: str) -> set[str]:
+    """Return the set of `${name}` references in `code` that appear
+    INSIDE a Python string literal (single, double, or triple-quoted).
+
+    DSQL injects DSQL variables as Python locals — in-string `${name}`
+    is not supported. The caller raises a redirect error when this set
+    is non-empty.
+
+    Tokenize-based: rewrites `${name}` to a placeholder identifier so
+    the code is syntactically valid for Python tokenization, then
+    walks tokens and records which placeholder positions fell inside
+    a STRING token. If tokenize fails (untokenizable code), returns
+    the empty set — any genuine syntax errors will surface from the
+    actual subprocess run, with a clearer message from Python itself.
     """
     matches = list(_TEMPLATE_RE.finditer(code))
     if not matches:
-        return code, set()
+        return set()
 
-    # Replace each `${name}` with a placeholder Python identifier so
-    # the code is syntactically valid and can be tokenized.
-    placeholders: list[tuple[str, str]] = []
+    placeholders: list[tuple[str, str, int]] = []
     pieces: list[str] = []
     last = 0
     for i, m in enumerate(matches):
         ph = f"{_TEMPLATE_PLACEHOLDER_PREFIX}{i}_"
         pieces.append(code[last : m.start()])
         pieces.append(ph)
-        placeholders.append((ph, m.group(1)))
+        placeholders.append((ph, m.group(1), len("".join(pieces)) - len(ph)))
         last = m.end()
     pieces.append(code[last:])
     placeholder_code = "".join(pieces)
 
     string_regions = _python_string_regions(placeholder_code)
     if string_regions is None:
-        # Tokenize bailed — fall back to the old behavior so we don't
-        # regress correctness on code we can't analyze.
-        out = placeholder_code
-        for ph, name in placeholders:
-            out = out.replace(ph, name, 1)
-        return out, {name for _, name in placeholders}
+        return set()
 
-    out_pieces: list[str] = []
-    used_as_var: set[str] = set()
-    cursor = 0
-    for ph, name in placeholders:
-        pos = placeholder_code.find(ph, cursor)
-        if pos < 0:
-            continue
-        out_pieces.append(placeholder_code[cursor:pos])
-        in_quote: str | None = None
-        for s_start, s_end, q in string_regions:
-            if s_start <= pos < s_end:
-                in_quote = q
+    in_string: set[str] = set()
+    for ph, name, ph_pos in placeholders:
+        for s_start, s_end, _q in string_regions:
+            if s_start <= ph_pos < s_end:
+                in_string.add(name)
                 break
-        if in_quote is not None:
-            out_pieces.append(_escape_for_python_string(lookup(name), in_quote))
-        else:
-            out_pieces.append(name)
-            used_as_var.add(name)
-        cursor = pos + len(ph)
-    out_pieces.append(placeholder_code[cursor:])
-    return "".join(out_pieces), used_as_var
+    return in_string
 
 
 def _python_string_regions(
@@ -1468,29 +2396,14 @@ def _python_string_quote_kind(token_text: str) -> str:
     return ""
 
 
-def _escape_for_python_string(value: str, quote: str) -> str:
-    """Escape `value` so it can be inlined inside a Python string
-    literal that uses `quote` as its delimiter. Backslashes always
-    escape; the closing-quote sequence escapes against early
-    termination; newlines / carriage returns escape inside single-line
-    string types so the resulting literal stays well-formed."""
-    out = value.replace("\\", "\\\\")
-    if quote == '"':
-        out = out.replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
-    elif quote == "'":
-        out = out.replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r")
-    elif quote == '"""':
-        out = out.replace('"""', '\\"\\"\\"')
-    elif quote == "'''":
-        out = out.replace("'''", "\\'\\'\\'")
-    return out
-
-
 def _format_arg(arg: Arg) -> str:
     if arg.kind == "string":
         return f'"{arg.value}"'
     if arg.kind == "index":
         return f"{arg.value}[{arg.index}]"
+    if arg.kind == "list_call":
+        inner = ", ".join(_format_arg(e) for e in (arg.nested_args or []))
+        return f"list({inner})"
     return arg.value
 
 
@@ -1555,6 +2468,44 @@ def _first_nonempty_line(text: str) -> str:
     return ""
 
 
+# Patterns the LLM emits when it confuses `python(python_code)` with a
+# shell layer. Each entry is (regex, human-readable name).
+_SHELL_WRAPPER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # Heredoc: `python - <<'PY' ... PY` or `python3 <<EOF ... EOF`.
+    (
+        re.compile(r"<<\s*['\"]?[A-Za-z_][A-Za-z0-9_]*['\"]?"),
+        "shell heredoc (`<<DELIM`)",
+    ),
+    # Shebang at the start: `#!/usr/bin/env python` etc.
+    (re.compile(r"\A\s*#!"), "shebang (`#!...`)"),
+    # First non-blank, non-comment line starts with a shell command
+    # invoking python: `python ...`, `python3 ...`, `python -c ...`.
+    # Handled separately below to avoid false-positives on Python
+    # comments that *mention* `python`.
+)
+
+
+def _detect_shell_wrapper_in_python_code(code: str) -> str | None:
+    """Return a short description of the shell-wrapper shape if `code`
+    looks like a shell command rather than bare Python source — else
+    None. Used by `_execute_python_or_bash` to redirect the LLM when it
+    emits a heredoc / shebang / `python -c` wrapper inside `python(...)`.
+    """
+    for pattern, label in _SHELL_WRAPPER_PATTERNS:
+        if pattern.search(code):
+            return label
+    # First non-blank line invoking the python interpreter directly.
+    for line in code.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        first_word = stripped.split(None, 1)[0]
+        if first_word in {"python", "python3", "python2"}:
+            return f"shell invocation (`{first_word} ...`)"
+        break
+    return None
+
+
 def _sources_text(binding: Binding) -> str:
     sources = _binding_sources(binding)
     if sources:
@@ -1562,34 +2513,6 @@ def _sources_text(binding: Binding) -> str:
     if isinstance(binding, Entity):
         return binding.value
     return "\n".join(e.value for e in binding)
-
-
-def _event_for(line: Line, result: ExecutionResult, binding: Binding) -> TraceEvent:
-    """Build a compact TraceEvent from a successfully-bound line.
-
-    Used by the multi-goal `sub` reconciliation flow to give the judge a
-    structured view of what each branch did. Lives outside `Scope` so the
-    capture point in `_run_lines` stays a one-liner.
-    """
-    return TraceEvent(
-        primitive=_line_primitive_kind(line),
-        args_repr=_format_line(line),
-        result_repr=(result.content_summary or "").strip(),
-        source_urls=_unique_source_urls(binding),
-        success=result.success,
-    )
-
-
-def _line_primitive_kind(line: Line) -> str:
-    if isinstance(line, SubLine):
-        return "sub"
-    if isinstance(line, PrimitiveLine):
-        return line.function_name
-    if isinstance(line, ForLine):
-        return "for"
-    if isinstance(line, AliasLine):
-        return "alias"
-    return "?"
 
 
 def _concatenate_list_entities(items: list[Entity]) -> Entity:
@@ -1613,17 +2536,3 @@ def _concatenate_list_entities(items: list[Entity]) -> Entity:
             seen.add(s.source_id)
             sources.append(s)
     return Entity(value="\n\n".join(parts), sources=sources)
-
-
-def _unique_source_urls(binding: Binding) -> list[str]:
-    items = binding if isinstance(binding, list) else [binding]
-    seen: set[str] = set()
-    out: list[str] = []
-    for ent in items:
-        for src in ent.sources:
-            if src.url and src.url not in seen:
-                seen.add(src.url)
-                out.append(src.url)
-    return out
-
-

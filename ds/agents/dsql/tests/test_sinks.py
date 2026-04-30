@@ -18,7 +18,8 @@ def test_format_scope_enter_indented():
     text = format_event(
         LogEvent(kind="scope_enter", depth=2, data={"name": "s1", "goal": "g"})
     )
-    assert text.startswith("    [scope d=2 s1]")
+    # Default indent unit is 4 spaces; depth=2 → 8-space prefix.
+    assert text.startswith("        [scope d=2 s1]")
 
 
 def test_format_turn_renders_code_only_no_think_section():
@@ -43,7 +44,11 @@ def test_format_turn_renders_code_only_no_think_section():
     assert "return a" in text
 
 
-def test_format_result_includes_multiline_summary():
+def test_format_result_is_suppressed_from_terminal_output():
+    """Primitive `result` events still emit (so JSON / file sinks and
+    test-side `_capture_*` helpers see them) but are suppressed from
+    human-readable rendering — the surrounding `[exec]` / `[bind]` lines
+    plus `[code_gen_prompt]` are sufficient for terminal debugging."""
     text = format_event(
         LogEvent(
             kind="result",
@@ -55,31 +60,61 @@ def test_format_result_includes_multiline_summary():
             },
         )
     )
-    assert "[ok]" in text
-    assert "https://a.test" in text
-    assert "snippet here" in text
+    assert text == ""
 
 
-def test_format_result_renders_warn_when_success_with_warning():
-    """A `result` event with success=True AND a non-empty `warning`
-    should render `[warn]` (not `[ok]`) and surface the warning text
-    inline so the LLM sees it in EXECUTION SO FAR."""
+def test_format_code_gen_prompt_is_suppressed_from_terminal_output():
+    """The `code_gen_prompt` event is suppressed from terminal rendering
+    — the prompt body is too large to scan and clutters the trace. The
+    event still emits with both `prompt` (full LLM input) and `dynamic`
+    (per-turn view), so JSON / file sinks and tests that inspect
+    `sink.events` still see the data; only the human-readable terminal
+    skips it."""
     text = format_event(
         LogEvent(
-            kind="result",
-            depth=0,
+            kind="code_gen_prompt",
+            depth=2,
             data={
-                "success": True,
-                "summary": "fetch warning for https://x.test: Website Not Supported",
-                "error": "",
-                "warning": "fetch warning for https://x.test: Website Not Supported",
+                "goal": "find the band",
+                "prompt": "anything",
+                "dynamic": "anything",
             },
         )
     )
-    assert "[warn]" in text
-    assert "[ok]" not in text
-    assert "[FAIL]" not in text
-    assert "Website Not Supported" in text
+    assert text == ""
+
+
+def test_format_llm_call_is_dimmed_end_to_end():
+    """The LLM-call telemetry line is rendered fully dimmed so it sits
+    visually below execution events. The body still contains the token
+    counts, cost, caller, and model — just wrapped in a single DIM
+    paint."""
+    from ds.agents.dsql.sinks import DIM, RESET
+
+    text = format_event(
+        LogEvent(
+            kind="llm_call",
+            data={
+                "prompt_tokens": 2085,
+                "completion_tokens": 105,
+                "cost": 0.0068,
+                "caller": "code_gen",
+                "model": "openrouter/openai/gpt-5.4",
+                "call_num": 43,
+            },
+        ),
+        color=True,
+    )
+    assert text.startswith(DIM)
+    assert text.endswith(RESET)
+    # Body content all between the single dim wrap.
+    assert "[llm] in=2,085 out=105" in text
+    assert "$0.0068" in text
+    assert "[call #43 code_gen]" in text
+    assert "openrouter/openai/gpt-5.4" in text
+    # Single ANSI sequence — not nested per-segment colors.
+    assert text.count(DIM) == 1
+    assert text.count(RESET) == 1
 
 
 def test_stream_sink_writes_lines():

@@ -73,12 +73,18 @@ def _eval_numeric(token: str, entity: Entity | None, st: SymbolTable) -> float:
         return float(token)
     m = re.fullmatch(r"len\((\w+)\)", token)
     if m:
-        binding = st.lookup(m.group(1))
+        name = m.group(1)
+        binding = st.lookup(name)
         if binding is None:
-            raise PredicateError(f"len(): {m.group(1)!r} is not bound")
+            raise PredicateError(f"len(): {name!r} is not bound")
         if isinstance(binding, list):
             return float(len(binding))
-        return float(len(binding.value.split()))
+        raise PredicateError(
+            f"len({name}): {name!r} is a SCALAR binding, not a list — "
+            f"len() only works on list-typed bindings. Either declare "
+            f"`{name}[] = ...` so the RHS produces a list, or drop this "
+            f"assertion (it doesn't apply to a single value)."
+        )
     m = re.fullmatch(r"(\w+)\.sources\.count", token)
     if m:
         binding = st.lookup(m.group(1))

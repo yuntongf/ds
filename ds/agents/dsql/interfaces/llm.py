@@ -97,6 +97,14 @@ def resolve_model(spec: str | None = None, role: str | None = None) -> str:
     bare (`gpt-4o-mini`), and provider-qualified (`anthropic/claude-...`)
     ids all become `openrouter/...`. Direct-provider routing requires
     unsetting `OPENROUTER_API_KEY`.
+
+    Conversely, when `OPENROUTER_API_KEY` is NOT set but a configured
+    model id still carries an `openrouter/` prefix (e.g. a stale
+    `DSQL_MODEL=openrouter/openai/gpt-4o-mini` from a previous run),
+    the prefix is stripped so litellm routes through the inner provider
+    directly — `openrouter/openai/gpt-4o-mini` → `openai/gpt-4o-mini`.
+    This makes the openrouter→direct-provider transition work without
+    re-editing every env var.
     """
     role_env = _ROLE_ENV.get(role or "", "")
     role_value = os.environ.get(role_env) if role_env else None
@@ -107,9 +115,12 @@ def resolve_model(spec: str | None = None, role: str | None = None) -> str:
         or os.environ.get("SUNDAE_MODEL")
         or DEFAULT_MODEL
     )
+    has_openrouter_key = bool(os.environ.get("OPENROUTER_API_KEY"))
     if base.startswith("openrouter/"):
-        return base
-    if os.environ.get("OPENROUTER_API_KEY"):
+        if has_openrouter_key:
+            return base
+        return base[len("openrouter/"):]
+    if has_openrouter_key:
         return f"openrouter/{base}"
     return base
 
@@ -173,24 +184,39 @@ class LiteLLMClient(LLMInterface):
         count = len(documents)
         system = (
             f"Answer the QUESTION using ONLY the {count} DOCUMENT(S) below.\n\n"
+            "OUTPUT FORMAT (mandatory JSON)\n"
+            "Single answer:\n"
+            '  {"answer": "<the answer>", "excerpt": "<verbatim quote from '
+            'the document that supports the answer>"}\n'
+            "Set / list answer:\n"
+            '  [{"answer": "...", "excerpt": "..."}, '
+            '{"answer": "...", "excerpt": "..."}]\n'
+            "No-answer:\n"
+            f'  {{"answer": "{UNKNOWN}", "excerpt": ""}}\n\n'
             "RULES\n"
-            "- Be terse. Give just the value or phrase the document supports. "
-            "No preamble, no hedging, no meta-commentary.\n"
+            "- The `excerpt` MUST be a literal substring copied verbatim "
+            "from the document. Do not paraphrase, summarize, or correct "
+            "typos. Whitespace is normalized for verification, but the "
+            "wording must match what's on the page.\n"
+            "- Keep the excerpt focused: the smallest span that supports "
+            "the answer (typically a sentence or two; cap around 1500 chars).\n"
+            "- Be terse on the `answer` field. Just the value the document "
+            "supports — no preamble, no hedging.\n"
             "- SCAN THE WHOLE DOCUMENT. The answer may appear in a heading, "
             "list item, caption, table, sidebar, or inline prose — not always "
             "in the opening paragraphs.\n"
             f"- If the document genuinely does not support an answer, reply "
-            f"with EXACTLY '{UNKNOWN}' and nothing else.\n"
-            "- NEVER invent values, guess, or draw on outside knowledge.\n"
-            "- If the answer is a SET or LIST of values, return a valid JSON "
-            'array of strings, e.g. ["value one", "value two"]. The caller '
-            "parses this shape and binds a list; return a single scalar "
-            "otherwise.\n\n"
+            f'with `{{"answer": "{UNKNOWN}", "excerpt": ""}}` and nothing '
+            f"else.\n"
+            "- NEVER invent values, guess, or draw on outside knowledge. "
+            "If you cannot quote the document for it, do not answer it.\n\n"
             "SELF-CHECK BEFORE REPLYING\n"
             "1. Is the value I am about to report supported by the document? "
-            f"If not, reply '{UNKNOWN}'.\n"
+            f'If not, reply with answer="{UNKNOWN}", excerpt="".\n'
             "2. Am I drawing on outside knowledge because the document was "
-            f"silent? If yes, reply '{UNKNOWN}'."
+            f'silent? If yes, reply with answer="{UNKNOWN}", excerpt="".\n'
+            "3. Did I copy the excerpt VERBATIM from the document — not a "
+            "paraphrase or a clean-up? If not, fix it before replying."
         )
         user = f"DOCUMENTS:\n{enumerated}\n\nQUESTION: {question}"
         return self._chat(system, user, caller=caller, max_tokens=1024).strip()

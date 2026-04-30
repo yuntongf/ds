@@ -84,10 +84,38 @@ class DsqlAgent(Agent):
             downloader=downloader,
         )
         code_gen = self.code_generator or LLMCodeGenerator(llm=code_gen_llm)
+
+        config = InterpreterConfig(
+            # Default caps applied to any scope whose depth isn't in the dict.
+            max_calls=30,
+            max_lines_per_turn=0,
+            # Per-depth overrides. Keys are INTERPRETER depths:
+            #   1 = d=0 Decomposer    (LLM entry; plans hops)
+            #   2 = d=1 Rewriter      (refines + dispatches subagent goals)
+            #   3 = d=2 Executor      (primitives; may `sub` once or fan-out via for-loop)
+            #   4 = d=3 Sub-Executor  (terminal; primitives only, no further sub)
+            max_calls_per_depth={1: 5, 2: 15, 3: 30, 4: 20},
+            max_lines_per_turn_per_depth={1: 5, 2: 3, 3: 4, 4: 5},
+            max_depth=4,  # blocks `sub` at depth 4 — Sub-Executor cannot recurse
+            # Per-scope cap on `sub` fan-out, keyed by interpreter
+            # depth. Empty = no cap; the Decomposer (depth 1) and
+            # Rewriter (depth 2) can spawn freely up to their turn
+            # budget. Wire a cap here if a layer starts over-spawning,
+            # e.g. `{2: 4}` to limit the Rewriter to 4 sibling subs.
+            max_child_subs_per_depth={},
+            max_consecutive_repeat_failures=2,
+            # Inside-scope rendering: only the last N non-comment
+            # entries show their output (search snippets / fetched
+            # bodies / exec stdout). Older successful entries show
+            # code only — keeps prompts bounded as the scope grows.
+            # Failed entries always show their error regardless.
+            history_verbose_window=3,
+        )
+
         self._interpreter = Interpreter(
             primitives=primitives,
             code_gen=code_gen,
-            config=self.config,
+            config=config,
             sink=self._sink,
             cost_tracker=self._cost_tracker,
         )
