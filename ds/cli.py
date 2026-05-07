@@ -9,6 +9,7 @@ import sys
 from typing import Callable
 
 from ds.agent import Agent
+from ds.benchmark import benchmark_agent_kwargs
 from ds.registry import (
     available_agents,
     available_benchmarks,
@@ -76,9 +77,13 @@ def _cmd_list(_: argparse.Namespace) -> int:
 
 def _cmd_run(args: argparse.Namespace) -> int:
     factory = _resolve_agent(args.agent)
-    agent = factory()
-
     benchmark = get_benchmark(args.benchmark)
+    # Per-benchmark agent overrides (e.g. MoNaCo opting dsql into a
+    # local Wikipedia FTS5 backend). Agents that don't recognize a key
+    # are expected to ignore it; agents that DO recognize it use it
+    # instead of their default. Empty dict for benchmarks that don't
+    # implement the hook — i.e. business as usual.
+    agent = factory(**benchmark_agent_kwargs(benchmark))
     questions = benchmark.load(
         limit=args.limit,
         qids=_parse_qids(args.qids),

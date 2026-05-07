@@ -1,0 +1,283 @@
+"""Tests for the decomposer + perturbation fan-out (`build_plans`)."""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+
+from ds.agents.leeuwen.llm import LLMClient
+from ds.agents.leeuwen.logger import LogEvent, Logger
+from ds.agents.leeuwen.planning import (
+    Hop,
+    Plan,
+    PlanError,
+    PlanParseError,
+    _parse_hops,
+    build_plans,
+    decompose,
+)
+
+
+@dataclass
+class _M:
+    content: str
+    tool_calls: list | None = None
+    role: str = "assistant"
+
+
+@dataclass
+class _C:
+    message: _M
+
+
+@dataclass
+class _R:
+    choices: list
+
+
+class ScriptedLLM(LLMClient):
+    """LLM that returns scripted replies in order. Captures every chat
+    call's messages so tests can assert on the prompt content."""
+
+    def __init__(self, replies: list[str]):
+        self.replies = list(replies)
+        self.calls: list[list[dict]] = []
+
+    def chat(self, messages, **kw):
+        del kw
+        self.calls.append(list(messages))
+        text = self.replies.pop(0) if self.replies else ""
+        return _R([_C(_M(content=text))])
+
+    def embed(self, texts, **kw):
+        del kw
+        return [[0.0] for _ in texts]
+
+
+class RecordingLogger(Logger):
+    def __init__(self) -> None:
+        self.events: list[LogEvent] = []
+
+    def emit(self, event: LogEvent) -> None:
+        self.events.append(event)
+
+    def kinds(self) -> list[str]:
+        return [e.kind for e in self.events]
+
+
+# ── _parse_hops validation ─────────────────────────────────────────────
+
+
+def test_parse_hops_happy_path():
+    raw = json.dumps({"hops": [{"order": 0, "goal": "find X"}]})
+    hops = _parse_hops(raw, max_hops=3)
+    assert hops == (Hop(order=0, goal="find X"),)
+
+
+def test_parse_hops_rejects_non_json():
+    try:
+        _parse_hops("not json", max_hops=3)
+    except PlanParseError as e:
+        assert "JSON" in str(e)
+    else:
+        assert False, "expected PlanParseError"
+
+
+def test_parse_hops_requires_hops_key():
+    try:
+        _parse_hops(json.dumps({"plan": []}), max_hops=3)
+    except PlanParseError as e:
+        assert "hops" in str(e)
+    else:
+        assert False, "expected PlanParseError"
+
+
+def test_parse_hops_rejects_empty_list():
+    try:
+        _parse_hops(json.dumps({"hops": []}), max_hops=3)
+    except PlanParseError as e:
+        assert "empty" in str(e)
+    else:
+        assert False, "expected PlanParseError"
+
+
+def test_parse_hops_enforces_max_hops():
+    raw = json.dumps({"hops": [{"order": i, "goal": "x"} for i in range(5)]})
+    try:
+        _parse_hops(raw, max_hops=3)
+    except PlanParseError as e:
+        assert "too many" in str(e) and "3" in str(e)
+    else:
+        assert False, "expected PlanParseError"
+
+
+def test_parse_hops_validates_order_type():
+    raw = json.dumps({"hops": [{"order": "zero", "goal": "x"}]})
+    try:
+        _parse_hops(raw, max_hops=3)
+    except PlanParseError as e:
+        assert "order" in str(e) and "integer" in str(e)
+    else:
+        assert False, "expected PlanParseError"
+
+
+def test_parse_hops_rejects_negative_order():
+    raw = json.dumps({"hops": [{"order": -1, "goal": "x"}]})
+    try:
+        _parse_hops(raw, max_hops=3)
+    except PlanParseError as e:
+        assert "order" in str(e)
+    else:
+        assert False, "expected PlanParseError"
+
+
+def test_parse_hops_requires_non_empty_goal():
+    raw = json.dumps({"hops": [{"order": 0, "goal": ""}]})
+    try:
+        _parse_hops(raw, max_hops=3)
+    except PlanParseError as e:
+        assert "goal" in str(e)
+    else:
+        assert False, "expected PlanParseError"
+
+
+# ── decompose retry behavior ───────────────────────────────────────────
+
+
+def test_decompose_happy_path_no_retry():
+    plan = json.dumps({"hops": [{"order": 0, "goal": "a"}, {"order": 1, "goal": "b"}]})
+    rec = RecordingLogger()
+    llm = ScriptedLLM([plan])
+    hops = decompose(
+        "What is X?", "(no hint)", llm=llm, max_hops=3,
+        max_retries=2, logger=rec, perturbation_id=0,
+    )
+    assert len(hops) == 2
+    assert "plan.retry" not in rec.kinds()
+    assert len(llm.calls) == 1
+
+
+def test_decompose_retries_on_malformed_then_succeeds():
+    plan = json.dumps({"hops": [{"order": 0, "goal": "a"}]})
+    llm = ScriptedLLM(["not json", plan])
+    rec = RecordingLogger()
+    hops = decompose(
+        "Q", "(no hint)", llm=llm, max_hops=3, max_retries=2, logger=rec,
+        perturbation_id=0,
+    )
+    assert len(hops) == 1
+    retries = [e for e in rec.events if e.kind == "plan.retry"]
+    assert len(retries) == 1
+    assert retries[0].data["attempt"] == 0
+
+
+def test_decompose_correction_includes_prior_error():
+    """The second-attempt user message must include the prior error
+    string so the model can see what went wrong."""
+    plan = json.dumps({"hops": [{"order": 0, "goal": "a"}]})
+    llm = ScriptedLLM(["{}", plan])  # first attempt: missing 'hops' key
+    decompose(
+        "Q", "lens", llm=llm, max_hops=3, max_retries=2, logger=RecordingLogger(),
+    )
+    second_attempt_user = next(
+        m for m in llm.calls[1] if isinstance(m, dict) and m["role"] == "user"
+    )
+    assert "CORRECTION" in second_attempt_user["content"]
+    assert "hops" in second_attempt_user["content"]
+
+
+def test_decompose_max_retries_raises_PlanError():
+    llm = ScriptedLLM(["bad", "still bad", "still still bad"])
+    rec = RecordingLogger()
+    raised = False
+    try:
+        decompose(
+            "Q", "(no hint)", llm=llm, max_hops=3, max_retries=2, logger=rec,
+            perturbation_id=0,
+        )
+    except PlanError as e:
+        raised = True
+        assert "gave up" in str(e)
+        assert "last error" in str(e)
+    assert raised
+    # Three attempts (0, 1, 2) → three retry events captured.
+    assert sum(1 for e in rec.events if e.kind == "plan.retry") == 3
+
+
+def test_decompose_recovers_from_max_hops_overrun():
+    """If the first reply exceeds max_hops, retry is fed the error and
+    the second can succeed."""
+    too_many = json.dumps({"hops": [{"order": i, "goal": "x"} for i in range(5)]})
+    valid = json.dumps({"hops": [{"order": 0, "goal": "x"}]})
+    llm = ScriptedLLM([too_many, valid])
+    rec = RecordingLogger()
+    hops = decompose(
+        "Q", "", llm=llm, max_hops=3, max_retries=2, logger=rec,
+    )
+    assert len(hops) == 1
+
+
+# ── build_plans fan-out ────────────────────────────────────────────────
+
+
+def test_build_plans_one_per_perturbation_with_matching_hints():
+    plan = json.dumps({"hops": [{"order": 0, "goal": "g"}]})
+    # Need 3 plans worth of replies; ScriptedLLM is called once per
+    # perturbation in this happy path.
+    llm = ScriptedLLM([plan, plan, plan])
+    rec = RecordingLogger()
+    hints = ["hint A", "hint B", "hint C"]
+    plans = build_plans(
+        "What is X?",
+        hints=hints,
+        n_perturbations=3,
+        max_hops=3,
+        llm=llm,
+        logger=rec,
+    )
+    assert len(plans) == 3
+    assert {p.perturbation_id for p in plans} == {0, 1, 2}
+    assert {p.hint for p in plans} == set(hints)
+
+
+def test_build_plans_emits_plan_start_and_decomposed_events():
+    plan = json.dumps({"hops": [{"order": 0, "goal": "g"}]})
+    llm = ScriptedLLM([plan])
+    rec = RecordingLogger()
+    build_plans(
+        "Q", hints=["h"], n_perturbations=1, max_hops=3, llm=llm, logger=rec,
+    )
+    kinds = rec.kinds()
+    assert "plan.start" in kinds
+    assert kinds.count("plan.decomposed") == 1
+
+
+def test_build_plans_propagates_PlanError():
+    llm = ScriptedLLM(["bad", "bad"])
+    rec = RecordingLogger()
+    raised = False
+    try:
+        build_plans(
+            "Q", hints=["h"], n_perturbations=1, max_hops=3, llm=llm,
+            max_retries=1, logger=rec,
+        )
+    except PlanError:
+        raised = True
+    assert raised
+    assert any(e.kind == "plan.failed" for e in rec.events)
+
+
+def test_build_plans_cycles_hints_when_fewer_than_n_perturbations():
+    plan = json.dumps({"hops": [{"order": 0, "goal": "g"}]})
+    llm = ScriptedLLM([plan, plan, plan, plan])
+    plans = build_plans(
+        "Q", hints=["A", "B"], n_perturbations=4, max_hops=3, llm=llm,
+        logger=RecordingLogger(),
+    )
+    # 4 perturbations cycle through 2 hints: A, B, A, B.
+    assert [p.hint for p in plans] == ["A", "B", "A", "B"]
+
+
+def test_plan_dataclass_is_frozen_and_hashable():
+    p = Plan(perturbation_id=0, hint="x", hops=(Hop(order=0, goal="g"),))
+    # frozen=True ⇒ hash works
+    assert hash(p) == hash(p)

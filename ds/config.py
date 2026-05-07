@@ -64,6 +64,10 @@ def get_openai_key(explicit: str | None = None) -> str:
 
 
 _DEFAULT_MONACO_JSONL = Path.home() / "Projects/monaco/monaco_version_1_release.jsonl"
+# Built by monaco's `build_fts5_index.py` which writes to `bench/wiki_index.db`
+# by default — that's why the path includes `bench/`. Override with
+# `MONACO_WIKI_INDEX_DB` if your build wrote elsewhere.
+_DEFAULT_MONACO_WIKI_INDEX_DB = Path.home() / "Projects/monaco/bench/wiki_index.db"
 
 
 def get_monaco_jsonl(explicit: str | None = None) -> Path:
@@ -74,6 +78,21 @@ def get_monaco_jsonl(explicit: str | None = None) -> Path:
             f"MoNaCo dataset not found at {path}. Set MONACO_JSONL or pass --data."
         )
     return path
+
+
+def get_monaco_wiki_index_db(explicit: str | None = None) -> Path | None:
+    """Path to the FTS5 SQLite index of the MoNaCo Wikipedia snapshot.
+
+    Used by the dsql agent's local-Wikipedia retrieval backend. Built
+    once via monaco's `build_fts5_index.py` (see
+    `~/Projects/monaco/bench/strategy_search/primitives/`).
+
+    Returns `None` (not a raise) when no DB is configured / present —
+    callers fall back to live web retrieval, which is appropriate for
+    benchmarks that don't require snapshot grounding."""
+    p = explicit or os.environ.get("MONACO_WIKI_INDEX_DB")
+    path = Path(p) if p else _DEFAULT_MONACO_WIKI_INDEX_DB
+    return path if path.exists() else None
 
 
 def get_dsqa_csv(explicit: str | None = None) -> Path:

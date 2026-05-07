@@ -1,0 +1,476 @@
+"""Tests for the trace primitives — search/fetch/extract behavior using
+fakes that exercise lineage, budget enforcement, and UNKNOWN handling."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from ds.agents.leeuwen.budget import Budget
+from ds.agents.leeuwen.llm import LLMClient
+from ds.agents.leeuwen.primitives import UNKNOWN, PrimitiveSet, Sources
+from ds.agents.leeuwen.trace import trace
+
+
+# ── Fakes ──
+
+
+class FakeSearch:
+    def __init__(self, results=None):
+        self.results = results or [
+            {"title": "Wikipedia: Pluto", "url": "https://en.wikipedia.org/wiki/Pluto",
+             "snippet": "Pluto is a dwarf planet in the Kuiper belt."},
+        ]
+        self.calls = []
+
+    def search(self, query, k=8):
+        self.calls.append((query, k))
+        return self.results[:k]
+
+
+class FakeFetcher:
+    def __init__(self, body="The body of the page."):
+        self.body = body
+        self.calls = []
+
+    def fetch(self, url, max_chars=20000):
+        self.calls.append(url)
+        return self.body[:max_chars]
+
+
+@dataclass
+class _FakeMessage:
+    content: str = ""
+    tool_calls: Any = None
+
+
+@dataclass
+class _FakeChoice:
+    message: _FakeMessage
+
+
+@dataclass
+class _FakeResp:
+    choices: list
+
+
+class ScriptedLLM(LLMClient):
+    """Returns scripted responses in order for chat() and embed()."""
+
+    def __init__(self, replies=None, embeddings=None):
+        self.replies = list(replies or [])
+        self.embeddings = list(embeddings or [])
+        self.calls = []
+
+    def chat(self, messages, **kw):
+        self.calls.append((messages, kw))
+        text = self.replies.pop(0) if self.replies else ""
+        return _FakeResp(choices=[_FakeChoice(message=_FakeMessage(content=text))])
+
+    def embed(self, texts, **kw):
+        return self.embeddings.pop(0) if self.embeddings else [[0.0] for _ in texts]
+
+
+# ── Sources ──
+
+
+def test_sources_joined_includes_dividers():
+    s = Sources(items=[{"url": "a", "body": "x"}, {"url": "b", "body": "y"}])
+    j = s.joined()
+    assert "--- SOURCE 0 (a) ---" in j and "--- SOURCE 1 (b) ---" in j
+
+
+def test_sources_joined_puts_query_in_header_and_snippet_in_body():
+    """The search query goes in the HEADER (non-quotable metadata).
+    The search snippet goes in the SEGMENT BODY under a `[snippet]:`
+    label so the verbatim check can match against it."""
+    s = Sources(
+        items=[
+            {
+                "url": "https://wiki/pluto",
+                "body": "Pluto is a dwarf planet.",
+                "search_query": "pluto dwarf planet",
+                "search_snippet": "Pluto is a dwarf planet in the Kuiper belt.",
+            }
+        ]
+    )
+    j = s.joined()
+    # Header: search query annotation only.
+    assert "[search: pluto dwarf planet]" in j
+    # Body: snippet under its label, then the page body under `[body]:`.
+    assert "[snippet]: Pluto is a dwarf planet in the Kuiper belt." in j
+    assert "[body]:\nPluto is a dwarf planet." in j
+
+
+def test_sources_joined_omits_annotations_when_absent():
+    s = Sources(items=[{"url": "u", "body": "b"}])
+    j = s.joined()
+    assert j == "--- SOURCE 0 (u) ---\nb"  # no snippet ⇒ no labels, no annotations
+
+
+def test_sources_joined_strips_close_bracket_from_search_query():
+    """A `]` in the search query would break the header regex's
+    annotation matcher. The writer strips it."""
+    s = Sources(
+        items=[
+            {
+                "url": "u",
+                "body": "b",
+                "search_query": "what is [foo] really",
+            }
+        ]
+    )
+    j = s.joined()
+    assert "[search: what is [foo really]" in j
+
+
+def test_search_snippet_is_verbatim_matchable():
+    """The snippet now lives in the segment body, so a verbatim quote
+    that comes from the snippet (and is NOT in the fetched body) must
+    pass the verbatim check."""
+    from ds.agents.leeuwen.verbatim import (
+        find_matching_source,
+        split_source_segments,
+    )
+
+    s = Sources(
+        items=[
+            {
+                "url": "https://wiki/pluto",
+                "body": "Pluto - Wikipedia. Jump to content. Search.",
+                "search_query": "pluto dwarf planet",
+                # The snippet contains the answer; the body does not.
+                "search_snippet": "Pluto is a dwarf planet in the Kuiper belt.",
+            }
+        ]
+    )
+    joined = s.joined()
+    segs = split_source_segments(joined, ["https://wiki/pluto"])
+    # Quote drawn from the snippet — verbatim check should accept it.
+    assert (
+        find_matching_source("Pluto is a dwarf planet in the Kuiper belt.", segs)
+        == "https://wiki/pluto"
+    )
+
+
+def test_sources_truthiness_and_urls():
+    assert not Sources()
+    s = Sources(items=[{"url": "u", "body": "b"}])
+    assert s.urls() == ["u"] and bool(s)
+
+
+# ── Primitives smoke ──
+
+
+def _bundle(llm=None):
+    return PrimitiveSet(
+        llm=llm or ScriptedLLM(),
+        search_provider=FakeSearch(),
+        fetcher=FakeFetcher(),
+    )
+
+
+def test_search_records_call_and_consumes_budget():
+    p = _bundle()
+    bud = Budget(max_searches=1)
+    bound = p.bind(budget=bud)
+    with trace() as tr:
+        results = bound.search("pluto")
+    assert results and results[0]["url"].startswith("https://")
+    assert tr.calls[0].fn == "search"
+    assert bud.searches_used == 1
+    # Second search should be denied by the budget.
+    with trace():
+        more = bound.search("again")
+    assert more == []
+
+
+def test_fetch_accepts_search_result_dicts_and_propagates_metadata():
+    """`_fetch` now accepts search-result dicts directly and copies
+    title / snippet / search_query onto each Source item — no separate
+    trace-walk needed. Bare URL strings still work but produce a
+    Source with no metadata."""
+    p = _bundle()
+    bound = p.bind(budget=Budget(max_fetches=2))
+    items = [
+        {
+            "url": "https://wiki/pluto",
+            "title": "Pluto - Wikipedia",
+            "snippet": "Pluto is a dwarf planet in the Kuiper belt.",
+            "search_query": "pluto dwarf planet",
+        },
+        # Bare URL — no metadata available.
+        "https://example.com/typed-by-hand",
+    ]
+    sources = bound.fetch(items)
+    assert len(sources) == 2
+    # First item: dict input ⇒ metadata propagated.
+    assert sources.items[0]["url"] == "https://wiki/pluto"
+    assert sources.items[0]["search_query"] == "pluto dwarf planet"
+    assert sources.items[0]["search_title"] == "Pluto - Wikipedia"
+    assert "Kuiper belt" in sources.items[0]["search_snippet"]
+    # Second item: bare URL ⇒ no search metadata.
+    assert sources.items[1]["url"] == "https://example.com/typed-by-hand"
+    assert "search_query" not in sources.items[1]
+
+
+def test_search_stamps_query_on_each_result():
+    """`_search` adds `search_query=<query>` to each result so
+    downstream `fetch` can pull it without walking the trace."""
+    p = _bundle()
+    bound = p.bind(budget=Budget(max_searches=1))
+    results = bound.search("pluto dwarf planet")
+    assert results
+    for r in results:
+        assert r.get("search_query") == "pluto dwarf planet"
+
+
+def test_fetch_returns_sources_with_lineage_to_search():
+    p = _bundle()
+    bound = p.bind(budget=Budget(max_searches=2, max_fetches=2))
+    with trace() as tr:
+        results = bound.search("x")
+        urls = [r["url"] for r in results]
+        # `urls` is a fresh list, so lineage flows only via the call
+        # sequence (we passed it as an arg), not via id().
+        sources = bound.fetch(urls)
+    assert isinstance(sources, Sources) and len(sources) == 1
+    assert tr.calls[-1].fn == "fetch"
+
+
+def test_extract_with_no_sources_returns_unknown():
+    p = _bundle()
+    bound = p.bind(budget=Budget())
+    out = bound.extract(Sources(), "anything")
+    assert out is UNKNOWN
+
+
+def test_extract_returns_string_without_schema():
+    # New contract: the LLM must respond with `{"answer": ..., "excerpt": ...}`,
+    # the excerpt is verified verbatim against the source, AND a
+    # post-verbatim semantic judge confirms the excerpt actually answers
+    # the question (mirrors dsql's sem_extract second judge call).
+    llm = ScriptedLLM(
+        replies=[
+            '{"answer": "Pluto", "excerpt": "Pluto is a dwarf planet."}',
+            '{"verdict": "supported", "reason": "answer is in the excerpt"}',
+        ]
+    )
+    p = _bundle(llm=llm)
+    bound = p.bind(budget=Budget())
+    src = Sources(items=[{"url": "u", "body": "Pluto is a dwarf planet."}])
+    out = bound.extract(src, "Which dwarf planet is in the Kuiper belt?")
+    assert out == "Pluto"
+    # The verified excerpt is exposed for the proposer/commit layer.
+    assert bound.last_excerpt == "Pluto is a dwarf planet."
+
+
+def test_extract_unknown_marker_is_recognized():
+    llm = ScriptedLLM(replies=["UNKNOWN"])
+    p = _bundle(llm=llm)
+    bound = p.bind(budget=Budget())
+    src = Sources(items=[{"url": "u", "body": "Pluto is a dwarf planet."}])
+    out = bound.extract(src, "Mass of Earth?")
+    assert out is UNKNOWN
+
+
+def test_extract_with_schema_parses_json():
+    # Schema responses must still wrap their value in `{"answer": ...,
+    # "excerpt": ...}` — the schema applies to the `answer` field.
+    llm = ScriptedLLM(
+        replies=[
+            '{"answer": {"name": "Pluto", "type": "dwarf planet"}, '
+            '"excerpt": "Pluto is a dwarf planet."}',
+            '{"verdict": "supported", "reason": "ok"}',
+        ]
+    )
+    p = _bundle(llm=llm)
+    bound = p.bind(budget=Budget())
+    src = Sources(items=[{"url": "u", "body": "Pluto is a dwarf planet."}])
+    out = bound.extract(src, "...", schema={"type": "object"})
+    assert out == {"name": "Pluto", "type": "dwarf planet"}
+
+
+def test_extract_accepts_dsql_style_unknown_marker():
+    """Cheap models prompted with the ported dsql prompt will sometimes
+    emit `{"answer": "UNKNOWN", "excerpt": ""}` instead of the
+    `{"unknown": true}` we ask for. Both must be treated as no-answer."""
+    llm = ScriptedLLM(replies=['{"answer": "UNKNOWN", "excerpt": ""}'])
+    p = _bundle(llm=llm)
+    bound = p.bind(budget=Budget())
+    src = Sources(items=[{"url": "u", "body": "Pluto is a dwarf planet."}])
+    out = bound.extract(src, "Atomic mass of plutonium?")
+    assert out is UNKNOWN
+    # No excerpt-not-verbatim error — this is the explicit no-answer
+    # path, not a verbatim-check failure.
+    assert bound.last_extract_error == ""
+
+
+def test_extract_with_schema_unknown_marker():
+    llm = ScriptedLLM(replies=['{"unknown": true}'])
+    p = _bundle(llm=llm)
+    bound = p.bind(budget=Budget())
+    src = Sources(items=[{"url": "u", "body": "..."}])
+    out = bound.extract(src, "...", schema={"type": "object"})
+    assert out is UNKNOWN
+
+
+def test_judge_returns_dict():
+    llm = ScriptedLLM(replies=['{"verdict": "supported", "reason": "ok"}'])
+    p = _bundle(llm=llm)
+    bound = p.bind(budget=Budget())
+    out = bound.judge("X is true", "X is true. -- source")
+    assert out["verdict"] == "supported"
+
+
+def test_extract_rejects_off_topic_verbatim_via_semantic_check():
+    """Post-verbatim semantic check (port of dsql's sem_extract second
+    judge call): the excerpt is verbatim in the source, but it doesn't
+    actually answer the question. The judge says 'not supported' and
+    the extract is dropped."""
+    llm = ScriptedLLM(
+        replies=[
+            # Excerpt IS in the source, but it's about a different attribute.
+            '{"answer": "1.303 × 10^22 kg", '
+            '"excerpt": "Pluto is a dwarf planet in the Kuiper belt."}',
+            # The judge sees: claim="Q: mass of Pluto?\\nA: 1.303 × 10^22 kg",
+            # evidence=excerpt about Pluto being a dwarf planet — does
+            # not support a mass claim.
+            '{"verdict": "not supported", "reason": "excerpt is about '
+            'classification, not mass"}',
+        ]
+    )
+    p = _bundle(llm=llm)
+    bound = p.bind(budget=Budget())
+    src = Sources(items=[{"url": "u", "body": "Pluto is a dwarf planet in the Kuiper belt."}])
+    out = bound.extract(src, "What is the mass of Pluto?")
+    assert out is UNKNOWN
+    assert "semantic check failed" in bound.last_extract_error
+    assert "classification" in bound.last_extract_error
+
+
+def test_extract_semantic_check_disabled_skips_judge_call():
+    """With `extract_semantic_check=False`, the post-verbatim judge is
+    not called — the only LLM call is the extract itself. Test this by
+    providing only ONE scripted reply (the extract) and asserting it
+    returns the answer instead of failing on a missing judge reply."""
+    llm = ScriptedLLM(
+        replies=['{"answer": "Pluto", "excerpt": "Pluto is a dwarf planet."}']
+    )
+    p = PrimitiveSet(
+        llm=llm,
+        search_provider=FakeSearch(),
+        fetcher=FakeFetcher(),
+        extract_semantic_check=False,
+    )
+    bound = p.bind(budget=Budget())
+    src = Sources(items=[{"url": "u", "body": "Pluto is a dwarf planet."}])
+    out = bound.extract(src, "What is Pluto?")
+    assert out == "Pluto"
+    # Only one LLM call was scripted; if the judge had fired we'd have
+    # popped past the end of the replies list (and the empty-string
+    # response would have been parsed as "not supported" → UNKNOWN).
+    assert len(llm.replies) == 0  # the one extract reply was consumed
+
+
+def test_extract_rejects_non_verbatim_excerpt_as_unknown():
+    """Verbatim check: when the excerpt isn't actually in the source, the
+    extract must fail (return UNKNOWN) and surface a reason. This is the
+    main fabrication-defense the dsql port adds."""
+    llm = ScriptedLLM(
+        replies=['{"answer": "Pluto", "excerpt": "Pluto is a giant planet."}']
+    )
+    p = _bundle(llm=llm)
+    bound = p.bind(budget=Budget())
+    # Source doesn't say "giant planet" — model paraphrased.
+    src = Sources(items=[{"url": "u", "body": "Pluto is a dwarf planet."}])
+    out = bound.extract(src, "What kind of planet is Pluto?")
+    assert out is UNKNOWN
+    assert "verbatim" in bound.last_extract_error.lower()
+
+
+def test_extract_requires_excerpt_field():
+    llm = ScriptedLLM(replies=['{"answer": "Pluto"}'])  # no excerpt
+    p = _bundle(llm=llm)
+    bound = p.bind(budget=Budget())
+    src = Sources(items=[{"url": "u", "body": "Pluto is a dwarf planet."}])
+    out = bound.extract(src, "What is Pluto?")
+    assert out is UNKNOWN
+    assert "excerpt" in bound.last_extract_error.lower()
+
+
+def test_extract_records_matched_source_url():
+    llm = ScriptedLLM(
+        replies=[
+            '{"answer": "Charon", "excerpt": "Charon is its largest moon."}',
+            '{"verdict": "supported", "reason": "ok"}',
+        ]
+    )
+    p = _bundle(llm=llm)
+    bound = p.bind(budget=Budget())
+    src = Sources(
+        items=[
+            {"url": "https://wiki/pluto", "body": "Pluto is a dwarf planet."},
+            {"url": "https://wiki/charon", "body": "Charon is its largest moon."},
+        ]
+    )
+    out = bound.extract(src, "What is Pluto's largest moon?")
+    assert out == "Charon"
+    assert bound.last_excerpt_source == "https://wiki/charon"
+
+
+# ── commit (return_judge) primitive ──
+
+
+def test_commit_returns_supported_verdict():
+    llm = ScriptedLLM(
+        replies=['{"verdict": "supported", "reason": "answer matches the question"}']
+    )
+    p = _bundle(llm=llm)
+    bound = p.bind(budget=Budget())
+    out = bound.commit(
+        question="What is Pluto?",
+        answer="dwarf planet",
+        evidence="[search] q='pluto'\n[fetch] 1 source\n[extract] 'dwarf planet'",
+    )
+    assert out["verdict"] == "supported"
+    assert out["answer"] == "dwarf planet"  # echoed back
+
+
+def test_commit_returns_not_supported_with_reason():
+    llm = ScriptedLLM(
+        replies=[
+            '{"verdict": "not supported", "reason": "search targeted a different entity"}'
+        ]
+    )
+    p = _bundle(llm=llm)
+    bound = p.bind(budget=Budget())
+    out = bound.commit(
+        question="What is Pluto?",
+        answer="Mars",
+        evidence="(empty)",
+    )
+    assert out["verdict"] == "not supported"
+    assert "different entity" in out["reason"]
+
+
+def test_commit_handles_non_json_judge_reply():
+    llm = ScriptedLLM(replies=["not even json"])
+    p = _bundle(llm=llm)
+    bound = p.bind(budget=Budget())
+    out = bound.commit(
+        question="anything?", answer="x", evidence=""
+    )
+    # Failure-safe default: treat malformed verdicts as `not supported`
+    # so the proposer doesn't accidentally finish on a corrupted reply.
+    assert out["verdict"] == "not supported"
+
+
+def test_rerank_orders_by_query_overlap():
+    p = _bundle()
+    bound = p.bind(budget=Budget())
+    rs = [
+        {"title": "Mars facts", "snippet": "Mars is red."},
+        {"title": "Pluto facts", "snippet": "Pluto is a dwarf planet."},
+    ]
+    top = bound.rerank(rs, "Pluto", k=1)
+    assert top[0]["title"] == "Pluto facts"

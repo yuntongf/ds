@@ -1,0 +1,309 @@
+"""Execution layer: run a list of `Plan`s as ordered, parallel-within-order jobs.
+
+Per-perturbation contract (each perturbation runs independently):
+- Hops with the same ``order`` run in parallel.
+- Different orders run sequentially: order 0 completes (or fails) before
+  order 1 starts.
+- A job at order N sees the answers from completed jobs at orders < N
+  in its perturbation, prepended to its proposer prompt as upstream
+  context.
+- If any job at order N fails (Python exception), all jobs at orders
+  > N **in the same perturbation** are cancelled; other perturbations
+  are unaffected.
+
+Budget exhaustion is **not** a failure — it's a normal termination, the
+partial trace is still useful, and downstream hops still run.
+
+The level-grouping pattern is similar to
+``deep_research/execution_layer.py:117-137``'s Kahn-style grouping but
+much simpler: ``order`` IS the level, no dependency analysis needed.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Callable
+
+from .budget import Budget
+from .llm import LLMClient
+from .logger import Logger, NullLogger, perturbation_scope
+from .planning import Job, Plan
+from .primitives import PrimitiveSet
+from .proposer import react_proposer
+from .trace import Trace
+
+
+@dataclass
+class JobResult:
+    """Outcome of one hop's execution.
+
+    `status="ok"` covers both natural completion (proposer emitted an
+    answer) AND budget exhaustion (partial trace is still useful and
+    downstream hops still run). `status="failed"` means a Python
+    exception bubbled out of `react_proposer` — only this triggers the
+    cascade. `status="cancelled"` is for downstream hops skipped by an
+    earlier failure in the same perturbation."""
+
+    job: Job
+    trace: Trace | None = None
+    status: str = "ok"
+    error: str | None = None
+
+
+# ── Upstream-context formatting ─────────────────────────────────────────
+
+
+def _format_upstream(completed: list[JobResult]) -> str:
+    """Render completed-job answers as a value-bearing block for the
+    next hop's proposer prompt.
+
+    Style cribbed from ``dsql/interpreter.py:1262-1281``'s parent-history
+    pattern, but value-bearing (the next hop needs the actual prior
+    answers to chain on). Skips cancelled and failed jobs — the failure
+    cascade means a cancelled job's downstream peers won't run anyway,
+    and a failed job has no answer to share."""
+    blocks: list[str] = []
+    for r in completed:
+        if r.status != "ok" or r.trace is None:
+            continue
+        answer = r.trace.return_value or "(no answer)"
+        if not isinstance(answer, str):
+            answer = str(answer)
+        blocks.append(
+            f"### Hop {r.job.order} (goal: {r.job.goal})\n"
+            f"Answer: {answer}"
+        )
+    return "\n\n".join(blocks)
+
+
+# ── Per-job execution ───────────────────────────────────────────────────
+
+
+def _run_job(
+    job: Job,
+    upstream: str,
+    *,
+    root_question: str,
+    llm: LLMClient,
+    primitives: PrimitiveSet,
+    budget_factory: Callable[[], Budget],
+    tier: str,
+    logger: Logger,
+) -> JobResult:
+    """Execute a single hop. Wraps `react_proposer` with the right
+    `goal`, `upstream_context`, and a fresh `Budget`. Inside
+    `perturbation_scope` so all child events inherit the `[pN.hK]` tag."""
+    logger.log(
+        "job.start",
+        {"goal": job.goal, "hint": job.hint},
+        perturbation_id=job.perturbation_id,
+        order=job.order,
+    )
+    with perturbation_scope(job.perturbation_id, job.order):
+        try:
+            trace = react_proposer(
+                root_question,
+                llm=llm,
+                primitives=primitives,
+                budget=budget_factory(),
+                system_hint=job.hint,
+                tier=tier,
+                logger=logger,
+                proposer_id=job.perturbation_id,
+                goal=job.goal,
+                upstream_context=upstream,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.log(
+                "job.end",
+                {
+                    "status": "failed",
+                    "n_calls": 0,
+                    "answer": "",
+                    "goal": job.goal,
+                },
+                perturbation_id=job.perturbation_id,
+                order=job.order,
+            )
+            return JobResult(job=job, trace=None, status="failed", error=repr(e))
+    logger.log(
+        "job.end",
+        {
+            "status": "ok",
+            "n_calls": len(trace.calls),
+            "answer": (trace.return_value or "")[:200],
+            "goal": job.goal,
+        },
+        perturbation_id=job.perturbation_id,
+        order=job.order,
+    )
+    return JobResult(job=job, trace=trace, status="ok", error=None)
+
+
+# ── Per-perturbation orchestration ──────────────────────────────────────
+
+
+def _run_perturbation(
+    plan: Plan,
+    *,
+    root_question: str,
+    llm: LLMClient,
+    primitives: PrimitiveSet,
+    budget_factory: Callable[[], Budget],
+    tier: str,
+    logger: Logger,
+) -> list[JobResult]:
+    """Run one perturbation's hops: serial across orders, parallel within."""
+    if not plan.hops:
+        return []
+    # Group hops by order. Stable order within a level (preserves the
+    # planner's emission order, which is convenient for logs).
+    levels: dict[int, list[Job]] = {}
+    for hop in plan.hops:
+        job = Job(
+            perturbation_id=plan.perturbation_id,
+            order=hop.order,
+            goal=hop.goal,
+            hint=plan.hint,
+        )
+        levels.setdefault(hop.order, []).append(job)
+
+    completed: list[JobResult] = []
+    for level in sorted(levels):
+        upstream = _format_upstream(completed)
+        jobs_at_level = levels[level]
+        if len(jobs_at_level) == 1:
+            results = [
+                _run_job(
+                    jobs_at_level[0],
+                    upstream,
+                    root_question=root_question,
+                    llm=llm,
+                    primitives=primitives,
+                    budget_factory=budget_factory,
+                    tier=tier,
+                    logger=logger,
+                )
+            ]
+        else:
+            with ThreadPoolExecutor(max_workers=len(jobs_at_level)) as ex:
+                results = list(
+                    ex.map(
+                        lambda j: _run_job(
+                            j,
+                            upstream,
+                            root_question=root_question,
+                            llm=llm,
+                            primitives=primitives,
+                            budget_factory=budget_factory,
+                            tier=tier,
+                            logger=logger,
+                        ),
+                        jobs_at_level,
+                    )
+                )
+        completed.extend(results)
+        if any(r.status == "failed" for r in results):
+            # Cascade: cancel every higher order in THIS perturbation.
+            higher_orders = [lv for lv in levels if lv > level]
+            for higher in sorted(higher_orders):
+                for j in levels[higher]:
+                    logger.log(
+                        "job.cancelled",
+                        {"goal": j.goal, "reason": "upstream hop failed"},
+                        perturbation_id=j.perturbation_id,
+                        order=j.order,
+                    )
+                    completed.append(
+                        JobResult(
+                            job=j,
+                            trace=None,
+                            status="cancelled",
+                            error="upstream hop failed",
+                        )
+                    )
+            return completed
+    return completed
+
+
+# ── Top-level driver ────────────────────────────────────────────────────
+
+
+@dataclass
+class ExecutionResult:
+    """All `JobResult`s across every perturbation, plus the flat list of
+    surviving traces ready for the reconciler."""
+    job_results: list[JobResult] = field(default_factory=list)
+    traces: list[Trace] = field(default_factory=list)
+
+    def summary(self) -> dict:
+        n_ok = sum(1 for r in self.job_results if r.status == "ok")
+        n_failed = sum(1 for r in self.job_results if r.status == "failed")
+        n_cancelled = sum(1 for r in self.job_results if r.status == "cancelled")
+        return {
+            "n_jobs": len(self.job_results),
+            "n_ok": n_ok,
+            "n_failed": n_failed,
+            "n_cancelled": n_cancelled,
+            "n_traces": len(self.traces),
+        }
+
+
+def execute_plans(
+    plans: list[Plan],
+    root_question: str,
+    *,
+    llm: LLMClient,
+    primitives: PrimitiveSet,
+    budget_factory: Callable[[], Budget],
+    tier: str = "cheap",
+    logger: Logger | None = None,
+    max_workers: int | None = None,
+) -> ExecutionResult:
+    """Run every perturbation in parallel; within each, hops run
+    serially across orders + parallel within. Returns an
+    :class:`ExecutionResult` with all per-job outcomes and the flat
+    list of surviving traces (cancelled/failed jobs have no trace and
+    are not in `traces`)."""
+    log = logger or NullLogger()
+    n_jobs = sum(len(p.hops) for p in plans)
+    log.log(
+        "exec.start",
+        {"n_jobs": n_jobs, "n_perturbations": len(plans)},
+    )
+
+    def _one(plan: Plan) -> list[JobResult]:
+        return _run_perturbation(
+            plan,
+            root_question=root_question,
+            llm=llm,
+            primitives=primitives,
+            budget_factory=budget_factory,
+            tier=tier,
+            logger=log,
+        )
+
+    if len(plans) == 1:
+        all_results = [_one(plans[0])]
+    else:
+        workers = max_workers or len(plans)
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            all_results = list(ex.map(_one, plans))
+
+    flat: list[JobResult] = [r for sub in all_results for r in sub]
+    traces = [r.trace for r in flat if r.trace is not None]
+    n_failed = sum(1 for r in flat if r.status == "failed")
+    n_cancelled = sum(1 for r in flat if r.status == "cancelled")
+    log.log(
+        "exec.end",
+        {"n_traces": len(traces), "n_failed": n_failed, "n_cancelled": n_cancelled},
+    )
+    return ExecutionResult(job_results=flat, traces=traces)
+
+
+__all__ = [
+    "JobResult",
+    "ExecutionResult",
+    "execute_plans",
+]

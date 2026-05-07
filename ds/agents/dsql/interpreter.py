@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import re
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Union
 
 from .assignment import AssignmentChecker
@@ -80,28 +80,29 @@ class InterpreterConfig:
     max_lines_per_turn: int = 0
     # Per-depth statement cap, same key convention as max_calls_per_depth.
     max_lines_per_turn_per_depth: dict[int, int] = field(default_factory=dict)
-    # Depth budget. Depth 0 is the interpreter's synthetic root (no LLM
-    # turn). The LLM gets up to 3 layered roles at depths 1 → 3:
-    #   1 — d=0 Decomposer:   LLM entry; plan + dispatch hops, math
-    #                         via `python`. Spawns `sub` to the
-    #                         Executor.
-    #   2 — d=1 Executor:     drives primitives (web_search, fetch,
-    #                         sem_extract, ...). May `sub` once more
-    #                         (or use `for x in xs:` fan-out) when
-    #                         the task is genuinely multi-hop.
-    #   3 — d=2 Sub-Executor: leaf — same primitive surface as the
-    #                         Executor but cannot `sub`. Spawned by
-    #                         the Executor's sub / for-loop.
-    #                         `max_depth=3` blocks `sub` here.
+    # Depth budget. Depth 0 is the interpreter's synthetic root (no
+    # LLM turn). The LLM gets up to 3 layered roles at depths 1 → 3:
+    #   1 — d=0 Decomposer:    LLM entry; plan + dispatch hops, math
+    #                          via `python`. Spawns `sub` to the
+    #                          Executor.
+    #   2 — d=1 Executor:      JOINT-FIRST. Tries to answer the sub
+    #                          goal from a single index/ranking/table
+    #                          source in one pass. Falls back to
+    #                          `sub` / `for_loop` fan-out when the
+    #                          joint path fails — those children land
+    #                          at the Sub-Executor below.
+    #   3 — d=2 Sub-Executor:  leaf — drives primitives (web_search,
+    #                          fetch, sem_extract, ...) and returns.
+    #                          Cannot `sub`. `max_depth=3` blocks
+    #                          `sub` here.
     max_depth: int = 3
     # Per-scope cap on how many `sub` statements one scope may spawn.
     # Keys are INTERPRETER depths (the depth of the scope DOING the
     # spawning). Missing keys = unlimited (subject only to `max_depth`
-    # and `max_calls_per_depth`). Used to cap the Executor's fan-out:
-    #     max_child_subs_per_depth={2: 4}
-    # caps the d=1 Executor at 4 child subs per scope. `max_depth=3`
-    # already prevents the d=2 Sub-Executor from spawning at all, so
-    # the only depth where a runtime cap is meaningful is depth 1 or 2.
+    # and `max_calls_per_depth`). `max_depth=3` already prevents the
+    # d=2 Sub-Executor from spawning at all, so meaningful caps live
+    # at depths 1 (Decomposer) and 2 (Executor) — e.g. set
+    # `max_child_subs_per_depth={1: 6, 2: 6}` to cap each at 6 siblings.
     max_child_subs_per_depth: dict[int, int] = field(default_factory=dict)
     max_consecutive_repeat_failures: int = 2
     # Cap on consecutive UNPRODUCTIVE turns — turns where the codegen
@@ -413,6 +414,13 @@ class Scope:
     child_sub_count: int = 0
     last_failed_line: str = ""
     consecutive_repeat_failures: int = 0
+    # Repeat-error tracker: distinct from `last_failed_line`, which
+    # keys on the LINE repr. This keys on the ERROR MESSAGE itself —
+    # so when the LLM emits a different line that produces the SAME
+    # error twice (e.g. two different `fetch(...)` calls both returning
+    # 403), the next codegen prompt gets a high-visibility warning.
+    last_error: str = ""
+    consecutive_same_error: int = 0
     # Tracks consecutive turns where the LLM either failed to produce
     # parseable code (codegen raised) or emitted only comments. Reset to
     # 0 the moment the scope sees a productive turn. Capped by
@@ -730,11 +738,14 @@ class Interpreter:
                     )
                     scope.last_failed_line = ""
                     scope.consecutive_repeat_failures = 0
+                    scope.last_error = ""
+                    scope.consecutive_same_error = 0
                     continue
                 scope.history.record_failure(
                     line, outcome.reason, turn=scope.call_count
                 )
                 self._note_repeat_failure(scope, line)
+                self._note_error(scope, outcome.reason)
                 return None
 
             self.sink.emit(
@@ -761,10 +772,10 @@ class Interpreter:
             )
 
             if not result.success:
-                scope.history.record_failure(
-                    line, result.error or "unknown error", turn=scope.call_count
-                )
+                err_text = result.error or "unknown error"
+                scope.history.record_failure(line, err_text, turn=scope.call_count)
                 self._note_repeat_failure(scope, line)
+                self._note_error(scope, err_text)
                 return None
 
             binding = result.value
@@ -787,6 +798,7 @@ class Interpreter:
                     line, assignment_outcome.error, turn=scope.call_count
                 )
                 self._note_repeat_failure(scope, line)
+                self._note_error(scope, assignment_outcome.error)
                 return None
 
             assert binding is not None  # checker rejects None bindings
@@ -810,31 +822,25 @@ class Interpreter:
                     )
                 )
 
-            # Successful line — clear the repeat-failure tracker.
+            # Successful line — clear the repeat-failure and
+            # repeat-error trackers.
             scope.last_failed_line = ""
             scope.consecutive_repeat_failures = 0
+            scope.last_error = ""
+            scope.consecutive_same_error = 0
 
             # Record the variable-graph edge BEFORE history. Successful
             # bindings only — failed lines never produce edges. Sub
             # edges record their LOCAL line repr; the child's pipeline
-            # rides on the returned binding via `Entity.pipeline`.
+            # is INTENTIONALLY NOT surfaced to the parent — the only
+            # things crossing the sub boundary are the value, its
+            # provenance, and a one-line summary.
             scope.var_graph.record(
                 output=line.variable,
                 inputs=_input_vars(line),
                 line_repr=_format_line(line),
                 step=len(scope.history.entries) + 1,
             )
-
-            # If the binding came across a sub boundary it carries the
-            # child's pipeline; attach it to the value(s) so downstream
-            # consumers reading `entity.pipeline` see how the answer was
-            # assembled. Local primitive bindings leave it empty.
-            if result.child_pipeline:
-                if isinstance(binding, list):
-                    for item in binding:
-                        item.pipeline = list(result.child_pipeline)
-                else:
-                    binding.pipeline = list(result.child_pipeline)
 
             scope.history.record(line, result, turn=scope.call_count)
             self.sink.emit(
@@ -880,6 +886,23 @@ class Interpreter:
                 f"{scope.consecutive_unproductive} consecutive unproductive "
                 f"turns (cap={cap})"
             )
+
+    def _note_error(self, scope: Scope, error: str) -> None:
+        """Track consecutive identical error messages on this scope.
+
+        When the same exact error string fires twice or more in a row
+        — regardless of which line caused it — the next codegen prompt
+        will surface a high-visibility warning telling the LLM to stop
+        retrying minor variations and try a different approach
+        altogether. Reset to zero on any success."""
+        normalized = (error or "").strip()
+        if not normalized:
+            return
+        if normalized == scope.last_error:
+            scope.consecutive_same_error += 1
+        else:
+            scope.last_error = normalized
+            scope.consecutive_same_error = 1
 
     def _note_repeat_failure(self, scope: Scope, line: Line) -> None:
         """Track consecutive identical failed statements.
@@ -928,6 +951,7 @@ class Interpreter:
             (s.call_count, self.config.calls_for(s.depth)) for s in self.call_stack[:-1]
         ]
         root = self.call_stack[0].goal if self.call_stack else scope.goal
+        warning = self._format_repeated_error_warning(scope)
         return GenerationContext(
             goal=scope.goal,
             variables=scope.symbol_table.snapshot(),
@@ -948,6 +972,25 @@ class Interpreter:
             max_depth=self.config.max_depth,
             max_lines_per_turn=self.config.lines_for(scope.depth),
             static_pool=self.static_pool.snapshot(),
+            repeated_error_warning=warning,
+            local_wiki_mode=self.primitives.is_local_wiki(),
+        )
+
+    def _format_repeated_error_warning(self, scope: Scope) -> str | None:
+        """Build the high-visibility banner the codegen prompt shows when
+        the same error has fired twice or more in a row at this scope.
+        Returns None when there's no streak."""
+        if scope.consecutive_same_error < 2:
+            return None
+        return (
+            f"=== ⚠ REPEATED ERROR — TRY SOMETHING DIFFERENT ===\n"
+            f"This exact error has fired {scope.consecutive_same_error} "
+            f"turns in a row:\n"
+            f"  {scope.last_error}\n\n"
+            f"Don't retry the same approach with cosmetic tweaks. Pick a "
+            f"DIFFERENT primitive, a DIFFERENT source / URL, a DIFFERENT "
+            f"decomposition, or `return` (or bare `return` to forfeit) "
+            f"and let the parent re-plan."
         )
 
     def _emit_turn(self, scope: Scope, output: GenerationOutput) -> None:
@@ -1022,12 +1065,62 @@ class Interpreter:
         had_prior = scope.symbol_table.is_bound(line.item_name)
         prior = scope.symbol_table.lookup(line.item_name) if had_prior else None
 
+        # Per-loop iteration cache, keyed on the loop variable's
+        # `.value`. If two items have the same value (e.g. duplicates
+        # in the iterable, or the agent built `list(a, a)` accidentally),
+        # the second iteration short-circuits to the cached result
+        # without re-running the body. Successes and failures are both
+        # cached so a failure replays as a failure too.
+        iter_cache: dict[str, ExecutionResult] = {}
+
+        # Cross-iteration hint: the body's local pipeline from the
+        # MOST RECENT successful iteration, plus the item value that
+        # produced it. The next iteration with a `sub` body sees this
+        # appended to its goal so it can copy the retrieval pattern
+        # (concrete URLs / queries / extraction questions) instead of
+        # re-deriving from scratch. Only applies to `sub` bodies —
+        # primitive bodies don't have goals.
+        prev_pipeline: list[str] = []
+        prev_item_value: str = ""
+
         results: list[Entity] = []
         failures: list[str] = []
         try:
             for i, item_entity in enumerate(binding):
                 scope.symbol_table.bind(line.item_name, item_entity)
-                result = self._execute_line(line.body, scope)
+                cache_key = item_entity.value
+                cached = iter_cache.get(cache_key)
+                if cached is not None:
+                    result = cached
+                    cached_summary = (
+                        f"[cached] {result.content_summary or ''}".rstrip()
+                        + f"\n   (replayed iter for {line.item_name}={_preview(item_entity)})"
+                    )
+                    result = ExecutionResult(
+                        success=result.success,
+                        value=result.value,
+                        error=result.error,
+                        warning=result.warning,
+                        content_summary=cached_summary if result.success else result.content_summary,
+                    )
+                else:
+                    body_to_run = self._maybe_inject_iter_hint(
+                        line.body, prev_pipeline, prev_item_value
+                    )
+                    result = self._execute_line(body_to_run, scope)
+                    iter_cache[cache_key] = result
+                    if (
+                        result.success
+                        and isinstance(line.body, SubLine)
+                        and result.child_pipeline
+                    ):
+                        # Capture this iteration's body pipeline for
+                        # the NEXT iteration's hint. Failed iterations
+                        # leave the prior hint in place — better to
+                        # propagate the last KNOWN-GOOD pattern than
+                        # to forget it after a hiccup.
+                        prev_pipeline = list(result.child_pipeline)
+                        prev_item_value = item_entity.value
                 self.sink.emit(
                     LogEvent(
                         kind="for_iter",
@@ -1040,14 +1133,26 @@ class Interpreter:
                             "success": result.success,
                             "summary": result.content_summary or "",
                             "error": result.error or "",
+                            "cached": cached is not None,
                         },
                     )
                 )
                 if result.success and isinstance(result.value, Entity):
                     results.append(result.value)
                 elif result.success and isinstance(result.value, list):
+                    # A list-valued body result is flattened — but
+                    # that breaks positional alignment with the input.
+                    # Bodies that fan out lists are rare; if needed,
+                    # reconsider this branch.
                     results.extend(result.value)
                 else:
+                    # Push an UNKNOWN sentinel so the OUTPUT list stays
+                    # positionally aligned with the input list — the
+                    # Nth output corresponds to the Nth input even
+                    # when iteration N failed. Downstream code can use
+                    # `is_unknown(item.value)` to skip / inspect failed
+                    # slots.
+                    results.append(Entity(value="UNKNOWN", sources=[]))
                     failures.append(result.error or "unknown")
         finally:
             if had_prior and prior is not None:
@@ -1055,7 +1160,10 @@ class Interpreter:
             else:
                 scope.symbol_table._bindings.pop(line.item_name, None)
 
-        if not results:
+        # `results` is positionally aligned with `binding` (UNKNOWN
+        # sentinels fill failed slots), so it's never empty here. The
+        # all-failed case is detected via `failures` length.
+        if len(failures) == len(binding):
             return ExecutionResult(
                 success=False,
                 error=(
@@ -1063,11 +1171,42 @@ class Interpreter:
                     f"error: {failures[0] if failures else 'unknown'}"
                 ),
             )
+        successes = len(results) - len(failures)
         summary = (
             f"for {line.item_name} in {line.list_name}: "
-            f"{len(results)} succeeded, {len(failures)} failed"
+            f"{successes} succeeded, {len(failures)} failed"
         )
         return ExecutionResult(success=True, value=results, content_summary=summary)
+
+    @staticmethod
+    def _maybe_inject_iter_hint(
+        body: Line, prev_pipeline: list[str], prev_item_value: str
+    ) -> Line:
+        """If `body` is a `sub` and the previous iteration captured a
+        successful pipeline, return a copy of the SubLine whose `.goal`
+        has a short hint appended pointing at the prior iteration's
+        code. Otherwise return `body` unchanged.
+
+        The hint is concrete (the actual pipeline lines, with values
+        substituted for the prior item) — cheap models do better with
+        "last time we ran <code>" than with abstract advice."""
+        if not prev_pipeline or not isinstance(body, SubLine):
+            return body
+        hint_lines = "\n".join(f"  {ln}" for ln in prev_pipeline)
+        prev_label = _preview(Entity(value=prev_item_value)) if prev_item_value else ""
+        header = (
+            f"=== HINT FROM A PRIOR ITERATION (item={prev_label!r}) ==="
+            if prev_label
+            else "=== HINT FROM A PRIOR ITERATION ==="
+        )
+        suffix = (
+            f"\n\n{header}\n"
+            "A previous iteration of this loop succeeded with this code:\n"
+            f"{hint_lines}\n"
+            "Reuse the same retrieval pattern (queries, sources, "
+            "extraction question) for the current item if it fits."
+        )
+        return replace(body, goal=body.goal + suffix)
 
     def _execute_alias(self, line: AliasLine, scope: Scope) -> ExecutionResult:
         binding = scope.symbol_table.lookup(line.source_name)
@@ -1120,24 +1259,21 @@ class Interpreter:
             )
         scope.child_sub_count += 1
         instruction = self._substitute_with_static(line.goal, scope)
-        # Child scopes INHERIT a copy of the parent's symbol table at
-        # spawn time, so they can reference any parent binding by name.
-        # The copy is one-way: bindings the child makes during its run
-        # do NOT flow back to the parent — the only value that crosses
-        # the boundary is the one named by the child's `return <var>`.
-        # Inherited entries land in `child.symbol_table` directly, so
-        # they appear in the prompt's VARIABLES section and the
-        # variable graph treats them like any other ref (lookups
-        # succeed; the producer edge lives in the parent's graph, so
-        # the child's `pipeline_for` will stop at the inherited node
-        # the same way it stops at static-pool reads).
+        # Child scopes start with an EMPTY symbol table — they cannot
+        # see or reference any of the parent's bindings by name. The
+        # ONLY way a parent value enters the child is via `${var}`
+        # substitution INTO THE CHILD'S GOAL: the substitution is done
+        # against the parent's symbol table (`_substitute_with_static`
+        # above) before the child is spawned, so the child sees the
+        # value inlined as text in its own goal but has no handle on
+        # the parent's variable.
         #
-        # The child also sees a line-headers-only snapshot of the
+        # The child still sees a line-headers-only snapshot of the
         # parent's history (no values, no fetched content, no child
         # histories) — enough to know what the parent has tried.
         child = Scope(
             goal=instruction,
-            symbol_table=scope.symbol_table.copy(),
+            symbol_table=SymbolTable(),
             history=ExecutionHistory(),
             depth=scope.depth + 1,
             name=f"{scope.name}/{line.variable}",
@@ -1185,23 +1321,15 @@ class Interpreter:
             summary = f"→ {count}{preview}"
         else:
             summary = f'→ "{_preview(result_value)}"'
-        if child_trace.pipeline:
-            self.sink.emit(
-                LogEvent(
-                    kind="pipeline_summary",
-                    depth=scope.depth,
-                    data={
-                        "var": line.variable,
-                        "pipeline": list(child_trace.pipeline),
-                    },
-                )
-            )
-        # The parent gets ONLY the child's pipeline (the lines that
-        # produced the returned value) — never the child's full
-        # execution history. The pipeline rides through `child_pipeline`
-        # on `ExecutionResult` and lands on `Entity.pipeline` so the
-        # parent's downstream consumers (return-judge, log) can still
-        # see how the answer was assembled.
+        # Boundary: only the value + its provenance + a one-line
+        # summary cross to the PARENT. The child's pipeline still
+        # rides on `child_pipeline` for INTERNAL use by the runtime
+        # (specifically: the for-loop iteration mechanism reads it
+        # to surface a "prior iteration succeeded with this code"
+        # hint into the next iteration's goal). It is NOT applied to
+        # `Entity.pipeline` and is NOT visible to the parent's
+        # codegen prompt or return-judge — the only consumer is the
+        # for-loop wiring inside `_execute_for`.
         return ExecutionResult(
             success=True,
             value=result_value,
@@ -1271,15 +1399,16 @@ class Interpreter:
             return self._execute_python_or_bash(line, scope, is_bash=False)
         if line.function_name == "bash":
             return self._execute_python_or_bash(line, scope, is_bash=True)
-        if line.function_name == "fetch":
-            # `fetch` always goes through the multi-source path — the
-            # surface requires ≥ 2 URLs so a downstream `sem_extract`
-            # can cross-check across sources. `_maybe_execute_multi_fetch`
-            # returns an error result for scalar / single-item inputs;
-            # it never returns None in practice for the arg shapes the
-            # parser emits, but if it does we fall through to the
-            # single-URL `_fetch` (which is also the per-iteration
-            # backend used by the multi path).
+        if line.function_name in ("fetch", "wiki_fetch"):
+            # `fetch` and `wiki_fetch` both flow through the multi-source
+            # path — the surface lets one call fan over a list-typed
+            # binding (web URLs / wiki article items) so a downstream
+            # `sem_extract` can cross-check across sources in a single
+            # LLM call. The multi handler dispatches per-item via
+            # `line.function_name`, so the same loop drives both
+            # primitives. If it returns None (unusual arg shapes the
+            # parser doesn't emit today) we fall through to the
+            # single-source backend.
             multi = self._maybe_execute_multi_fetch(line, scope)
             if multi is not None:
                 return multi
@@ -1298,7 +1427,7 @@ class Interpreter:
                 resolved = self._resolve_args(line.args, scope.symbol_table)
         except (KeyError, IndexError, TypeError) as e:
             return ExecutionResult(success=False, error=f"arg resolution: {e}")
-        if line.function_name == "fetch":
+        if line.function_name in ("fetch", "wiki_fetch"):
             cached = self._lookup_fetch_cache(resolved)
             if cached is not None:
                 return cached
@@ -1310,16 +1439,53 @@ class Interpreter:
             result = self.primitives.execute(line.function_name, resolved)
         except PrimitiveError as e:
             result = ExecutionResult(success=False, error=str(e))
-        if line.function_name == "fetch" and result.success:
+        if line.function_name in ("fetch", "wiki_fetch") and result.success:
             self._store_fetch_cache(resolved, result)
-        if (
-            line.function_name == "sem_extract"
-            and not result.success
-            and result.error
-            and "UNKNOWN" in result.error
-        ):
-            self._record_extraction_failure(resolved)
+        if line.function_name == "sem_extract":
+            self._emit_sem_extract_verdict(scope, resolved, result)
+            if not result.success and result.error and "UNKNOWN" in result.error:
+                self._record_extraction_failure(resolved)
         return result
+
+    def _emit_sem_extract_verdict(
+        self,
+        scope: Scope,
+        resolved: list[Entity],
+        result: ExecutionResult,
+    ) -> None:
+        """Emit the verbatim-check verdict for a sem_extract call.
+
+        sem_extract requires every answer to come with a verbatim
+        excerpt from the source text; that check lives inside the
+        primitive (`_find_matching_source`). This event surfaces the
+        verdict in the trace so the user can see when an excerpt
+        passed (the answer is grounded) vs. failed (the model
+        fabricated or paraphrased)."""
+        question = resolved[0].value if resolved else ""
+        if result.success:
+            value = result.value
+            if isinstance(value, list):
+                excerpts = [e.sources[0].passage if e.sources else "" for e in value]
+            elif value is not None and value.sources:
+                excerpts = [value.sources[0].passage]
+            else:
+                excerpts = []
+            data = {
+                "passed": True,
+                "reason": "verbatim excerpt(s) verified against source text",
+                "question": question,
+                "excerpts": excerpts,
+            }
+        else:
+            data = {
+                "passed": False,
+                "reason": (result.error or "").strip(),
+                "question": question,
+                "excerpts": [],
+            }
+        self.sink.emit(
+            LogEvent(kind="sem_extract_verdict", depth=scope.depth, data=data)
+        )
 
     _MULTI_FETCH_MAX = 5
     _MULTI_FETCH_MIN = 1
@@ -1327,19 +1493,22 @@ class Interpreter:
     def _maybe_execute_multi_fetch(
         self, line: PrimitiveLine, scope: Scope
     ) -> ExecutionResult | None:
-        """Fan `fetch(list_var, ...)` over each item in the list.
+        """Fan `fetch(list_var, ...)` (or `wiki_fetch(list_var, ...)`)
+        over each item in the list.
 
-        `fetch` requires AT LEAST 2 URLs — single-source fetches were
-        too brittle (one weak page → wrong answer with no corroboration),
-        so the surface forces multi-source from the start.
+        Both primitives share this loop — the only per-item difference
+        is which single-source backend the PrimitiveSet dispatches to
+        (`_fetch` for http(s) URLs, `_wiki_fetch` for `wiki://...`).
 
-        Surface form: `fetch(my_urls, ...)` — `my_urls` must be a
-        list-typed binding (≥ 2 items). Inline `[a, b]` arrays were
-        removed; build the list with `xs = list(a, b)` first if you
-        need to splice individual refs.
+        Surface form: `fetch(my_urls, ...)` / `wiki_fetch(my_results,
+        ...)` — first arg must be a list-typed binding, an indexed
+        list ref, or an inline `list(a, b, ...)`. Inline `[a, b]`
+        arrays were removed; build the list with `xs = list(a, b)`
+        first if you need to splice individual refs.
 
-        Scalar / single-item inputs are rejected with a redirect error
-        instead of falling through to a single-URL path.
+        Scalar bindings get wrapped in a one-item list so the loop
+        runs uniformly — single-source fetches still work, just
+        without cross-source corroboration.
 
         Partial failures are TOLERATED: a per-source error is recorded
         in the content_summary and the source is omitted from the
@@ -1348,9 +1517,11 @@ class Interpreter:
         fails does the call hard-fail — at that point the LLM has no
         usable content and needs to pivot.
         """
+        primitive = line.function_name
         if not line.args:
             return ExecutionResult(
-                success=False, error="fetch: missing required URL list argument"
+                success=False,
+                error=f"{primitive}: missing required URL list argument",
             )
         first = line.args[0]
         items: list[Entity]
@@ -1363,7 +1534,7 @@ class Interpreter:
                 return ExecutionResult(
                     success=False,
                     error=(
-                        f"fetch: {first.value!r} is not bound — pass a "
+                        f"{primitive}: {first.value!r} is not bound — pass a "
                         f"scalar URL binding, a list-valued binding, or "
                         f"an inline `list(a, b, ...)`."
                     ),
@@ -1400,8 +1571,8 @@ class Interpreter:
             return ExecutionResult(
                 success=False,
                 error=(
-                    f"fetch: first arg must be a bound URL ref (scalar or "
-                    f"list), an indexed list ref (`urls[0]`), or an inline "
+                    f"{primitive}: first arg must be a bound URL ref (scalar "
+                    f"or list), an indexed list ref (`urls[0]`), or an inline "
                     f"`list(a, b, ...)`. Got {first.kind!r}."
                 ),
             )
@@ -1409,17 +1580,17 @@ class Interpreter:
             return ExecutionResult(
                 success=False,
                 error=(
-                    f"fetch: {source_label} resolved to an empty URL list. "
-                    f"At least {self._MULTI_FETCH_MIN} URL is required."
+                    f"{primitive}: {source_label} resolved to an empty URL "
+                    f"list. At least {self._MULTI_FETCH_MIN} URL is required."
                 ),
             )
         if len(items) > self._MULTI_FETCH_MAX:
             return ExecutionResult(
                 success=False,
                 error=(
-                    f"fetch: {source_label} has {len(items)} items — at most "
-                    f"{self._MULTI_FETCH_MAX} are allowed (more sources make "
-                    f"batched sem_extract unreliable). Trim the list to "
+                    f"{primitive}: {source_label} has {len(items)} items — at "
+                    f"most {self._MULTI_FETCH_MAX} are allowed (more sources "
+                    f"make batched sem_extract unreliable). Trim the list to "
                     f"the top {self._MULTI_FETCH_MAX} URLs."
                 ),
             )
@@ -1435,6 +1606,10 @@ class Interpreter:
         total_chars = 0
         success_count = 0
         failures: list[str] = []
+        # `fetch` and `wiki_fetch` share this fan-out loop — the only
+        # per-item difference is which single-source backend the
+        # PrimitiveSet dispatches to.
+        per_item_function = line.function_name
         for i, item_entity in enumerate(items, start=1):
             per_item_args = [item_entity, *extras]
             cached = self._lookup_fetch_cache(per_item_args)
@@ -1442,7 +1617,7 @@ class Interpreter:
                 result = cached
             else:
                 try:
-                    result = self.primitives.execute("fetch", per_item_args)
+                    result = self.primitives.execute(per_item_function, per_item_args)
                 except PrimitiveError as e:
                     msg = f"source {i}/{len(items)}: {e}"
                     failures.append(msg)
@@ -1532,9 +1707,12 @@ class Interpreter:
     def _fetch_cache_key(self, resolved: list[Entity]) -> tuple[str, int] | None:
         if not resolved:
             return None
-        from .primitives import _extract_first_url
+        from .primitives import _extract_first_url, _extract_first_wiki_url
 
-        url = _extract_first_url(resolved[0].value.strip())
+        text = resolved[0].value.strip()
+        # http(s) first (the dominant case); fall back to `wiki://...`
+        # so `wiki_fetch` shares the cache namespace transparently.
+        url = _extract_first_url(text) or _extract_first_wiki_url(text)
         if not url:
             return None
         max_chars = 0
@@ -1698,16 +1876,30 @@ class Interpreter:
     def _substitute_with_static(self, template: str, scope: Scope) -> str:
         def repl(match: re.Match[str]) -> str:
             name = match.group(1)
+            idx_str = match.group(2)
             binding = scope.symbol_table.lookup(name)
             if binding is None:
                 binding = self.static_pool.lookup(name)
             if binding is None:
                 return match.group(0)
+            if idx_str is not None:
+                # `${name[i]}` — must resolve against a list-typed
+                # binding. Out-of-range or scalar bindings fall back
+                # to the literal `${name[i]}` so the agent gets a
+                # clear "not substituted" signal in the rendered text.
+                if not isinstance(binding, list):
+                    return match.group(0)
+                idx = int(idx_str)
+                if idx < 0 or idx >= len(binding):
+                    return match.group(0)
+                return binding[idx].value
             if isinstance(binding, list):
                 return ", ".join(e.value for e in binding)
             return binding.value
 
-        return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", repl, template)
+        return re.sub(
+            r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:\[(\d+)\])?\}", repl, template
+        )
 
     def _extract_template_refs(
         self, code: str, st: SymbolTable, is_bash: bool
@@ -1895,14 +2087,24 @@ class Interpreter:
     def _resolve_sem_extract_args(
         self, args: list[Arg], st: SymbolTable
     ) -> list[Entity]:
-        """Resolve sem_extract args, with one extra rule for the text arg:
-        if it is a `ref` to a list-typed binding, flatten the list into a
-        single concatenated Entity (values joined with `--- ITEM N ---`
-        dividers; sources merged). All other shapes fall through to the
-        generic `_resolve_args` so behavior for scalar text is unchanged."""
+        """Resolve sem_extract args, with two extra rules for the text arg:
+        - if it is a `ref` to a list-typed binding, flatten the list into a
+          single concatenated Entity (values joined with `--- ITEM N ---`
+          dividers; sources merged).
+        - if it is an inline `list(a, b, ...)` call, resolve each nested
+          element to a scalar Entity and concatenate the same way.
+        All other shapes fall through to the generic `_resolve_args` so
+        behavior for scalar text is unchanged."""
         if len(args) != 2:
             return self._resolve_args(args, st)
         text_arg = args[1]
+        if text_arg.kind == "list_call":
+            items = [
+                self._resolve_scalar_arg(elem, st)
+                for elem in (text_arg.nested_args or [])
+            ]
+            question_entity = st.resolve_arg(args[0])
+            return [question_entity, _concatenate_list_entities(items)]
         if text_arg.kind != "ref":
             return self._resolve_args(args, st)
         binding = st.lookup(text_arg.value)
@@ -1921,21 +2123,24 @@ class Interpreter:
         pipeline: list[str],
     ) -> tuple[bool, str, str, str]:
         """Run sem_judge against the scope's goal to verify the returned
-        value is supported by the code pipeline that produced it.
+        value is supported by the code that ran in this scope.
 
-        Evidence is the flat DSQL pipeline associated with the returned
-        variable — the procedural trace of which queries were searched,
+        Evidence is the flat sequence of EVERY successful DSQL line
+        the scope ran (not just those that fed the returned variable):
+        the full procedural trace — which queries were searched,
         which sources fetched, which questions were asked of
-        `sem_extract`. Source passages are deliberately NOT included:
-        the pipeline alone tells the judge whether the operations were
-        targeted at the GOAL. When the pipeline is empty there is no
-        evidence to judge against — the judge is skipped and the return
-        is allowed through.
+        `sem_extract`, which subroutines were dispatched. Source
+        passages and per-line outputs are deliberately NOT included;
+        the code alone tells the judge whether the scope's work was
+        targeted at the GOAL. The `pipeline` arg is accepted for
+        caller-site stability but ignored — the judge wants the WHOLE
+        scope's code, not just the lines tied to the returned var.
 
         Returns `(passed, reason, claim, evidence)`.
         """
+        del pipeline  # superseded by scope.history-derived view below
         if isinstance(binding, list):
-            value_text = ", ".join(e.value for e in binding)
+            value_text = "[" + ", ".join(e.value for e in binding) + "]"
         else:
             value_text = binding.value
         del var  # used only for the event payload at the call site
@@ -1951,9 +2156,22 @@ class Interpreter:
         cache_key = (scope.goal, value_text)
         if cache_key in self._verified_answers:
             return True, "previously verified", claim, ""
-        if not pipeline:
+        history = getattr(scope, "history", None)
+        successful_code: list[str] = []
+        if history is not None:
+            for entry in getattr(history, "entries", []):
+                if entry.success:
+                    successful_code.append(entry.line_repr)
+        if not successful_code:
             return True, "no evidence available — judge skipped", claim, ""
-        evidence = "=== CODE PIPELINE ===\n" + "\n".join(pipeline)
+        evidence_blocks: list[str] = [
+            "=== SCOPE CODE (every successful line) ===\n"
+            + "\n".join(successful_code)
+        ]
+        vars_block = self._vars_block_for_pipeline(successful_code, scope)
+        if vars_block:
+            evidence_blocks.append(vars_block)
+        evidence = "\n\n".join(evidence_blocks)
         try:
             verdict_text = self.primitives.llm.return_judge(
                 scope.goal, value_text, evidence, caller="return_judge"
@@ -1969,6 +2187,31 @@ class Interpreter:
         # the same goal short-circuit at the top of this method.
         self._verified_answers.add(cache_key)
         return True, verdict_text or "supported", claim, evidence
+
+    @staticmethod
+    def _vars_block_for_pipeline(
+        pipeline: list[str], scope: Scope
+    ) -> str:
+        """Build a `=== VARIABLES ===` evidence block for the
+        return-judge: the values of every variable that appears
+        anywhere in `pipeline`. Sources are deliberately omitted —
+        the judge gets the same value-only view the scope's codegen
+        prompt sees, just filtered to the pipeline's variables."""
+        st = getattr(scope, "symbol_table", None)
+        snapshot = st.snapshot() if st is not None else {}
+        if not snapshot:
+            return ""
+        text = "\n".join(pipeline)
+        lines: list[str] = []
+        for key, value in snapshot.items():
+            # `key` is either `name` or `name[i]` (list expansion).
+            base = key.split("[", 1)[0]
+            if re.search(rf"\b{re.escape(base)}\b", text):
+                clipped = value if len(value) <= 200 else value[:199] + "…"
+                lines.append(f"- {key} = {clipped}")
+        if not lines:
+            return ""
+        return "=== VARIABLES ===\n" + "\n".join(lines)
 
     def _execute_assert(self, line: AssertLine, scope: Scope) -> _AssertOutcome:
         """Evaluate a standalone `assert(<predicate>)` line. Never
@@ -2052,12 +2295,14 @@ class Interpreter:
                 )
             )
             if not verdict_passed:
+                rejection_text = f"return rejected by judge: {verdict_reason}"
                 scope.history.record_failure(
                     line,
-                    f"return rejected by judge: {verdict_reason}",
+                    rejection_text,
                     turn=scope.call_count,
                 )
                 self._note_repeat_failure(scope, line)
+                self._note_error(scope, rejection_text)
                 return None
         return ExecutionTrace(
             answer=answer,
@@ -2174,7 +2419,11 @@ def _format_line(line: Line) -> str:
     return repr(line)
 
 
-_TEMPLATE_RE = re.compile(r"\$\{(\w+)\}")
+# Matches `${name}` and `${name[<int>]}`. The optional integer index
+# is non-capturing here — `_input_vars` only cares about the variable
+# NAME for graph-edge purposes (whether the substitution is indexed
+# or not, the bound name is the same input).
+_TEMPLATE_RE = re.compile(r"\$\{(\w+)(?:\[\d+\])?\}")
 _TEMPLATE_PLACEHOLDER_PREFIX = "_DSQLTPL_"
 
 
@@ -2348,7 +2597,7 @@ def _python_string_regions(
             except IndexError:
                 continue
             regions.append((start, end, quote))
-    except (_tk.TokenizeError, IndentationError, SyntaxError):
+    except (_tk.TokenError, IndentationError, SyntaxError):
         return None
     return regions
 

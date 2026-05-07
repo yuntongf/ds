@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -22,6 +23,8 @@ class PrimitiveError(Exception):
 DETERMINISTIC: set[str] = {
     "web_search",
     "fetch",
+    "wiki_search",
+    "wiki_fetch",
     "download",
     "python",
     "bash",
@@ -89,6 +92,14 @@ class FirecrawlSearchProvider(SearchProvider):
                 # neither sees the URL/snippet nor gets a clue from a
                 # downstream fetch failure.
                 continue
+            if _is_pdf_url(url):
+                # PDFs are filtered out at the search boundary too —
+                # the executor doesn't have a clean path through them
+                # (`fetch` rejects PDFs by design; `download` + `python`
+                # works but is a slow / brittle detour). Hiding PDF
+                # URLs entirely means the agent never wastes a turn
+                # picking one and never has to be told to skip it.
+                continue
             title = getattr(item, "title", "") or ""
             snippet = (
                 getattr(item, "description", None)
@@ -129,7 +140,8 @@ class MockSearchProvider(SearchProvider):
 # request more explicitly via `fetch(url, 80000)` when a long page is
 # clearly needed. Reducing this is the single biggest knob for cutting
 # `sem_extract` token cost on fetch-heavy traces.
-_FETCH_FULL_CAP = 20_000
+_FETCH_FULL_CAP = 40_000
+
 
 class Fetcher(ABC):
     @abstractmethod
@@ -239,9 +251,7 @@ class HttpDownloader(Downloader):
         self, url: str, max_bytes: int = _DOWNLOAD_MAX_BYTES
     ) -> tuple[bytes, str]:
         if not url.startswith(("http://", "https://")):
-            raise PrimitiveError(
-                f"download: URL must be http(s), got {url!r}"
-            )
+            raise PrimitiveError(f"download: URL must be http(s), got {url!r}")
         from urllib.error import HTTPError, URLError
         from urllib.request import Request, urlopen
 
@@ -496,9 +506,7 @@ class SubprocessKernel(PythonKernel):
                 f"python kernel produced malformed response: {e}"
             ) from e
         if not resp.get("ok"):
-            raise PrimitiveError(
-                f"python failed: {resp.get('stderr', '').strip()}"
-            )
+            raise PrimitiveError(f"python failed: {resp.get('stderr', '').strip()}")
         return resp.get("stdout", ""), resp.get("stderr", "")
 
     def close(self) -> None:
@@ -621,6 +629,17 @@ class PrimitiveSet:
     def is_semantic(self, name: str) -> bool:
         return name in SEMANTIC
 
+    def is_local_wiki(self) -> bool:
+        """True when the search backend is the local Wikipedia FTS5
+        corpus. Surfaced to the codegen prompt so the LLM is offered
+        `wiki_search` / `wiki_fetch` instead of `web_search` / `fetch`
+        — the live-web primitives can't reach the local index, and the
+        local primitives can't reach the live web, so showing both at
+        once just invites mode confusion."""
+        from .local_wiki import LocalWikipediaSearch
+
+        return isinstance(self.search, LocalWikipediaSearch)
+
     def execute(self, name: str, args: list[Entity]) -> ExecutionResult:
         handler = getattr(self, f"_{name}", None)
         if handler is None:
@@ -629,7 +648,7 @@ class PrimitiveSet:
 
     def _web_search(self, args: list[Entity]) -> ExecutionResult:
         query = _arg_string(args, 0, "web_search")
-        k = _optional_int(args, 1, default=10, name="web_search.k")
+        k = _optional_int(args, 1, default=5, name="web_search.k")
         if k <= 0:
             raise PrimitiveError(f"web_search: k must be positive, got {k}")
         if len(args) > 2:
@@ -646,7 +665,7 @@ class PrimitiveSet:
             if not url:
                 continue
             snippet = (r.get("snippet") or "").strip()
-            item = f"URL: {url}\nQUERY: {query}\nSNIPPET: {snippet}"
+            item = f'SOURCE URL: {url}  SEARCH QUERY: "{query}"   SEARCH RESULT SNIPPET (extracted from the source by a trusted search engine): "{snippet}"\n'
             item_strings.append(item)
             per_item_sources.append([Source.from_url(url, snippet, query_used=query)])
             summary_lines.append(f"[{i}] {url}\n    {_truncate(snippet, 220)}")
@@ -694,9 +713,7 @@ class PrimitiveSet:
         try:
             content = self.fetcher.fetch(url, max_chars=max_chars)
         except PrimitiveError as e:
-            return ExecutionResult(
-                success=False, error=f"fetch failed for {url}: {e}"
-            )
+            return ExecutionResult(success=False, error=f"fetch failed for {url}: {e}")
         if not content.strip():
             return ExecutionResult(
                 success=False,
@@ -708,7 +725,7 @@ class PrimitiveSet:
         # Preserve the input verbatim so any URL / QUERY / SNIPPET headers
         # piped from web_search flow through unchanged, then append the
         # fetched body. A bare-URL input simply yields URL + body.
-        prelude = raw if raw.startswith("URL:") else f"URL: {url}"
+        prelude = raw if raw.startswith("SOURCE URL:") else f"URL: {url}"
         combined = f"{prelude}\nFETCHED CONTENT:\n{content}"
         source = Source.from_url(url, content[:4000], query_used="fetch")
         value = bind_scalar(combined, sources=[source])
@@ -719,11 +736,130 @@ class PrimitiveSet:
         summary = f"{header}\n{preview}"
         return ExecutionResult(success=True, value=value, content_summary=summary)
 
-    def _download(self, args: list[Entity]) -> ExecutionResult:
+    def _wiki_search(self, args: list[Entity]) -> ExecutionResult:
+        """`wiki_search(query, k=5)` over the local Wikipedia FTS5 index.
+
+        The result item format diverges from `web_search` in one key way:
+        the article TITLE is surfaced first, BEFORE the URL. Titles are
+        the natural identifier for `wiki_fetch`, and the LLM reasons
+        about which page to read next more reliably from the title than
+        from a synthetic `wiki://...` slug. The URL is still emitted so
+        downstream `wiki_fetch(results)` (multi-source fan) keeps the
+        same shape as the `fetch(urls)` flow."""
+        query = _arg_string(args, 0, "wiki_search")
+        k = _optional_int(args, 1, default=5, name="wiki_search.k")
+        if k <= 0:
+            raise PrimitiveError(f"wiki_search: k must be positive, got {k}")
+        if len(args) > 2:
+            raise PrimitiveError(
+                "wiki_search: only `wiki_search(query)` or "
+                "`wiki_search(query, k)` are supported."
+            )
+        results = self.search.search(query, k=k)
+        item_strings: list[str] = []
+        per_item_sources: list[list[Source]] = []
+        summary_lines: list[str] = []
+        for i, r in enumerate(results):
+            title = (r.get("title") or "").strip()
+            url = (r.get("url") or "").strip()
+            snippet = (r.get("snippet") or "").strip()
+            if not title or not url:
+                continue
+            item = (
+                f"TITLE: {title}\n"
+                f"URL: {url}\n"
+                f'SEARCH QUERY: "{query}"\n'
+                f'SNIPPET: "{snippet}"\n'
+            )
+            item_strings.append(item)
+            per_item_sources.append([Source.from_url(url, snippet, query_used=query)])
+            summary_lines.append(f"[{i}] {title} — {_truncate(snippet, 180)}")
+        if not item_strings:
+            return ExecutionResult(
+                success=False,
+                error=(
+                    f"wiki_search: 0 results for {query!r} — try a different "
+                    f"phrasing (use proper-noun anchors over generic terms; "
+                    f"BM25 over a Wikipedia snapshot rewards specificity)."
+                ),
+            )
+        raw = json.dumps(item_strings, ensure_ascii=False)
+        value = _bind_list_or_error(raw, per_item_sources=per_item_sources)
+        summary = f"{len(item_strings)} articles:\n" + "\n".join(summary_lines)
+        return ExecutionResult(success=True, value=value, content_summary=summary)
+
+    def _wiki_fetch(self, args: list[Entity]) -> ExecutionResult:
+        """Single-article fetch backend for the local Wikipedia index.
+
+        The interpreter's multi-fetch path fans this over a list-typed
+        binding (a `wiki_search` result list) just like it does for
+        `fetch`, so the LLM-facing shape is unchanged: pass the
+        list-typed result and get back a concatenated body with
+        `--- SOURCE N ---` dividers ready for `sem_extract`.
+
+        Per-item input shapes accepted:
+          - a `wiki_search` result block (`TITLE: ... URL: wiki://... ...`)
+          - a bare `wiki://<title>` URL
+          - a bare article title (e.g. `"Iceland"`) — encoded into a
+            `wiki://...` URL on the fly so `LocalWikipediaFetcher` can
+            resolve it. Skipping the URL prefix is convenient when the
+            agent already has a title in hand from earlier reasoning.
+        """
         if len(args) < 1 or len(args) > 2:
             raise PrimitiveError(
-                "download requires (url) or (url, suggested_name)"
+                "wiki_fetch requires (title_or_item) or (title_or_item, max_chars)"
             )
+        raw = args[0].value.strip()
+        max_chars = _optional_int(
+            args, 1, default=_FETCH_FULL_CAP, name="wiki_fetch.max_chars"
+        )
+        if max_chars <= 0:
+            raise PrimitiveError(
+                f"wiki_fetch: max_chars must be positive, got {max_chars}"
+            )
+        url = _extract_first_wiki_url(raw)
+        if url is None:
+            # Bare-title path. Reject http(s) up front: under local-wiki
+            # mode the fetcher refuses live URLs anyway, but failing here
+            # gives the LLM a clearer "use a title or a wiki:// URL"
+            # message than a `LocalWikipediaFetcher` rejection downstream.
+            if _extract_first_url(raw) is not None:
+                raise PrimitiveError(
+                    f"wiki_fetch: http(s) URLs are not allowed in "
+                    f"local-wiki mode. Pass an article title or a "
+                    f"`wiki://<title>` URL (got input starting "
+                    f"with: {raw[:80]!r})."
+                )
+            from .local_wiki import _make_wiki_url
+
+            title = raw
+            url = _make_wiki_url(title)
+        try:
+            content = self.fetcher.fetch(url, max_chars=max_chars)
+        except PrimitiveError as e:
+            return ExecutionResult(
+                success=False, error=f"wiki_fetch failed for {url}: {e}"
+            )
+        if not content.strip():
+            return ExecutionResult(
+                success=False,
+                error=(
+                    f"wiki_fetch: empty body from {url} — pick a different "
+                    f"article from the search results."
+                ),
+            )
+        prelude = raw if raw.startswith("TITLE:") else f"URL: {url}"
+        combined = f"{prelude}\nFETCHED CONTENT:\n{content}"
+        source = Source.from_url(url, content[:4000], query_used="wiki_fetch")
+        value = bind_scalar(combined, sources=[source])
+        preview = _truncate(content, 500)
+        header = f"wiki_fetch {len(content):,} chars from {url}"
+        summary = f"{header}\n{preview}"
+        return ExecutionResult(success=True, value=value, content_summary=summary)
+
+    def _download(self, args: list[Entity]) -> ExecutionResult:
+        if len(args) < 1 or len(args) > 2:
+            raise PrimitiveError("download requires (url) or (url, suggested_name)")
         raw = args[0].value.strip()
         suggested_name = args[1].value.strip() if len(args) > 1 else ""
         url = _extract_first_url(raw)
@@ -764,7 +900,7 @@ class PrimitiveSet:
             f"content type: {ctype}\n"
             f"(use this variable directly as the file path in `python`, e.g. "
             f"`python(\"import pdfplumber; doc = pdfplumber.open('${{var}}'); "
-            f"print(doc.pages[0].extract_text())\")`)"
+            f'print(doc.pages[0].extract_text())")`)'
         )
         return ExecutionResult(success=True, value=value, content_summary=summary)
 
@@ -782,18 +918,10 @@ class PrimitiveSet:
         size_str = _format_size(size)
         with open(path, "rb") as fh:
             head = fh.read(4096)
-        ext = (
-            os.path.splitext(path)[1].lower()
-            or _infer_extension("", "", head)
-        )
+        ext = os.path.splitext(path)[1].lower() or _infer_extension("", "", head)
         kind = ext.lstrip(".") or "unknown"
         body = _inspect_body(path, kind, size, head)
-        summary = (
-            f"path: {path}\n"
-            f"type: {kind}\n"
-            f"size: {size_str}\n"
-            f"{body}"
-        )
+        summary = f"path: {path}\ntype: {kind}\nsize: {size_str}\n{body}"
         sources = list(args[0].sources)
         value = bind_scalar(summary, sources=sources)
         return ExecutionResult(success=True, value=value, content_summary=summary)
@@ -806,8 +934,7 @@ class PrimitiveSet:
         parses once with `json.loads`)."""
         if not 1 <= len(args) <= 3:
             raise PrimitiveError(
-                "read_table requires (path) or (path, sheet) or "
-                "(path, sheet, range)"
+                "read_table requires (path) or (path, sheet) or (path, sheet, range)"
             )
         path = args[0].value.strip()
         if not os.path.exists(path):
@@ -820,9 +947,7 @@ class PrimitiveSet:
         except PrimitiveError:
             raise
         except Exception as e:  # noqa: BLE001
-            raise PrimitiveError(
-                f"read_table failed on {path!r}: {e}"
-            ) from e
+            raise PrimitiveError(f"read_table failed on {path!r}: {e}") from e
         if not rows:
             return ExecutionResult(
                 success=False,
@@ -875,11 +1000,15 @@ class PrimitiveSet:
         # text, the whole `text` is the only segment.
         segments = _split_source_segments(text, text_entity.sources)
         item_entities: list[Entity] = []
+        kept_answers: list[str] = []
+        kept_excerpts: list[str] = []
         for answer, excerpt in pairs:
-            if is_unknown(answer):
-                # The model was asked for a list and returned UNKNOWN
-                # for one item — drop it; the rest of the list still
-                # ships if non-empty.
+            if is_unknown(answer) or not answer.strip():
+                # UNKNOWN (or empty) answers short-circuit IMMEDIATELY
+                # — no verbatim check, no extract_judge call. Running
+                # the semantic judge on an UNKNOWN is just wasted
+                # tokens; there's nothing to support. The rest of the
+                # list still ships if any non-UNKNOWN items survive.
                 continue
             if not excerpt.strip():
                 return ExecutionResult(
@@ -907,8 +1036,44 @@ class PrimitiveSet:
                 )
             src = matched.with_passage(excerpt)
             item_entities.append(Entity(value=answer, sources=[src]))
+            kept_answers.append(answer)
+            kept_excerpts.append(excerpt)
         if not item_entities:
             return ExecutionResult(success=False, error="sem_extract: UNKNOWN")
+        # Semantic check — verbatim matched every kept item, but that
+        # doesn't tell us whether the excerpts actually answer the
+        # question. ONE generic `sem_judge` call evaluates the whole
+        # batch: claim = (question, answers[]); evidence = excerpts[].
+        # Lets the judge see the full picture in one shot (e.g. for a
+        # "two songs" question, both items are in front of the judge
+        # at once) and catches off-topic or mismatched pairs.
+        claim = (
+            "Q: "
+            + question
+            + "\n"
+            + "\n".join(f"[{i + 1}] {a}" for i, a in enumerate(kept_answers))
+        )
+        evidence = "\n\n".join(f"[{i + 1}] {e}" for i, e in enumerate(kept_excerpts))
+        verdict = self.llm.judge(claim, evidence, caller="sem_extract").strip()
+        if "not supported" in verdict.lower():
+            preview_pairs = "\n".join(
+                f"  [{i + 1}] {a!r} :: {_truncate(e, 200)!r}"
+                for i, (a, e) in enumerate(zip(kept_answers, kept_excerpts))
+            )
+            return ExecutionResult(
+                success=False,
+                error=(
+                    f"sem_extract: excerpts are verbatim but the "
+                    f"collection does not support the answers as an "
+                    f"extraction for the question.\n"
+                    f"  [question]: {_truncate(question, 200)!r}\n"
+                    f"  [pairs]:\n{preview_pairs}\n"
+                    f"  [judge]: {verdict}\n"
+                    f"  [hint]: re-extract from more specific passages "
+                    f"that directly state the answers, or point at a "
+                    f"different source."
+                ),
+            )
         value: Entity | list[Entity]
         if len(pairs) == 1 and len(item_entities) == 1:
             value = item_entities[0]
@@ -995,11 +1160,27 @@ def _last_path_segment(url: str) -> str:
 # in one of these, we keep it; otherwise we infer from Content-Type or
 # magic bytes. Limited to the formats the agent actually consumes via
 # `python` / `inspect` / `read_table`.
-_KNOWN_EXTENSIONS = frozenset({
-    ".xlsx", ".xls", ".csv", ".tsv", ".pdf", ".json", ".jsonl",
-    ".html", ".htm", ".zip", ".parquet", ".png", ".jpg", ".jpeg",
-    ".txt", ".xml", ".md",
-})
+_KNOWN_EXTENSIONS = frozenset(
+    {
+        ".xlsx",
+        ".xls",
+        ".csv",
+        ".tsv",
+        ".pdf",
+        ".json",
+        ".jsonl",
+        ".html",
+        ".htm",
+        ".zip",
+        ".parquet",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".txt",
+        ".xml",
+        ".md",
+    }
+)
 
 
 # Maps lowercased Content-Type leaf to extension. Wildcard entries with
@@ -1028,7 +1209,11 @@ _CTYPE_TO_EXT: dict[str, str] = {
 def _format_size(n: int) -> str:
     for unit in ("B", "KB", "MB", "GB"):
         if n < 1024 or unit == "GB":
-            return f"{n:.0f} {unit}" if unit == "B" else f"{n / 1:.1f} {unit}".replace(".0 ", " ")
+            return (
+                f"{n:.0f} {unit}"
+                if unit == "B"
+                else f"{n / 1:.1f} {unit}".replace(".0 ", " ")
+            )
         n //= 1024
     return f"{n} TB"
 
@@ -1088,9 +1273,7 @@ def _inspect_xlsx(path: str) -> str:
             except Exception as e:  # noqa: BLE001
                 # Sheet enumeration succeeded but row iteration tripped
                 # on something. Surface what we have and explain.
-                lines.append(
-                    f"(could not sample first sheet {first_name!r}: {e})"
-                )
+                lines.append(f"(could not sample first sheet {first_name!r}: {e})")
             if sample_rows:
                 lines.append(
                     f"sample (sheet {first_name!r}, first {len(sample_rows)} rows):"
@@ -1140,10 +1323,10 @@ def _inspect_xlsx_zip_fallback(path: str, openpyxl_error: str) -> str:
         lines.append(f"  - {n}")
     lines.append(
         "(no row sample available via fallback. Use "
-        "`read_table(path, sheet=\"<name>\")` to read rows; if that also "
-        "fails, try `python(\"import pandas as pd; "
+        '`read_table(path, sheet="<name>")` to read rows; if that also '
+        'fails, try `python("import pandas as pd; '
         "df = pd.read_excel(path, sheet_name='<name>', engine='calamine'); "
-        "print(df.head().to_string())\")` — the calamine engine is more "
+        'print(df.head().to_string())")` — the calamine engine is more '
         "tolerant of non-standard styles.)"
     )
     return "\n".join(lines)
@@ -1223,18 +1406,14 @@ def _inspect_parquet(path: str) -> str:
     return f"rows: {md.num_rows}\ncolumns ({len(cols)}): {cols}"
 
 
-def _read_table_rows(
-    path: str, ext: str, sheet: str, range_str: str
-) -> list[dict]:
+def _read_table_rows(path: str, ext: str, sheet: str, range_str: str) -> list[dict]:
     """Read a tabular file as a list of row dicts. XLSX / CSV / TSV /
     Parquet supported. Sheet / range optional (XLSX only)."""
     if ext in (".xlsx", ".xls"):
         try:
             import openpyxl  # type: ignore[import]
         except ImportError as e:
-            raise PrimitiveError(
-                f"read_table: openpyxl not installed: {e}"
-            ) from e
+            raise PrimitiveError(f"read_table: openpyxl not installed: {e}") from e
         try:
             wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
         except Exception as e:  # noqa: BLE001
@@ -1242,9 +1421,7 @@ def _read_table_rows(
             # common in ONS / Eurostat publisher files). Fall back
             # to pandas with the calamine engine, which is far more
             # tolerant of non-standard styles.
-            return _read_xlsx_via_pandas_fallback(
-                path, sheet, openpyxl_error=str(e)
-            )
+            return _read_xlsx_via_pandas_fallback(path, sheet, openpyxl_error=str(e))
         try:
             if sheet:
                 if sheet.isdigit():
@@ -1271,8 +1448,9 @@ def _read_table_rows(
             for r in rows_iter[1:]:
                 out.append(
                     {
-                        headers[i] if i < len(headers) else f"col{i}":
-                        ("" if v is None else _to_jsonable(v))
+                        headers[i] if i < len(headers) else f"col{i}": (
+                            "" if v is None else _to_jsonable(v)
+                        )
                         for i, v in enumerate(r)
                     }
                 )
@@ -1290,9 +1468,7 @@ def _read_table_rows(
         try:
             import pyarrow.parquet as _pq  # type: ignore[import]
         except ImportError as e:
-            raise PrimitiveError(
-                f"read_table: pyarrow not installed: {e}"
-            ) from e
+            raise PrimitiveError(f"read_table: pyarrow not installed: {e}") from e
         return _pq.read_table(path).to_pylist()
     raise PrimitiveError(
         f"read_table: unsupported extension {ext!r} for {path}. "
@@ -1328,10 +1504,7 @@ def _read_xlsx_via_pandas_fallback(
             continue
         # Coerce timestamps / NaN / numpy scalars before JSON.
         records = df.where(_pd.notnull(df), None).to_dict(orient="records")
-        return [
-            {k: _to_jsonable(v) for k, v in row.items()}
-            for row in records
-        ]
+        return [{k: _to_jsonable(v) for k, v in row.items()} for row in records]
     raise PrimitiveError(
         f"read_table: openpyxl failed ({_truncate(openpyxl_error, 200)}); "
         f"pandas fallback also failed (last engine error: {last_err}). "
@@ -1437,33 +1610,108 @@ _EXCERPT_COVERAGE = 0.85
 _EXCERPT_MIN_BLOCK_FLOOR = 16
 
 
+_EXTRACTION_FENCE_RE = re.compile(
+    r"```(?:json)?\s*\n?(.*?)```", re.DOTALL | re.IGNORECASE
+)
+
+
+def _first_json_blob(text: str) -> object | None:
+    """Scan `text` for the first valid JSON object or array, ignoring
+    leading or trailing prose. Returns the parsed value or None."""
+    decoder = json.JSONDecoder()
+    for i in range(len(text)):
+        if text[i] not in "[{":
+            continue
+        try:
+            value, _ = decoder.raw_decode(text, i)
+        except json.JSONDecodeError:
+            continue
+        return value
+    return None
+
+
 def _parse_extraction_response(raw: str) -> list[tuple[str, str]]:
     """Parse the JSON response from `LLMInterface.ask`. Accepts either a
     single `{"answer": ..., "excerpt": ...}` object or a list of them.
     Returns a list of (answer, excerpt) tuples — single-answer responses
-    yield a one-element list. Models that ignore the format and emit a
-    bare string fall through to a parse error so the caller can surface
-    a clear redirect."""
+    yield a one-element list.
+
+    Robust to common LLM quirks: code fences (``` ... ```), surrounding
+    prose (`Here is the answer: [...]`), single-quoted Python-repr
+    style (`[{'answer': 'x'}]`), and trailing commas. Falls through to
+    an error only when no recognizable structure is found."""
     text = raw.strip()
-    if text.startswith("```"):
-        # Strip a fence that the model may have wrapped its JSON in.
-        body = text.strip("`")
-        # Drop a leading `json` language tag if present.
-        if body.lower().startswith("json"):
-            body = body[4:]
-        text = body.strip().strip("`").strip()
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError as e:
-        raise _ExtractionParseError(f"not valid JSON: {e}") from e
+    parsed: object | None = None
+
+    # 1) Try the body of a fenced ```...``` block first — most reliable
+    # when the LLM is well-behaved.
+    fence = _EXTRACTION_FENCE_RE.search(text)
+    if fence:
+        candidate = fence.group(1).strip()
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            parsed = _first_json_blob(candidate)
+            if parsed is None:
+                try:
+                    parsed = ast.literal_eval(candidate)
+                except (ValueError, SyntaxError):
+                    parsed = None
+
+    # 2) Strict JSON on the whole text.
+    if parsed is None:
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            pass
+
+    # 3) First JSON-shaped blob anywhere in the text — handles prose
+    # before/after the JSON.
+    if parsed is None:
+        parsed = _first_json_blob(text)
+
+    # 4) Last resort: Python literal — handles single-quoted strings,
+    # trailing commas in lists, etc. (`ast.literal_eval` is safe; it
+    # only accepts literals, not arbitrary expressions.)
+    if parsed is None:
+        try:
+            parsed = ast.literal_eval(text)
+        except (ValueError, SyntaxError):
+            raise _ExtractionParseError(
+                f"not valid JSON or Python literal: {text[:200]!r}"
+            )
+
     if isinstance(parsed, dict):
-        items = [parsed]
+        items: list[Any] = [parsed]
     elif isinstance(parsed, list):
-        items = parsed
+        items = list(parsed)
     else:
         raise _ExtractionParseError(
             f"top-level JSON must be an object or array, got {type(parsed).__name__}"
         )
+
+    # Recovery #1 — single dict whose `answer` field is itself a
+    # stringified list of `{answer, excerpt}` items. Models do this
+    # when they're confused about the outer shape: they pack the
+    # actual list into `answer` and leave `excerpt` empty. Unwrap.
+    if len(items) == 1 and isinstance(items[0], dict):
+        nested = _try_unwrap_answer_list(items[0])
+        if nested is not None:
+            items = nested
+
+    # Recovery #2 — list whose elements are dict-like but were
+    # serialized as strings (each string parses back to a dict with
+    # `answer`/`excerpt`). Re-parse string elements in place.
+    rebuilt: list[Any] = []
+    for item in items:
+        if isinstance(item, str):
+            sub = _try_parse_dict(item)
+            if sub is not None:
+                rebuilt.append(sub)
+                continue
+        rebuilt.append(item)
+    items = rebuilt
+
     out: list[tuple[str, str]] = []
     for i, item in enumerate(items):
         if not isinstance(item, dict):
@@ -1472,12 +1720,73 @@ def _parse_extraction_response(raw: str) -> list[tuple[str, str]]:
             )
         if "answer" not in item:
             raise _ExtractionParseError(f"item {i} missing required key 'answer'")
-        answer = str(item.get("answer", "")).strip()
-        excerpt = str(item.get("excerpt", "")).strip()
+        answer_raw = item.get("answer", "")
+        # Recovery #3 — `answer` field is itself a dict (model nested
+        # the {answer, excerpt} shape inside answer). Promote the
+        # inner answer; carry the inner excerpt forward only when the
+        # outer one is empty.
+        if isinstance(answer_raw, dict) and "answer" in answer_raw:
+            inner = answer_raw
+            answer = str(inner.get("answer", "")).strip()
+            excerpt = str(item.get("excerpt", "")).strip()
+            if not excerpt:
+                excerpt = str(inner.get("excerpt", "")).strip()
+        else:
+            answer = str(answer_raw).strip()
+            excerpt = str(item.get("excerpt", "")).strip()
         if len(excerpt) > _EXCERPT_LENIENT_CAP:
             excerpt = excerpt[:_EXCERPT_LENIENT_CAP]
         out.append((answer, excerpt))
     return out
+
+
+def _try_parse_dict(text: str) -> dict | None:
+    """Attempt to parse `text` as a JSON object or Python-literal
+    dict. Returns None if `text` doesn't yield a dict (or doesn't
+    parse at all). Used by the extraction recovery paths that
+    unwrap stringified `{answer, excerpt}` payloads."""
+    s = text.strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        return None
+    try:
+        v = json.loads(s)
+    except (json.JSONDecodeError, ValueError):
+        try:
+            v = ast.literal_eval(s)
+        except (ValueError, SyntaxError):
+            return None
+    return v if isinstance(v, dict) else None
+
+
+def _try_unwrap_answer_list(item: dict) -> list | None:
+    """If `item` is a single `{answer, excerpt}` whose `answer` is a
+    stringified list of `{answer, excerpt}` items (and the outer
+    `excerpt` is missing/empty), return the unwrapped inner list.
+    Otherwise return None.
+
+    Catches the failure mode where a model packs a multi-item
+    extraction into a single object's `answer` field instead of
+    emitting a top-level array."""
+    raw = item.get("answer", "")
+    if not isinstance(raw, str):
+        return None
+    if (item.get("excerpt") or "").strip():
+        return None  # outer excerpt set — trust the single-item shape
+    s = raw.strip()
+    if not (s.startswith("[") and s.endswith("]")):
+        return None
+    try:
+        inner = json.loads(s)
+    except (json.JSONDecodeError, ValueError):
+        try:
+            inner = ast.literal_eval(s)
+        except (ValueError, SyntaxError):
+            return None
+    if not isinstance(inner, list) or not inner:
+        return None
+    if not all(isinstance(e, dict) and "answer" in e for e in inner):
+        return None
+    return inner
 
 
 def _split_source_segments(
@@ -1558,9 +1867,7 @@ def _is_excerpt_match(excerpt: str, segment: str) -> bool:
 
     sm = SequenceMatcher(None, norm_excerpt, norm_segment, autojunk=False)
     blocks = sm.get_matching_blocks()  # always ends with a sentinel size=0
-    qualifying_total = sum(
-        b.size for b in blocks if b.size >= _EXCERPT_MIN_BLOCK_FLOOR
-    )
+    qualifying_total = sum(b.size for b in blocks if b.size >= _EXCERPT_MIN_BLOCK_FLOOR)
     return qualifying_total >= int(len(norm_excerpt) * _EXCERPT_COVERAGE)
 
 
@@ -1577,6 +1884,7 @@ def _find_matching_source(
 
 
 _URL_RE = re.compile(r'https?://[^\s\'"<>\]}]+')
+_WIKI_URL_RE = re.compile(r'wiki://[^\s\'"<>\]}]+')
 _URL_TRAILING = ".,;:!?"
 
 
@@ -1585,6 +1893,17 @@ def _extract_first_url(text: str) -> str | None:
     if not match:
         return None
     return _balance_url_parens(match.group(0)).rstrip(_URL_TRAILING)
+
+
+def _extract_first_wiki_url(text: str) -> str | None:
+    """Synthetic-URL counterpart to `_extract_first_url`. Picks the
+    first `wiki://<title>` from a `wiki_search` result block (or a
+    bare ref) so the multi-fetch path in `wiki_fetch` can route
+    through the local backend without re-implementing item parsing."""
+    match = _WIKI_URL_RE.search(text)
+    if not match:
+        return None
+    return match.group(0).rstrip(_URL_TRAILING)
 
 
 def _is_pdf_url(url: str) -> bool:

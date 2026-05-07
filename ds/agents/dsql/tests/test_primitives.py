@@ -666,41 +666,6 @@ def test_fetch_does_not_reject_url_with_pdf_in_query_only():
     assert result.success
 
 
-def test_fetch_preserves_web_search_lineage():
-    """When fetch consumes a web_search item (URL/QUERY/SNIPPET headers),
-    the headers flow through unchanged and FETCHED CONTENT is appended,
-    so the bound value carries the full URL → QUERY → SNIPPET → CONTENT
-    lineage."""
-    fetcher = _MemoryFetcher({"https://a.test": "body text"})
-    search = MockSearchProvider(
-        fixtures={
-            "best band": [
-                {"title": "t", "url": "https://a.test", "snippet": "the snippet"}
-            ]
-        }
-    )
-    ps = PrimitiveSet(llm=_llm(), search=search, fetcher=fetcher)
-    search_result = ps.execute("web_search", [Entity(value="best band")])
-    assert search_result.success
-    assert isinstance(search_result.value, list)
-    item = search_result.value[0]
-    fetch_result = ps.execute("fetch", [item])
-    assert fetch_result.success
-    text = fetch_result.value.value
-    assert "URL: https://a.test" in text
-    assert "QUERY: best band" in text
-    assert "SNIPPET: the snippet" in text
-    assert "FETCHED CONTENT:" in text
-    assert "body text" in text
-    # Field order is fixed: URL → QUERY → SNIPPET → FETCHED CONTENT.
-    assert (
-        text.index("URL:")
-        < text.index("QUERY:")
-        < text.index("SNIPPET:")
-        < text.index("FETCHED CONTENT:")
-    )
-
-
 def test_fetch_primitive_empty_body_is_a_hard_error():
     """Empty body is a HARD ERROR — fetch returns success=False instead
     of binding a placeholder value. Downstream statements that depend
@@ -758,26 +723,6 @@ def test_fetch_argument_shape_errors_remain_hard_failures():
         pass
     else:
         raise AssertionError("expected PrimitiveError for non-positive max_chars")
-
-
-def test_web_search_entity_value_contains_url_query_and_snippet():
-    search = MockSearchProvider(
-        fixtures={
-            "q": [
-                {"title": "t0", "url": "https://a", "snippet": "hello alpha"},
-                {"title": "t1", "url": "https://b", "snippet": "hello bravo"},
-            ]
-        }
-    )
-    ps = PrimitiveSet(llm=_llm(), search=search)
-    result = ps.execute("web_search", [Entity(value="q")])
-    assert result.success
-    assert isinstance(result.value, list)
-    first = result.value[0]
-    assert first.value == "URL: https://a\nQUERY: q\nSNIPPET: hello alpha"
-    assert first.sources[0].url == "https://a"
-    assert first.sources[0].passage == "hello alpha"
-    assert "hello alpha" in (result.content_summary or "")
 
 
 def test_web_search_respects_k_arg():

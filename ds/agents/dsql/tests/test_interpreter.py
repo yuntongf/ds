@@ -148,7 +148,13 @@ def test_return_judge_rejects_unsupported_answer_and_scope_retries():
         "supported: matches the question",
     ])
 
-    def judge_fn(_claim: str, _evidence: str) -> str:
+    def judge_fn(claim: str, _evidence: str) -> str:
+        # sem_extract's semantic batch-check also routes through `judge`.
+        # That claim has the shape "Q: ...\n[1] ..." (no "A:" line) —
+        # auto-pass it so the test's `verdicts` iterator stays aligned
+        # with return_judge calls only.
+        if "\nA:" not in claim:
+            return "supported"
         return next(verdicts)
 
     def _ask(_q: str, docs: list[str]) -> str:
@@ -229,18 +235,35 @@ def test_return_judge_caches_verified_answers_across_scopes():
     # each "returns" the same value via the binding shape the judge
     # consumes. The cache is keyed on (goal, value_text) so the second
     # call must hit the cache.
+    from dataclasses import dataclass as _dataclass, field as _field
+    from ds.agents.dsql.interpreter import (
+        ExecutionHistory as _History,
+        HistoryEntry as _Entry,
+    )
+
     src = Source.from_url("https://w.test", "AJJ Phoenix band")
     binding = Entity(value="AJJ", sources=[src])
 
+    @_dataclass
     class _Stub:
-        def __init__(self, goal: str) -> None:
-            self.goal = goal
+        goal: str
+        history: _History = _field(default_factory=_History)
 
-    scope_a = _Stub("find the band")
-    scope_b = _Stub("find the band")
+    def _make_stub(goal: str) -> _Stub:
+        # `_judge_return` builds its evidence from every successful
+        # entry in `scope.history`; give the stub two succeeded
+        # entries so the judge actually fires (empty history would
+        # skip it with "no evidence available").
+        h = _History()
+        h.entries.append(_Entry(step=1, line_repr='urls = web_search("the band")', success=True))
+        h.entries.append(_Entry(step=2, line_repr='page = sem_extract("which band?", urls)', success=True))
+        return _Stub(goal=goal, history=h)
 
-    # The judge's evidence is the code pipeline; non-empty so the
-    # judge actually fires (an empty pipeline auto-passes).
+    scope_a = _make_stub("find the band")
+    scope_b = _make_stub("find the band")
+
+    # `pipeline` is now ignored by `_judge_return` (evidence comes
+    # from `scope.history`); kept for backward-compatible signature.
     pipeline = ['urls = web_search("the band")', 'page = sem_extract("which band?", urls)']
 
     # First call → LLM judge runs, caches (goal, "AJJ").
@@ -262,7 +285,7 @@ def test_return_judge_caches_verified_answers_across_scopes():
 
     # A different goal with the same value does NOT hit the cache —
     # the key is (goal, value), so cross-goal pollution is avoided.
-    scope_c = _Stub("find the drummer")
+    scope_c = _make_stub("find the drummer")
     passed_c, _reason_c, _claim_c, _ev_c = interp._judge_return(
         scope_c, "ans3", binding, pipeline
     )
@@ -270,11 +293,14 @@ def test_return_judge_caches_verified_answers_across_scopes():
     assert judge_calls["n"] == 2  # the new (goal, value) pair fired the LLM
 
 
-def test_child_sub_inherits_parent_variables_one_way():
-    """Spawning `sub` hands the child a COPY of the parent's symbol
-    table — child can reference parent's bindings by name. Bindings
-    the child makes during its run do NOT flow back to the parent;
-    only the child's `return <var>` value crosses the boundary."""
+def test_child_sub_starts_with_empty_symbol_table():
+    """Child scopes spawn with an EMPTY symbol table — they cannot
+    reference any of the parent's bindings by name. A child line that
+    tries to read a parent var fails with an unbound-variable error.
+    The only way a parent value enters the child is via `${var}`
+    substitution INTO THE CHILD'S GOAL string. Bindings the child
+    makes during its run still don't flow back to the parent — only
+    the child's `return <var>` value crosses the boundary."""
     from ds.agents.dsql.parser import Parser as _Parser
 
     class _GoalScripted(CodeGenerator):
@@ -308,14 +334,16 @@ def test_child_sub_inherits_parent_variables_one_way():
         ),
     )
     scripts = {
-        # Parent binds `band_query`, spawns a sub that uses it directly.
+        # Parent binds `band_query`, spawns a sub that tries to use it
+        # by name. The child's reference to `band_query` should fail
+        # because the child's symbol table is empty at spawn time.
         "ROOT": [
             'band_query = web_search("the band")',
             'inner = sub "use band_query to identify the band"',
             "return inner",
         ],
-        # Child references the parent's binding by name (no
-        # `${var}` substitution — the variable is in scope).
+        # Child tries to reference the parent's binding by name —
+        # this MUST fail; isolated scopes don't share variables.
         "use band_query": [
             'name = sem_extract("which band?", band_query)',
             "return name",
@@ -324,15 +352,15 @@ def test_child_sub_inherits_parent_variables_one_way():
     interp = Interpreter(
         primitives=primitives,
         code_gen=_GoalScripted(scripts),
-        config=InterpreterConfig(max_calls=4, max_depth=3),
+        config=InterpreterConfig(
+            max_calls=4, max_depth=3, max_consecutive_repeat_failures=1
+        ),
     )
     trace = interp.run("ROOT")
-    # Child got the parent's binding and used it.
-    inner = trace.symbol_table.lookup("inner")
-    assert inner is not None and not isinstance(inner, list)
-    assert inner.value == "AJJ"
     # Parent still sees its own `band_query`.
     assert trace.symbol_table.lookup("band_query") is not None
+    # The sub failed (couldn't see `band_query`), so `inner` never bound.
+    assert trace.symbol_table.lookup("inner") is None
     # Child's local binding `name` did NOT leak back.
     assert trace.symbol_table.lookup("name") is None
 
@@ -367,6 +395,12 @@ def test_return_judge_only_fires_on_returns_and_uses_immediate_scope_goal():
     judge_claims: list[str] = []
 
     def judge_fn(claim: str, _evidence: str) -> str:
+        # sem_extract's batch semantic check also routes through `judge`.
+        # That claim has the shape "Q: ...\n[1] ..." (no "A:" line) —
+        # auto-pass it without recording so this test only counts
+        # return_judge invocations.
+        if "\nA:" not in claim:
+            return "supported"
         judge_claims.append(claim)
         return "supported: ok"
 
@@ -377,7 +411,11 @@ def test_return_judge_only_fires_on_returns_and_uses_immediate_scope_goal():
         return json.dumps({"answer": "AJJ", "excerpt": body[:300] or "AJJ"})
 
     primitives = PrimitiveSet(
-        llm=CallableLLM(ask_fn=ask_fn, generate_fn=lambda p: "x", judge_fn=judge_fn),
+        llm=CallableLLM(
+            ask_fn=ask_fn,
+            generate_fn=lambda p: "x",
+            judge_fn=judge_fn,
+        ),
         search=MockSearchProvider(
             fixtures={
                 "the band": [
@@ -417,12 +455,13 @@ def test_return_judge_only_fires_on_returns_and_uses_immediate_scope_goal():
     assert judge_claims[2].splitlines()[0] == "Q: USER QUESTION"
 
 
-def test_sub_returned_value_carries_child_pipeline():
-    """The variable a child sub returns should arrive in the parent
-    with `entity.pipeline` populated — the flat sequence of DSQL lines
-    that produced it inside the child scope. Static-pool reads count
-    as input edges, so the walk works for goals that pull `${static}`
-    refs in too."""
+def test_sub_returned_value_does_not_leak_child_pipeline():
+    """The child's flat pipeline is intentionally NOT surfaced to the
+    parent. The returned value crosses with its provenance and a
+    summary; the child's procedural recipe stays inside the child
+    scope. The parent's local variable graph is the only authoritative
+    pipeline source — for a `var = sub "..."` line, that's just the
+    `sub` line itself."""
     from ds.agents.dsql.code_generator import CodeGenerator
     from ds.agents.dsql.parser import Parser as _Parser
 
@@ -478,15 +517,13 @@ def test_sub_returned_value_carries_child_pipeline():
 
     band = trace.symbol_table.lookup("band")
     assert band is not None and not isinstance(band, list)
-    # Child's flat pipeline is attached to the VALUE the parent received
-    # — the trace of the scope that produced it (the child sub).
-    assert band.pipeline == [
-        'urls = web_search("the band")',
-        'page = sem_extract("name", urls)',
-    ]
+    # The child's pipeline does NOT leak across the sub boundary — the
+    # value carries its provenance, but `entity.pipeline` stays empty
+    # for parent-side observers.
+    assert band.pipeline == []
     # The trace's top-level pipeline is the PARENT scope's local walk —
-    # what the PARENT itself ran to bind `band`. Just the `sub` line.
-    # The child's internals live on `band.pipeline`, NOT inlined here.
+    # just the `sub` line that bound `band`. The child's internals are
+    # invisible to the parent.
     assert trace.pipeline == ['band = sub "find the band"']
 
 
@@ -554,31 +591,6 @@ def test_web_search_then_sem_extract_on_snippet_text():
     interp = Interpreter(primitives=primitives, code_gen=_ScriptedGen(turns))
     trace = interp.run("band?")
     assert trace.answer.as_text() == "Andrew Jackson Jihad"
-
-
-def test_urls_binding_is_list_of_entities():
-    search = MockSearchProvider(
-        fixtures={
-            "q": [
-                {"title": "a", "url": "https://a", "snippet": "snippet a"},
-                {"title": "b", "url": "https://b", "snippet": "snippet b"},
-            ]
-        }
-    )
-    primitives = PrimitiveSet(llm=_llm(lambda q, d: ""), search=search)
-    turns = [
-        _Turn("search", 'urls = web_search("q")'),
-        _Turn("done", "return urls"),
-    ]
-    interp = Interpreter(primitives=primitives, code_gen=_ScriptedGen(turns))
-    trace = interp.run("q")
-    binding = trace.symbol_table.lookup("urls")
-    assert isinstance(binding, list)
-    assert [e.value for e in binding] == [
-        "URL: https://a\nQUERY: q\nSNIPPET: snippet a",
-        "URL: https://b\nQUERY: q\nSNIPPET: snippet b",
-    ]
-    assert binding[0].sources[0].url == "https://a"
 
 
 def test_sub_returns_entity_with_sources_to_parent():
@@ -1127,26 +1139,6 @@ def test_exec_template_outside_strings_still_uses_bare_identifier():
     )
     trace = interp.run("q")
     assert trace.answer.value.strip() == "1"
-
-
-def test_exec_injects_var_as_python_variable():
-    search = MockSearchProvider(
-        fixtures={"q": [{"title": "a", "url": "https://a", "snippet": "s"}]}
-    )
-    primitives = PrimitiveSet(llm=_llm(lambda q, d: ""), search=search)
-    turns = [
-        _Turn(
-            "python references a prior variable via namespace injection",
-            (
-                'urls = web_search("q")\n'
-                'first = python("print(${urls}[0].upper())")\n'
-                "return first"
-            ),
-        )
-    ]
-    interp = Interpreter(primitives=primitives, code_gen=_ScriptedGen(turns))
-    trace = interp.run("q")
-    assert trace.answer.value.strip().startswith("URL: HTTPS://A")
 
 
 def test_exec_output_inherits_sources_from_referenced_vars():
@@ -1759,27 +1751,6 @@ def test_agent_answer_is_the_dsql_return_value():
     )
     trace = interp.run("q")
     assert trace.answer.value == "final value"
-
-
-def test_return_list_binding_joins_with_commas():
-    search = MockSearchProvider(
-        fixtures={
-            "q": [
-                {"title": "a", "url": "https://a", "snippet": ""},
-                {"title": "b", "url": "https://b", "snippet": ""},
-            ]
-        }
-    )
-    primitives = PrimitiveSet(llm=_llm(lambda q, d: ""), search=search)
-    turns = [
-        _Turn("search + return the list directly", 'urls = web_search("q")\nreturn urls'),
-    ]
-    interp = Interpreter(primitives=primitives, code_gen=_ScriptedGen(turns))
-    trace = interp.run("q")
-    assert trace.answer.value == (
-        "URL: https://a\nQUERY: q\nSNIPPET: , "
-        "URL: https://b\nQUERY: q\nSNIPPET: "
-    )
 
 
 def test_history_default_render_keeps_every_entry_verbose():

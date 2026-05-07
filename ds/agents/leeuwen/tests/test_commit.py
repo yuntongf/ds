@@ -1,0 +1,433 @@
+"""End-to-end test that the proposer's `commit` tool path actually
+gates termination on the return-judge verdict (supported → stop;
+not supported → keep going)."""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+
+from ds.agents.leeuwen.budget import Budget
+from ds.agents.leeuwen.llm import LLMClient
+from ds.agents.leeuwen.primitives import PrimitiveSet
+from ds.agents.leeuwen.proposer import react_proposer
+
+
+# ── Scripted LLM that distinguishes proposer / extract / commit calls
+# by the `caller=` kwarg the LLM client receives ──
+
+
+@dataclass
+class _ToolCallFn:
+    name: str
+    arguments: str
+
+
+@dataclass
+class _ToolCall:
+    id: str
+    function: _ToolCallFn
+    type: str = "function"
+
+
+@dataclass
+class _M:
+    content: str | None = None
+    tool_calls: list | None = None
+    role: str = "assistant"
+
+
+@dataclass
+class _C:
+    message: _M
+
+
+@dataclass
+class _R:
+    choices: list
+
+
+def _proposer_msg(*tool_calls):
+    if not tool_calls:
+        return _R([_C(_M(content="(this should never be returned)"))])
+    return _R([_C(_M(content=None, tool_calls=list(tool_calls)))])
+
+
+class ScriptedAgentLLM(LLMClient):
+    """Routes by `caller`: proposer turns come from a list, extract +
+    commit replies come from queues."""
+
+    def __init__(self, proposer_turns, commit_replies):
+        self.proposer_turns = list(proposer_turns)
+        self.commit_replies = list(commit_replies)
+        # Each entry is (caller, copy_of_messages) — tests inspect the
+        # captured messages to verify what was sent to which model role.
+        self.calls: list[tuple[str, list]] = []
+
+    def chat(self, messages, *, caller="leeuwen", **kw):
+        del kw
+        self.calls.append((caller, list(messages)))
+        if caller == "commit":
+            text = self.commit_replies.pop(0) if self.commit_replies else ""
+            return _R([_C(_M(content=text))])
+        if caller == "proposer":
+            return self.proposer_turns.pop(0)
+        return _R([_C(_M(content=""))])
+
+    def embed(self, texts, **kw):
+        del kw
+        return [[0.0] for _ in texts]
+
+
+# ── Tests ──
+
+
+def test_supported_commit_terminates_proposer():
+    """Proposer calls `commit("Pluto")` and the judge returns supported.
+    The proposer should set tr.return_value and stop after that turn."""
+    proposer_turns = [
+        _proposer_msg(
+            _ToolCall("c1", _ToolCallFn("commit", json.dumps({"answer": "Pluto"})))
+        ),
+        # Should never be reached:
+        _proposer_msg(
+            _ToolCall("c2", _ToolCallFn("commit", json.dumps({"answer": "??"})))
+        ),
+    ]
+    commit_replies = [
+        '{"verdict": "supported", "reason": "matches"}',
+    ]
+    llm = ScriptedAgentLLM(proposer_turns, commit_replies)
+
+    tr = react_proposer(
+        "What is Pluto?",
+        llm=llm,
+        primitives=PrimitiveSet(llm=llm),
+        budget=Budget(max_steps=5, max_seconds=60.0),
+    )
+    assert tr.return_value == "Pluto"
+    # Only one proposer turn happened (the commit short-circuited).
+    assert sum(1 for c, _ in llm.calls if c == "proposer") == 1
+    assert sum(1 for c, _ in llm.calls if c == "commit") == 1
+
+
+def test_rejected_commit_keeps_proposer_going():
+    """First commit is rejected ⇒ the proposer must keep looping. Second
+    commit is supported ⇒ stop. Verifies the rejection-as-feedback path."""
+    proposer_turns = [
+        _proposer_msg(
+            _ToolCall("c1", _ToolCallFn("commit", json.dumps({"answer": "Mars"})))
+        ),
+        _proposer_msg(
+            _ToolCall("c2", _ToolCallFn("commit", json.dumps({"answer": "Pluto"})))
+        ),
+    ]
+    commit_replies = [
+        '{"verdict": "not supported", "reason": "wrong entity"}',
+        '{"verdict": "supported", "reason": "matches"}',
+    ]
+    llm = ScriptedAgentLLM(proposer_turns, commit_replies)
+
+    tr = react_proposer(
+        "What is Pluto?",
+        llm=llm,
+        primitives=PrimitiveSet(llm=llm),
+        budget=Budget(max_steps=5, max_seconds=60.0),
+    )
+    assert tr.return_value == "Pluto"
+    # Two proposer turns, two commit calls — the rejection caused a
+    # second turn (the LLM saw the judge's reason and pivoted).
+    assert sum(1 for c, _ in llm.calls if c == "proposer") == 2
+    assert sum(1 for c, _ in llm.calls if c == "commit") == 2
+
+
+def test_empty_no_tool_call_response_is_pushed_back_not_accepted():
+    """The model can no longer bail out by emitting an empty assistant
+    message with no tool calls. The proposer should reject it, push
+    back via a user message, and continue iterating until commit-
+    supported or budget-exhausted."""
+
+    class BailingThenCommittingLLM(LLMClient):
+        """First proposer turn: bail out (empty content, no tool calls).
+        Second proposer turn: actually call commit. Commit reply: ok."""
+
+        def __init__(self):
+            self.proposer_turn = 0
+            self.calls: list[tuple[str, list]] = []
+
+        def chat(self, messages, *, caller="leeuwen", **kw):
+            del kw
+            self.calls.append((caller, list(messages)))
+            if caller == "commit":
+                return _R(
+                    [_C(_M(content='{"verdict": "supported", "reason": "ok"}'))]
+                )
+            # caller == "proposer"
+            self.proposer_turn += 1
+            if self.proposer_turn == 1:
+                # Bail attempt: empty content, no tool calls.
+                return _R([_C(_M(content="", tool_calls=None))])
+            # Subsequent turns: do the right thing.
+            return _R(
+                [
+                    _C(
+                        _M(
+                            content=None,
+                            tool_calls=[
+                                _ToolCall(
+                                    "tc",
+                                    _ToolCallFn(
+                                        "commit",
+                                        json.dumps({"answer": "Pluto"}),
+                                    ),
+                                )
+                            ],
+                        )
+                    )
+                ]
+            )
+
+        def embed(self, texts, **kw):
+            del kw
+            return [[0.0] for _ in texts]
+
+    llm = BailingThenCommittingLLM()
+    tr = react_proposer(
+        "What is Pluto?",
+        llm=llm,
+        primitives=PrimitiveSet(llm=llm),
+        budget=Budget(max_steps=5, max_seconds=60.0),
+    )
+    # The bail was rejected; the second turn's commit succeeded.
+    assert tr.return_value == "Pluto"
+    # Two proposer turns happened — the bail was pushed back, not
+    # accepted as the final answer.
+    proposer_calls = [c for c, _ in llm.calls if c == "proposer"]
+    assert len(proposer_calls) == 2
+    # The pushback message was added to the proposer's context.
+    second_turn_msgs = [msgs for c, msgs in llm.calls if c == "proposer"][1]
+    pushback_msg = next(
+        (m for m in second_turn_msgs if isinstance(m, dict) and "empty message" in (m.get("content") or "")),
+        None,
+    )
+    assert pushback_msg is not None
+
+
+def test_free_text_without_commit_is_pushed_back_not_accepted():
+    """A free-text answer with no `commit` tool call must also be
+    pushed back — the model cannot deliver an answer by writing prose."""
+
+    class FreeTextThenCommitLLM(LLMClient):
+        def __init__(self):
+            self.proposer_turn = 0
+            self.calls: list[tuple[str, list]] = []
+
+        def chat(self, messages, *, caller="leeuwen", **kw):
+            del kw
+            self.calls.append((caller, list(messages)))
+            if caller == "commit":
+                return _R(
+                    [_C(_M(content='{"verdict": "supported", "reason": "ok"}'))]
+                )
+            self.proposer_turn += 1
+            if self.proposer_turn == 1:
+                # Free-text completion: model wrote the answer in prose
+                # without calling commit. Should be rejected.
+                return _R(
+                    [_C(_M(content="The answer is Pluto.", tool_calls=None))]
+                )
+            return _R(
+                [
+                    _C(
+                        _M(
+                            content=None,
+                            tool_calls=[
+                                _ToolCall(
+                                    "tc",
+                                    _ToolCallFn(
+                                        "commit",
+                                        json.dumps({"answer": "Pluto"}),
+                                    ),
+                                )
+                            ],
+                        )
+                    )
+                ]
+            )
+
+        def embed(self, texts, **kw):
+            del kw
+            return [[0.0] for _ in texts]
+
+    llm = FreeTextThenCommitLLM()
+    tr = react_proposer(
+        "What is Pluto?",
+        llm=llm,
+        primitives=PrimitiveSet(llm=llm),
+        budget=Budget(max_steps=5, max_seconds=60.0),
+    )
+    assert tr.return_value == "Pluto"
+    # Two proposer turns, second one committed.
+    assert sum(1 for c, _ in llm.calls if c == "proposer") == 2
+    # Pushback message mentions free-text rejection.
+    second_turn_msgs = [msgs for c, msgs in llm.calls if c == "proposer"][1]
+    pushback = next(
+        m for m in second_turn_msgs
+        if isinstance(m, dict)
+        and "free-text" in (m.get("content") or "").lower()
+    )
+    assert "commit" in pushback["content"].lower()
+
+
+def test_format_trace_evidence_groups_by_leaf_subgraph():
+    """The commit return-judge's evidence block should group calls per
+    leaf-extract pipeline (search → fetch → extract → answer) rather
+    than dumping a chronological list. Lets the judge see each
+    answer-producing pipeline as a coherent unit."""
+    from ds.agents.leeuwen.proposer import _format_trace_evidence
+    from ds.agents.leeuwen.trace import trace, traced
+
+    @traced
+    def search(query):
+        return [{"url": f"https://wiki/{query}"}]
+
+    @traced
+    def fetch(items):
+        from ds.agents.leeuwen.primitives import Sources
+        urls = [i["url"] if isinstance(i, dict) else i for i in items]
+        return Sources(items=[{"url": u, "body": f"body of {u}"} for u in urls])
+
+    @traced
+    def extract(sources, prompt):
+        return f"answer to {prompt!r}"
+
+    with trace() as tr:
+        # Pipeline 1
+        s1 = search("topic_a")
+        f1 = fetch(s1)
+        extract(f1, "Q1")
+        # Pipeline 2 (independent)
+        s2 = search("topic_b")
+        f2 = fetch(s2)
+        extract(f2, "Q2")
+
+    rendered = _format_trace_evidence(tr)
+    assert "PIPELINE 1" in rendered
+    assert "PIPELINE 2" in rendered
+    # Each pipeline is a coherent block with search → fetch → extract.
+    p1_block, p2_block = rendered.split("PIPELINE 2")
+    assert "topic_a" in p1_block and "topic_b" not in p1_block
+    assert "Q1" in p1_block and "Q2" in p2_block
+
+
+def test_format_trace_evidence_falls_back_to_flat_when_no_extract_leaves():
+    """When the proposer never produced an extract (e.g. budget
+    exhaustion before any extract fired), fall back to chronological
+    flat output so the judge still sees what happened."""
+    from ds.agents.leeuwen.proposer import _format_trace_evidence
+    from ds.agents.leeuwen.trace import trace, traced
+
+    @traced
+    def search(query):
+        return [{"url": f"https://wiki/{query}"}]
+
+    with trace() as tr:
+        search("a")
+        search("b")
+
+    rendered = _format_trace_evidence(tr)
+    assert "PIPELINE" not in rendered
+    assert "[search]" in rendered
+
+
+def test_format_trace_evidence_surfaces_orphan_calls():
+    """A search that didn't end up in any extract subgraph (e.g. because
+    its results were never fetched) should still appear, under
+    `OTHER CALLS`, so the judge can see the proposer's full effort."""
+    from ds.agents.leeuwen.proposer import _format_trace_evidence
+    from ds.agents.leeuwen.trace import trace, traced
+
+    @traced
+    def search(query):
+        return [{"url": f"https://wiki/{query}"}]
+
+    @traced
+    def fetch(items):
+        from ds.agents.leeuwen.primitives import Sources
+        urls = [i["url"] if isinstance(i, dict) else i for i in items]
+        return Sources(items=[{"url": u, "body": "b"} for u in urls])
+
+    @traced
+    def extract(sources, prompt):
+        return "ans"
+
+    with trace() as tr:
+        used = search("used_query")
+        f = fetch(used)
+        extract(f, "Q")
+        # An orphan: search whose results never fed an extract.
+        search("orphan_query")
+
+    rendered = _format_trace_evidence(tr)
+    assert "PIPELINE 1" in rendered
+    assert "OTHER CALLS" in rendered
+    assert "orphan_query" in rendered.split("OTHER CALLS")[1]
+
+
+def test_commit_uses_hop_local_goal_when_set():
+    """When react_proposer is called with a `goal` (hop mode), the
+    `commit` primitive's judge call should target the hop's goal, not
+    the root question — mirrors dsql's per-scope return_judge."""
+    proposer_turns = [
+        _proposer_msg(
+            _ToolCall("c1", _ToolCallFn("commit", json.dumps({"answer": "Pluto"})))
+        ),
+    ]
+    commit_replies = ['{"verdict": "supported", "reason": "ok"}']
+    llm = ScriptedAgentLLM(proposer_turns, commit_replies)
+
+    react_proposer(
+        "Root: who drummed for the band that won X?",  # root question (context)
+        llm=llm,
+        primitives=PrimitiveSet(llm=llm),
+        budget=Budget(max_steps=5, max_seconds=60.0),
+        goal="identify the band",  # hop-local goal
+    )
+    # The commit call (the only entry in commit_replies routed via
+    # caller="commit") was made with the hop's goal as the question, not
+    # the root. We assert by sniffing the captured messages — the user
+    # content should contain "QUESTION:\nidentify the band" not the root.
+    commit_messages = [
+        msgs
+        for caller, msgs in llm.calls
+        if caller == "commit"
+    ]
+    assert commit_messages, "commit primitive was never invoked"
+    user = next(
+        m for m in commit_messages[0] if isinstance(m, dict) and m["role"] == "user"
+    )
+    assert "identify the band" in user["content"]
+    assert "Root: who drummed" not in user["content"]
+
+
+def test_repeated_rejection_falls_through_to_max_steps():
+    """If the judge keeps rejecting and the LLM keeps re-trying, the
+    proposer falls through to its step budget — not an infinite loop."""
+    # Three rejections, three turns.
+    proposer_turns = [
+        _proposer_msg(
+            _ToolCall(f"c{i}", _ToolCallFn("commit", json.dumps({"answer": "x"})))
+        )
+        for i in range(3)
+    ]
+    commit_replies = ['{"verdict": "not supported", "reason": "no"}'] * 3
+    llm = ScriptedAgentLLM(proposer_turns, commit_replies)
+
+    tr = react_proposer(
+        "Q?",
+        llm=llm,
+        primitives=PrimitiveSet(llm=llm),
+        budget=Budget(max_steps=3, max_seconds=60.0),
+    )
+    # Loop ran to max_steps — no answer committed.
+    assert tr.return_value == ""
+    assert sum(1 for c, _ in llm.calls if c == "proposer") == 3

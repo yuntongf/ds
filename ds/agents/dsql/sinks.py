@@ -134,7 +134,9 @@ def _paint(text: str, codes: str, color: bool) -> str:
     return f"{codes}{text}{RESET}" if color else text
 
 
-def format_event(event: LogEvent, indent_unit: str = "    ", color: bool = False) -> str:
+def format_event(
+    event: LogEvent, indent_unit: str = "    ", color: bool = False
+) -> str:
     pad = indent_unit * event.depth
     kind = event.kind
     data = event.data
@@ -178,33 +180,47 @@ def format_event(event: LogEvent, indent_unit: str = "    ", color: bool = False
         return "\n".join(out)
 
     if kind == "return_judge":
-        # Implicit verdict on every `return <var>`. Passed → green hint,
-        # failed → red marker plus the judge's reason (the rejected
-        # return is recorded as a history failure separately). The full
-        # claim + evidence the judge saw are printed dim underneath so
-        # the user can debug why a verdict went the way it did.
+        # Implicit verdict on every `return <var>`. Passed → green tag,
+        # failed → red marker plus the judge's reason. The claim and
+        # evidence the judge saw are intentionally NOT logged here —
+        # the verdict line is the only thing that lands in the trace.
         var = data.get("var", "?")
         passed = bool(data.get("passed", True))
         reason = (data.get("reason") or "").strip()
-        claim = (data.get("claim") or "").strip()
-        evidence = (data.get("evidence") or "").strip()
         if passed:
             tag = _paint(f"[verdict d={event.depth} {var} OK]", BOLD + GREEN, color)
         else:
-            tag = _paint(
-                f"[verdict d={event.depth} {var} REJECTED]", BOLD + RED, color
-            )
+            tag = _paint(f"[verdict d={event.depth} {var} REJECTED]", BOLD + RED, color)
+        return f"{pad}{tag} {reason}"
+
+    if kind == "sem_extract_verdict":
+        # Verbatim-check verdict on every `sem_extract` call. Passed →
+        # green tag, failed → red tag plus the primitive's error
+        # message (the failure is recorded in scope history separately
+        # via the [exec] error). The matched excerpts are printed dim
+        # underneath so the user can see what the model committed to.
+        passed = bool(data.get("passed", True))
+        reason = (data.get("reason") or "").strip()
+        question = (data.get("question") or "").strip()
+        excerpts = data.get("excerpts") or []
+        if passed:
+            tag = _paint(f"[extract d={event.depth} OK]", BOLD + GREEN, color)
+        else:
+            tag = _paint(f"[extract d={event.depth} REJECTED]", BOLD + RED, color)
         out: list[str] = [f"{pad}{tag} {reason}"]
-        if claim:
-            out.append(f"{pad}{indent_unit}{_paint('--- claim ---', DIM + GRAY, color)}")
-            for ln in claim.splitlines() or [""]:
-                out.append(f"{pad}{indent_unit}{_paint(ln, DIM, color)}")
-        if evidence:
+        if question:
             out.append(
-                f"{pad}{indent_unit}{_paint('--- evidence ---', DIM + GRAY, color)}"
+                f"{pad}{indent_unit}{_paint('--- question ---', DIM + GRAY, color)}"
             )
-            for ln in evidence.splitlines() or [""]:
+            for ln in question.splitlines() or [""]:
                 out.append(f"{pad}{indent_unit}{_paint(ln, DIM, color)}")
+        if excerpts:
+            out.append(
+                f"{pad}{indent_unit}{_paint('--- excerpts ---', DIM + GRAY, color)}"
+            )
+            for ex in excerpts:
+                for ln in (ex or "").splitlines() or [""]:
+                    out.append(f"{pad}{indent_unit}{_paint(ln, DIM, color)}")
         return "\n".join(out)
 
     if kind == "pipeline_summary":
@@ -330,13 +346,17 @@ def format_event(event: LogEvent, indent_unit: str = "    ", color: bool = False
         prompt_t = int(data.get("prompt_tokens", 0))
         completion_t = int(data.get("completion_tokens", 0))
         cost = float(data.get("cost", 0.0))
+        total_cost = float(data.get("total_cost", 0.0))
         caller = data.get("caller", "?")
         model = data.get("model", "")
         call_num = data.get("call_num", 0)
         # Whole line dimmed — the LLM call telemetry is ambient and
-        # shouldn't compete visually with execution events.
+        # shouldn't compete visually with execution events. The
+        # `(Σ $...)` suffix is the running cumulative cost across
+        # every LLM call this run has spent so far.
         line = (
-            f"[llm] in={prompt_t:,} out={completion_t:,}  ${cost:.4f}  "
+            f"[llm] in={prompt_t:,} out={completion_t:,}  "
+            f"${cost:.4f} (total ${total_cost:.4f})  "
             f"[call #{call_num} {caller}] {model}"
         )
         return f"{pad}{_paint(line, DIM, color)}"

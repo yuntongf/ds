@@ -10,7 +10,9 @@ from .types import Entity
 Binding = Union[Entity, list[Entity]]
 
 
-_INTERP_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+# Matches `${name}` and `${name[<int>]}` — group 1 is the name, group
+# 2 is the optional integer index (None when omitted).
+_INTERP_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:\[(\d+)\])?\}")
 
 
 class SymbolTable:
@@ -58,9 +60,22 @@ class SymbolTable:
 
     def substitute(self, template: str) -> str:
         def repl(match: re.Match[str]) -> str:
-            binding = self._bindings.get(match.group(1))
+            name = match.group(1)
+            idx_str = match.group(2)
+            binding = self._bindings.get(name)
             if binding is None:
                 return match.group(0)
+            if idx_str is not None:
+                # `${name[i]}` — must resolve against a list-typed
+                # binding. Out-of-range or scalar bindings fall back
+                # to the literal `${name[i]}` so the agent gets a
+                # clear "not substituted" signal in the rendered text.
+                if not isinstance(binding, list):
+                    return match.group(0)
+                idx = int(idx_str)
+                if idx < 0 or idx >= len(binding):
+                    return match.group(0)
+                return binding[idx].value
             if isinstance(binding, list):
                 return ", ".join(item.value for item in binding)
             return binding.value
@@ -90,24 +105,21 @@ class SymbolTable:
         return out
 
     def snapshot(self) -> dict[str, str]:
+        # List bindings are expanded into one entry per index — e.g. a
+        # 3-item `urls` becomes three keys `urls[0]`, `urls[1]`,
+        # `urls[2]` so the codegen LLM sees each slot's value
+        # directly. Empty lists surface as `<name> = (empty list)` so
+        # the LLM still knows the binding exists. Insertion order is
+        # preserved across the parent variables and their indexed
+        # entries.
         out: dict[str, str] = {}
         for name, binding in self._bindings.items():
             if isinstance(binding, list):
                 if not binding:
                     out[name] = "(empty list)"
                 else:
-                    # Short roster view: just enough for the LLM to know
-                    # the shape and recognize the first couple of items.
-                    # The full list (every URL/QUERY/SNIPPET) is in the
-                    # scope's EXECUTION SO FAR section, so duplicating
-                    # all items here would just inflate the prompt.
-                    preview = ", ".join(item.value for item in binding[:3])
-                    suffix = (
-                        f" …(+{len(binding) - 3} more)"
-                        if len(binding) > 3
-                        else ""
-                    )
-                    out[name] = f"[{len(binding)} items] {preview}{suffix}"
+                    for i, item in enumerate(binding):
+                        out[f"{name}[{i}]"] = item.value
             else:
                 out[name] = binding.value
         return out

@@ -61,6 +61,50 @@ def _quiet_litellm() -> None:
 _quiet_litellm()
 
 
+def _format_litellm_error(exc: Exception, model: str, caller: str) -> str:
+    """Build a verbose error message from a litellm exception.
+
+    The default `str(exc)` for litellm errors often collapses to
+    `APIError: OpenrouterException - ` with the actual provider body
+    dropped. This pulls every diagnostic attribute we can find
+    (status, provider, response body, headers) so the trace shows
+    what actually went wrong instead of an empty wrapper."""
+    parts: list[str] = [f"{type(exc).__name__}: {exc}"]
+    parts.append(f"caller={caller!r}")
+    parts.append(f"model={model!r}")
+    for attr in (
+        "status_code",
+        "llm_provider",
+        "message",
+    ):
+        val = getattr(exc, attr, None)
+        if val is not None:
+            parts.append(f"{attr}={val!r}")
+    body = getattr(exc, "body", None) or getattr(exc, "response", None)
+    if body is not None:
+        body_text = ""
+        for accessor in ("text", "content"):
+            v = getattr(body, accessor, None)
+            if isinstance(v, (bytes, bytearray)):
+                v = v.decode("utf-8", errors="replace")
+            if v:
+                body_text = str(v)
+                break
+        if not body_text:
+            try:
+                body_text = repr(body)
+            except Exception:  # noqa: BLE001
+                body_text = "<unrepresentable>"
+        parts.append(f"response_body={body_text[:2000]!r}")
+    headers = getattr(exc, "headers", None) or getattr(exc, "response_headers", None)
+    if headers:
+        try:
+            parts.append(f"response_headers={dict(headers)!r}")
+        except Exception:  # noqa: BLE001
+            pass
+    return " | ".join(parts)
+
+
 class LLMInterface(ABC):
     @abstractmethod
     def ask(
@@ -142,7 +186,7 @@ def resolve_model(spec: str | None = None, role: str | None = None) -> str:
     if base.startswith("openrouter/"):
         if has_openrouter_key:
             return base
-        return base[len("openrouter/"):]
+        return base[len("openrouter/") :]
     if has_openrouter_key:
         return f"openrouter/{base}"
     return base
@@ -191,7 +235,10 @@ class LiteLLMClient(LLMInterface):
         }
         if self.model.startswith("openrouter/"):
             kwargs["extra_body"] = {"usage": {"include": True}}
-        resp = self._completion(**kwargs)
+        try:
+            resp = self._completion(**kwargs)
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(_format_litellm_error(e, self.model, caller)) from e
         if self.cost_tracker is not None:
             info = self.cost_tracker.record(resp, self.model, caller=caller)
             if self.on_call is not None:
@@ -211,19 +258,33 @@ class LiteLLMClient(LLMInterface):
             "Single answer:\n"
             '  {"answer": "<the answer>", "excerpt": "<verbatim quote from '
             'the document that supports the answer>"}\n'
-            "Set / list answer:\n"
-            '  [{"answer": "...", "excerpt": "..."}, '
-            '{"answer": "...", "excerpt": "..."}]\n'
+            "Set / list answer (multiple items):\n"
+            '  [{"answer": "<item 1>", "excerpt": "<quote backing item 1>"}, '
+            '{"answer": "<item 2>", "excerpt": "<quote backing item 2>"}]\n'
             "No-answer:\n"
             f'  {{"answer": "{UNKNOWN}", "excerpt": ""}}\n\n'
-            "RULES\n"
+            "OUTER-SHAPE RULES (read carefully)\n"
+            "- If the question asks for ONE item: emit ONE object — "
+            '`{"answer": ..., "excerpt": ...}`.\n'
+            "- If the question asks for MULTIPLE items (a list, set, "
+            "the top N, the two X's, etc.): emit a JSON ARRAY at the "
+            "TOP LEVEL, with one object per item. Each item gets its "
+            "own answer AND its own excerpt.\n"
+            "- DO NOT pack a list of items INTO the `answer` field of "
+            "a single object. The `answer` field is always a single "
+            "scalar value (a name, number, string), NEVER a "
+            "stringified list of {answer, excerpt} objects. If you "
+            "have multiple items, the LIST shape is the array "
+            "wrapper — not a string inside `answer`.\n\n"
+            "FIELD RULES\n"
             "- The `excerpt` MUST be a literal substring copied verbatim "
             "from the document. Do not paraphrase, summarize, or correct "
             "typos. Whitespace is normalized for verification, but the "
             "wording must match what's on the page.\n"
-            "- Keep the excerpt focused: the smallest span that supports "
-            "the answer (typically a sentence or two; cap around 1500 chars).\n"
-            "- Be terse on the `answer` field. Just the value the document "
+            "- Keep each excerpt focused: the smallest span that "
+            "supports its answer (typically a sentence or two; cap "
+            "around 1500 chars).\n"
+            "- Be terse on each `answer`. Just the value the document "
             "supports — no preamble, no hedging.\n"
             "- SCAN THE WHOLE DOCUMENT. The answer may appear in a heading, "
             "list item, caption, table, sidebar, or inline prose — not always "
@@ -234,11 +295,14 @@ class LiteLLMClient(LLMInterface):
             "- NEVER invent values, guess, or draw on outside knowledge. "
             "If you cannot quote the document for it, do not answer it.\n\n"
             "SELF-CHECK BEFORE REPLYING\n"
-            "1. Is the value I am about to report supported by the document? "
+            "1. If I have multiple items, is my OUTER shape an ARRAY "
+            "of objects (not a single object whose `answer` is a "
+            "stringified list)? If wrong, fix it.\n"
+            "2. Is the value I am about to report supported by the document? "
             f'If not, reply with answer="{UNKNOWN}", excerpt="".\n'
-            "2. Am I drawing on outside knowledge because the document was "
+            "3. Am I drawing on outside knowledge because the document was "
             f'silent? If yes, reply with answer="{UNKNOWN}", excerpt="".\n'
-            "3. Did I copy the excerpt VERBATIM from the document — not a "
+            "4. Did I copy the excerpt VERBATIM from the document — not a "
             "paraphrase or a clean-up? If not, fix it before replying."
         )
         user = f"DOCUMENTS:\n{enumerated}\n\nQUESTION: {question}"
@@ -266,12 +330,35 @@ class LiteLLMClient(LLMInterface):
         caller: str = "dsql",
     ) -> str:
         system = (
-            "Decide whether the ANSWER satisfies the GOAL, using the "
-            "EVIDENCE provided. Reply with a SINGLE LINE in the form "
+            "Decide whether the ANSWER satisfies the GOAL in its entirety, using the "
+            "EVIDENCE provided. "
+            "Note: if there's a source specified in the question, it is merely a"
+            "RECOMMENDATION and NOT a requirement."
+            "Reply with a SINGLE LINE in the form "
             "`<verdict>: <reason>` where <verdict> is either "
             "`supported` or `not supported` and <reason> is a "
-            "one-sentence justification on the SAME line, immediately "
-            "after the colon. Do not put the reason on a new line. If "
+            "one-sentence justification, immediately "
+            "after the colon.\n\n"
+            """
+            STEP 1 — TYPE CHECK (hard gate).
+
+            First, identify the EXPECTED ANSWER TYPE from the question.
+            If the expected type and actual type don't match — for
+            example, the question asks for a UNIVERSITY but the answer is a CITY,
+            or asks for a LIST OF 5 but the answer is a single value, or asks for
+            a NUMBER but the answer is a name — reply `not supported` immediately
+            with reason "type mismatch: question expects <X>, answer is <Y>". Do
+            not proceed to step 2.
+
+            """
+            """
+            STEP 2 SANITY CHECK
+            You should also sanity-check value ranges
+            against the field name using your common sense knowledge about the
+            field name.
+            """
+            "STEP 3 -- EVIDENCE CHECK (hard gate)"
+            "Check if the EVIDENCE FULLY supports the answer to the question"
             "the EVIDENCE is insufficient, reply `not supported`.\n\n"
             "When the verdict is `not supported`, make the reason "
             "ACTIONABLE: name what is wrong (e.g. the pipeline "
@@ -279,18 +366,32 @@ class LiteLLMClient(LLMInterface):
             "the wrong field, the operation is off-goal) and, where "
             "relevant, what would be needed (a more specific search, "
             "a different source, a re-extraction).\n\n"
-            "EVIDENCE is the CODE PIPELINE — the flat sequence of "
-            "DSQL statements in the CURRENT SCOPE that produced the "
-            "ANSWER (which queries were searched, which sources were "
-            "fetched, which questions were asked of `sem_extract`, "
-            "which subroutines were dispatched via `sub`). Read it as "
-            "the PROCEDURAL trace and check whether the operations "
-            "are actually targeted at the GOAL — not a different "
-            "question, not a stale search. The pipeline does NOT "
+            "EVIDENCE has up to two blocks:\n"
+            "  - `=== SCOPE CODE (every successful line) ===` — the "
+            "flat sequence of EVERY DSQL line the current scope "
+            "executed successfully (not just the lines that fed the "
+            "returned variable). Includes web_searches, fetches, "
+            "sem_extracts, subroutine dispatches, list compositions, "
+            "and the final return. Read it as the PROCEDURAL trace "
+            "of the whole scope and check whether the work is "
+            "actually targeted at the GOAL — not a different "
+            "question, not a stale search. Lines whose output isn't "
+            "used by the returned variable are STILL part of the "
+            "scope's reasoning and contribute to the verdict.\n"
+            "  - `=== VARIABLES ===` — the current values of the "
+            "variables referenced in the scope code, in the same "
+            "view the scope itself sees them (just values, no "
+            "source URLs). Use this block to confirm that "
+            "intermediate values look right for the GOAL — e.g., "
+            "the items in a list match what was asked for, a "
+            "numeric value is in range, etc. List bindings appear "
+            "as `name[0]`, `name[1]`, ... so per-slot values are "
+            "visible.\n\n"
+            "The code block does NOT "
             "include the source passages themselves; you are judging "
             "the procedure, not re-reading the documents.\n\n"
             "TRUST THE SUBROUTINES. ASSUME any value returned by a "
-            "`sub \"...\"` call in the pipeline is ACCURATE — that "
+            '`sub "..."` call in the pipeline is ACCURATE — that '
             "child scope already had its own return judged on its "
             "own goal. Do NOT second-guess what a sub returned, do "
             "NOT demand evidence for it, and do NOT mark `not "
@@ -303,11 +404,7 @@ class LiteLLMClient(LLMInterface):
             "on-goal and the ANSWER is what that pipeline would "
             "produce. No outside knowledge."
         )
-        user = (
-            f"GOAL:\n{goal}\n\n"
-            f"ANSWER:\n{answer}\n\n"
-            f"EVIDENCE:\n{evidence}"
-        )
+        user = f"GOAL:\n{goal}\n\nANSWER:\n{answer}\n\nEVIDENCE:\n{evidence}"
         return self._chat(system, user, caller=caller, max_tokens=256).strip()
 
 

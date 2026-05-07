@@ -50,6 +50,11 @@ def _dsql(**kw):
     return DsqlAgent(**kw)
 
 
+def _leeuwen(**kw):
+    from ds.agents.leeuwen import LeeuwenAgent
+    return LeeuwenAgent(**kw)
+
+
 def _pick_search_provider():
     import os
     if os.environ.get("GOOGLE_AIS_API_KEY"):
@@ -73,3 +78,4 @@ register_agent("dummy", _dummy)
 register_agent("deep-research", _deep_research)
 register_agent("sundae", _sundae)
 register_agent("dsql", _dsql)
+register_agent("leeuwen", _leeuwen)

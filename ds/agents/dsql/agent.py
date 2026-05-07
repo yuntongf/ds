@@ -40,6 +40,15 @@ class DsqlAgent(Agent):
     model: str | None = None
     code_gen_model: str | None = None
     semantic_model: str | None = None
+    # Path to a SQLite FTS5 Wikipedia index (built via monaco's
+    # `build_fts5_index.py`). When set, dsql swaps Firecrawl out for
+    # a local-only retrieval backend: search reads the index, fetch
+    # only resolves `wiki://<title>` URLs and rejects http(s) — closes
+    # the loop on benchmarks like MoNaCo where the eval is grounded
+    # in a fixed Wikipedia snapshot. Falls back to the
+    # `DSQL_WIKI_INDEX_DB` env var; both `None` => Firecrawl as today.
+    # Explicit `search=` / `fetcher=` injection still wins over both.
+    wiki_index_db: str | None = None
     sinks: list[LogSink] | None = None
     log_file: str | None = None
     quiet: bool = False
@@ -72,8 +81,7 @@ class DsqlAgent(Agent):
                 cost_tracker=self._cost_tracker,
                 on_call=self._emit_llm_call,
             )
-        search = self.search or _default_search()
-        fetcher = self.fetcher or _default_fetcher()
+        search, fetcher = self._resolve_search_and_fetcher()
         downloader = self.downloader or HttpDownloader()
         sandbox = self.sandbox or SubprocessSandbox()
         primitives = PrimitiveSet(
@@ -90,20 +98,23 @@ class DsqlAgent(Agent):
             max_calls=30,
             max_lines_per_turn=0,
             # Per-depth overrides. Keys are INTERPRETER depths:
-            #   1 = d=0 Decomposer    (LLM entry; plans hops)
-            #   2 = d=1 Executor      (primitives; may `sub` once or fan-out via for-loop)
-            #   3 = d=2 Sub-Executor  (terminal; primitives only, no further sub)
-            max_calls_per_depth={1: 5, 2: 30, 3: 20},
+            #   1 = d=0 Decomposer    (LLM entry; plans hops, dispatches subs)
+            #   2 = d=1 Executor      (joint-first; falls back to sub/for_loop)
+            #   3 = d=2 Sub-Executor  (terminal; primitives only, no `sub`)
+            max_calls_per_depth={1: 10, 2: 20, 3: 20},
             # Decomposer (depth 1) gets a generous cap because it
             # emits the WHOLE plan in one turn — every hop's `sub` plus
-            # local composition lines and the final `return`.
-            max_lines_per_turn_per_depth={1: 12, 2: 4, 3: 5},
-            max_depth=3,  # blocks `sub` at depth 3 — Sub-Executor cannot recurse
+            # local composition lines and the final `return`. Mid-
+            # Executor (depth 2) needs slack to emit a joint-source
+            # attempt AND, on a separate turn, a fan-out plan when the
+            # joint path fails. Sub-Executor (depth 3) is leaf — just
+            # primitives, so the same tight cap as the old Executor.
+            max_lines_per_turn_per_depth={1: 12, 2: 8, 3: 5},
+            max_depth=3,  # allows sub at depth ≤ 2; blocks at depth 3
             # Per-scope cap on `sub` fan-out, keyed by interpreter
-            # depth. Empty = no cap; the Decomposer (depth 1) and
-            # Executor (depth 2) can spawn freely up to their turn
-            # budget. Wire a cap here if a layer starts over-spawning,
-            # e.g. `{2: 4}` to limit the Executor to 4 sibling subs.
+            # depth. Empty = no cap; both spawning depths (1, 2) can
+            # fan out freely up to their turn budgets. Wire a cap here
+            # if a layer starts over-spawning, e.g. `{1: 6, 2: 6}`.
             max_child_subs_per_depth={},
             max_consecutive_repeat_failures=2,
             # Inside-scope rendering: only the last N non-comment
@@ -121,6 +132,44 @@ class DsqlAgent(Agent):
             sink=self._sink,
             cost_tracker=self._cost_tracker,
         )
+
+    def _resolve_search_and_fetcher(self) -> tuple[SearchProvider, Fetcher]:
+        """Pick the retrieval backend.
+
+        Resolution order, applied independently to `search` and `fetcher`:
+          1. Explicit `self.search` / `self.fetcher` — wins outright (test
+             fixtures, custom wiring).
+          2. Local Wikipedia, when `self.wiki_index_db` or
+             `DSQL_WIKI_INDEX_DB` points at a built FTS5 index — used for
+             snapshot-grounded benchmarks (MoNaCo) where live web access
+             would compromise the eval.
+          3. The `_default_search` / `_default_fetcher` factories
+             (Firecrawl when its API key is set, mock/http otherwise).
+
+        Search and fetcher share ONE `FTS5WikiCorpus` instance so the
+        SQLite connection pool isn't duplicated and the open-DB banner
+        only fires once per `setup`.
+        """
+        wiki_db = self.wiki_index_db or os.environ.get("DSQL_WIKI_INDEX_DB")
+        local_corpus = None
+        if wiki_db and (self.search is None or self.fetcher is None):
+            from .local_wiki import FTS5WikiCorpus
+            local_corpus = FTS5WikiCorpus(wiki_db)
+        if self.search is not None:
+            search: SearchProvider = self.search
+        elif local_corpus is not None:
+            from .local_wiki import LocalWikipediaSearch
+            search = LocalWikipediaSearch(wiki_db, corpus=local_corpus)
+        else:
+            search = _default_search()
+        if self.fetcher is not None:
+            fetcher: Fetcher = self.fetcher
+        elif local_corpus is not None:
+            from .local_wiki import LocalWikipediaFetcher
+            fetcher = LocalWikipediaFetcher(wiki_db, corpus=local_corpus)
+        else:
+            fetcher = _default_fetcher()
+        return search, fetcher
 
     def _emit_llm_call(self, info: dict) -> None:
         if self._sink is not None:

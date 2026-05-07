@@ -22,6 +22,52 @@ class ParseError(Exception):
 
 
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# Head of a `return <ident>(...` payload — used to detect the
+# auto-bind sugar branch in `_expand_return_with_call`. Matching only
+# the head (not the full call) keeps the regex simple; the actual arg
+# parsing happens later through the normal call-parser path.
+_RETURN_CALL_HEAD_RE = re.compile(r"^[A-Za-z_]\w*\s*\(")
+
+
+# Smart / curly Unicode quote characters — small models occasionally
+# emit these in DSQL output (especially after long prose-heavy
+# comments) and the parser only recognizes ASCII `"` / `'` at string
+# boundaries. Normalize to the ASCII equivalents at the entry of
+# `Parser.parse` so a stray `“` or `’` doesn't yield "expected
+# identifier" downstream. The mapping covers double, single, and
+# low-9 variants used by Word-style auto-correct.
+_SMART_QUOTE_MAP = {
+    "\u201c": '"',  # LEFT DOUBLE QUOTATION MARK
+    "\u201d": '"',  # RIGHT DOUBLE QUOTATION MARK
+    "\u201e": '"',  # DOUBLE LOW-9 QUOTATION MARK
+    "\u201f": '"',  # DOUBLE HIGH-REVERSED-9 QUOTATION MARK
+    "\u2018": "'",  # LEFT SINGLE QUOTATION MARK
+    "\u2019": "'",  # RIGHT SINGLE QUOTATION MARK
+    "\u201a": "'",  # SINGLE LOW-9 QUOTATION MARK
+    "\u201b": "'",  # SINGLE HIGH-REVERSED-9 QUOTATION MARK
+    "\u00ab": '"',  # LEFT-POINTING DOUBLE ANGLE QUOTATION MARK
+    "\u00bb": '"',  # RIGHT-POINTING DOUBLE ANGLE QUOTATION MARK
+    "\u2032": "'",  # PRIME
+    "\u2033": '"',  # DOUBLE PRIME
+}
+_SMART_QUOTE_TRANSLATION = str.maketrans(_SMART_QUOTE_MAP)
+
+
+def _normalize_smart_quotes(source: str) -> str:
+    """Replace Unicode "smart" quotation marks with the ASCII
+    equivalents the parser recognizes at string boundaries.
+
+    Applied as a single pass at the start of `Parser.parse`. The
+    substitution touches BOTH delimiter and content positions — when a
+    smart quote sits inside a string body it'll also become an ASCII
+    `"` / `'`, which downstream needs to escape (`\\"`). The cost
+    of that edge case is the same content already trips the existing
+    backslash-escape rules, so the rare "smart-quoted prose inside a
+    DSQL string" case fails the same way it would have before. The
+    win is the dominant case: an LLM that types `web_search(“foo”)`
+    now parses cleanly instead of failing with `expected identifier`.
+    """
+    return source.translate(_SMART_QUOTE_TRANSLATION)
 
 
 # Python string-prefix letters (raw, bytes, formatted, unicode). The
@@ -196,7 +242,9 @@ class _Cursor:
 
 class Parser:
     def parse(self, source: str) -> Program:
+        source = _normalize_smart_quotes(source)
         logical = list(self._logical_lines(source))
+        logical = self._expand_return_with_call(logical)
         lines: list[Line] = []
         for line_num, raw, trailing_comment in logical:
             stripped = raw.strip()
@@ -204,6 +252,49 @@ class Parser:
                 continue
             lines.append(self._parse_line(stripped, line_num, trailing_comment))
         return Program(lines=lines)
+
+    @staticmethod
+    def _expand_return_with_call(
+        logical: list[tuple[int, str, str | None]],
+    ) -> list[tuple[int, str, str | None]]:
+        """Sugar: rewrite `return <call>(...)` into a pair of logical
+        lines — `__return_value_N = <call>(...)` followed by
+        `return __return_value_N`. Lets the LLM write `return
+        list(urls[3], urls[4])` (or any primitive call) directly
+        instead of being forced to bind a throwaway variable on its
+        own line first.
+
+        The bare-variable case `return ans` is left untouched — it
+        falls through the existing return parser and is the canonical
+        shape. Bare `return` (forfeit) likewise. Detection: a `return`
+        line whose payload matches `<ident>(...` — if a `(` follows
+        the next identifier, treat the rest as a call expression and
+        expand. The synthetic name embeds the source line number so
+        each rewrite is unique within a program AND traceable back to
+        the source location in error messages. Trailing comments
+        attach to the outer `return` (where the user wrote them); the
+        synthetic bind line carries no comment.
+
+        Multi-line calls are handled because `_logical_lines` already
+        joined continuation lines before this pass runs — so `return
+        list(\\n a,\\n b,\\n)` arrives here as a single logical line.
+        """
+        out: list[tuple[int, str, str | None]] = []
+        for entry in logical:
+            line_num, raw, trailing_comment = entry
+            stripped = raw.strip()
+            if not stripped.startswith("return "):
+                out.append(entry)
+                continue
+            after = stripped[len("return "):].strip()
+            if not _RETURN_CALL_HEAD_RE.match(after):
+                out.append(entry)
+                continue
+            tmp = f"__return_value_{line_num}"
+            indent = raw[: len(raw) - len(raw.lstrip())]
+            out.append((line_num, f"{indent}{tmp} = {after}", None))
+            out.append((line_num, f"{indent}return {tmp}", trailing_comment))
+        return out
 
     def _logical_lines(
         self, source: str

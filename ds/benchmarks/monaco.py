@@ -9,7 +9,7 @@ import json
 import re
 from typing import Any
 
-from ds.config import get_monaco_jsonl
+from ds.config import get_monaco_jsonl, get_monaco_wiki_index_db
 from ds.evaluator import EvalResult, SequentialEvaluator
 from ds.question import BenchmarkQuestion
 from ds.registry import register_benchmark
@@ -207,6 +207,19 @@ class MonacoBenchmark:
 
     def evaluator(self) -> MonacoEvaluator:
         return MonacoEvaluator()
+
+    def agent_kwargs(self) -> dict[str, Any]:
+        """Point retrieval-aware agents at the local Wikipedia FTS5
+        index when one is configured/present. MoNaCo grades against
+        a fixed snapshot, so live web search would mix in non-snapshot
+        sources and confound the eval. When no index is found we
+        return an empty dict — the agent falls back to its default
+        backend (Firecrawl, for dsql) and the eval still runs, just
+        with the usual caveat about retrieval drift."""
+        db = get_monaco_wiki_index_db()
+        if db is None:
+            return {}
+        return {"wiki_index_db": str(db)}
 
 
 register_benchmark(MonacoBenchmark())

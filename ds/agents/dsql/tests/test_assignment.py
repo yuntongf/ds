@@ -107,7 +107,11 @@ def test_unknown_scalar_fails():
     assert "UNKNOWN" in out.error
 
 
-def test_unknown_in_a_list_item_fails():
+def test_partial_unknown_in_list_passes_but_all_unknown_fails():
+    """Per-item UNKNOWN is allowed in list bindings — failed for-loop
+    iterations leave UNKNOWN sentinels in their slot to keep the
+    output positionally aligned with the input. The check only fails
+    when EVERY item is UNKNOWN (the list carries no usable values)."""
     chk = AssignmentChecker(_llm())
     line = PrimitiveLine(
         variable="items",
@@ -117,14 +121,22 @@ def test_unknown_in_a_list_item_fails():
             Arg(kind="ref", value="page"),
         ],
     )
-    binding = [
+    # Mixed: one UNKNOWN slot, at least one usable item — passes.
+    mixed = [
         Entity(value="A", sources=[_src("https://a", "doc")]),
         Entity(value="UNKNOWN", sources=[_src("https://a", "doc")]),
     ]
-    out = chk.check(line, binding)
-    assert not out.passed
-    assert "UNKNOWN" in out.error
-    assert "[1]" in out.error
+    out_mixed = chk.check(line, mixed)
+    assert out_mixed.passed
+
+    # All-UNKNOWN: no usable values — fails.
+    all_unknown = [
+        Entity(value="UNKNOWN", sources=[_src("https://a", "doc")]),
+        Entity(value="UNKNOWN", sources=[_src("https://b", "doc")]),
+    ]
+    out_all = chk.check(line, all_unknown)
+    assert not out_all.passed
+    assert "UNKNOWN" in out_all.error
 
 
 def test_check_does_not_call_llm():

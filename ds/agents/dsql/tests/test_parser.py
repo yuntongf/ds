@@ -88,9 +88,19 @@ def test_return_rejects_string_literal():
         Parser().parse('return "Iceland"')
 
 
-def test_return_rejects_call_expression():
-    with pytest.raises(ParseError, match="Trailing content"):
-        Parser().parse("return foo(bar)")
+def test_return_with_call_is_now_sugar_for_autobind_plus_return():
+    """`return foo(bar)` used to be rejected with "Trailing content"
+    — the user had to bind a throwaway variable first. As of the
+    auto-bind sugar pass it's now accepted: the parser rewrites it
+    into `__return_value_N = foo(bar)` + `return __return_value_N`.
+    Two lines come out the other side."""
+    program = Parser().parse("return foo(bar)")
+    assert len(program.lines) == 2
+    bind, ret = program.lines
+    assert isinstance(bind, PrimitiveLine)
+    assert bind.function_name == "foo"
+    assert isinstance(ret, ReturnLine)
+    assert ret.variable == bind.variable
 
 
 def test_parses_primitive_with_args():
@@ -519,3 +529,180 @@ def test_parses_standalone_assert_lines():
     assert a2.kind == "semantic"
     assert "${drummer}" in a2.expression
     assert "is a person" in a2.expression
+
+
+# ── Smart-quote tolerance ────────────────────────────────────────────────
+
+
+def test_parser_normalizes_curly_double_quotes_at_string_boundaries():
+    """Small models occasionally emit Unicode `“…”` instead of ASCII
+    `"…"`. The parser must normalize at entry — without this, a
+    string-arg position with a curly opening quote falls through the
+    `cursor.peek() == '"'` branch and bails with "expected identifier",
+    which was the actual failure mode observed on a MoNaCo run."""
+    code = "urls = web_search(\u201cAndrew Jackson Jihad drummer\u201d, 10)"
+    program = Parser().parse(code)
+    assert len(program.lines) == 1
+    line = program.lines[0]
+    assert isinstance(line, PrimitiveLine)
+    assert line.function_name == "web_search"
+    # The string content survives intact; only the delimiters were
+    # normalized.
+    assert line.args[0].kind == "string"
+    assert line.args[0].value == "Andrew Jackson Jihad drummer"
+    assert line.args[1].value == "10"
+
+
+def test_parser_normalizes_smart_quotes_in_multi_line_program():
+    """End-to-end: a program with smart quotes both in comments and at
+    arg positions parses cleanly. Mirrors what the LLM actually emitted
+    in the trace that motivated the fix."""
+    code = (
+        "    # Note: targeting "
+        "\u201cAndrew Jackson Jihad\u201d-related credits.\n"
+        "    urls = web_search(\u201cband drummer credits\u201d, 10)\n"
+        "    pages = fetch(urls)\n"
+        "    answer = sem_extract("
+        "\u201cIdentify the drummer.\u201d, pages)\n"
+        "    return answer\n"
+    )
+    program = Parser().parse(code)
+    assert len(program.lines) == 4
+    assert isinstance(program.lines[0], PrimitiveLine)
+    assert program.lines[0].function_name == "web_search"
+    assert program.lines[0].args[0].value == "band drummer credits"
+    assert isinstance(program.lines[2], PrimitiveLine)
+    assert program.lines[2].args[0].value == "Identify the drummer."
+
+
+def test_parser_routes_curly_single_quotes_to_clearer_error():
+    """`‘…’` becomes `'…'` after normalization — and DSQL has always
+    rejected single-quoted strings. The point of normalization here is
+    NOT to accept single-quoted strings (we still don't); it's to
+    surface the actionable "use double quotes" message instead of the
+    opaque "expected identifier" message the unnormalized smart quote
+    produced."""
+    code = "x = python(\u2018print(1)\u2019)"
+    try:
+        Parser().parse(code)
+    except ParseError as e:
+        assert "single-quoted strings are not supported" in str(e)
+        return
+    raise AssertionError("expected single-quoted-string parse error")
+
+
+def test_parser_normalizes_other_curly_quote_variants():
+    """The normalization map covers more than just left/right double
+    quotes — low-9 variants (Word auto-correct), prime / double-prime
+    marks, and angle quotes also appear from time to time. They all
+    route to the ASCII equivalents so a single hook handles every
+    flavor of smart-quoted string an LLM might emit."""
+    # DOUBLE LOW-9 QUOTATION MARK (U+201E) opening, regular RIGHT
+    # double quote closing — the kind of mismatched pair Word produces
+    # when "smart quotes" is half-on.
+    code = "x = python(\u201eprint(1)\u201d)"
+    program = Parser().parse(code)
+    assert len(program.lines) == 1
+    assert program.lines[0].args[0].value == "print(1)"
+
+
+# ── `return <call>` sugar ────────────────────────────────────────────────
+
+
+def test_return_with_list_call_expands_to_autobind_plus_return():
+    """`return list(urls[3], urls[4])` is sugar — the parser rewrites
+    it into a synthetic auto-bind line plus a `return <synthetic>`.
+    The LLM doesn't need to invent a throwaway variable name on its
+    own line first."""
+    code = "return list(urls[3], urls[4])"
+    program = Parser().parse(code)
+    assert len(program.lines) == 2
+    bind, ret = program.lines
+    assert isinstance(bind, PrimitiveLine)
+    assert bind.function_name == "list"
+    assert bind.variable.startswith("__return_value_")
+    assert [a.value for a in bind.args] == ["urls", "urls"]
+    assert [a.index for a in bind.args] == [3, 4]
+    assert isinstance(ret, ReturnLine)
+    # The auto-bind name on the PrimitiveLine MUST be the same name
+    # the ReturnLine references — otherwise the runtime can't find
+    # the value at return time.
+    assert ret.variable == bind.variable
+
+
+def test_return_with_call_works_for_any_primitive():
+    """The sugar isn't `list`-specific — any `return <ident>(...)` is
+    valid (`return python(...)`, `return wiki_fetch(...)`, etc.).
+    Whatever primitive the agent picks gets auto-bound and returned."""
+    code = 'return python("print(42)")'
+    program = Parser().parse(code)
+    assert len(program.lines) == 2
+    bind, ret = program.lines
+    assert isinstance(bind, PrimitiveLine)
+    assert bind.function_name == "python"
+    assert isinstance(ret, ReturnLine)
+    assert ret.variable == bind.variable
+
+
+def test_bare_return_variable_still_parses_unchanged():
+    """`return ans` (the canonical bare-variable form) must still
+    produce a single ReturnLine — no auto-bind. This is the
+    fall-through path the existing return-judge depends on."""
+    code = "return ans"
+    program = Parser().parse(code)
+    assert len(program.lines) == 1
+    line = program.lines[0]
+    assert isinstance(line, ReturnLine)
+    assert line.variable == "ans"
+
+
+def test_bare_return_for_forfeit_still_parses_unchanged():
+    """Bare `return` (no payload) is the scope-forfeit form. The
+    sugar must not match this — there's no `<ident>(` after `return`,
+    so the rewrite is skipped and the existing forfeit path runs."""
+    code = "return"
+    program = Parser().parse(code)
+    assert len(program.lines) == 1
+    line = program.lines[0]
+    assert isinstance(line, ReturnLine)
+    assert line.variable == ""
+
+
+def test_return_call_expansion_attaches_trailing_comment_to_return():
+    """When the user writes `return list(a, b)  # final answer`, the
+    trailing comment annotates the return statement (the user's
+    intent), not the auto-bind line."""
+    source = (
+        "a = python(\"print('a')\")\n"
+        "b = python(\"print('b')\")\n"
+        "return list(a, b)  # the answer\n"
+    )
+    program = Parser().parse(source)
+    assert len(program.lines) == 4
+    bind = program.lines[2]
+    ret = program.lines[3]
+    assert isinstance(bind, PrimitiveLine)
+    assert bind.comment is None
+    assert isinstance(ret, ReturnLine)
+    assert ret.comment == "the answer"
+
+
+def test_return_call_with_smart_quotes_in_preceding_comments():
+    """End-to-end on the LLM-emitted snippet that motivated this fix
+    — preceding comments contain smart quotes (which the
+    smart-quote-normalization pass handles), and the return line
+    contains `list(urls[3], urls[4])` (which the auto-bind sugar
+    handles). Both fixes have to compose."""
+    code = (
+        "                # From urls[3] snippet: \u201cCheck out the new alt rock track \u2018Dopamine\u2019\u201d\n"
+        "                # From urls[4] snippet: \u201cDiscover an exciting drum cover of \u2018Bang Bang\u2019\u201d\n"
+        "                return list(urls[3], urls[4])\n"
+    )
+    program = Parser().parse(code)
+    assert len(program.lines) == 2
+    bind, ret = program.lines
+    assert isinstance(bind, PrimitiveLine)
+    assert bind.function_name == "list"
+    assert isinstance(ret, ReturnLine)
+    assert ret.variable == bind.variable
+

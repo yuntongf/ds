@@ -34,6 +34,9 @@ class CostTracker:
             "completion_tokens": completion,
             "total_tokens": total,
             "cost": cost,
+            # Cumulative cost across every call recorded on this
+            # tracker so far (after this call has been counted in).
+            "total_cost": self.total_cost,
         }
 
     def summary(self) -> dict[str, Any]:

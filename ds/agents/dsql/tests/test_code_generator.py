@@ -288,3 +288,104 @@ def test_gives_up_after_max_retries():
     except CodeGenerationError:
         return
     raise AssertionError("expected CodeGenerationError")
+
+
+# ── Three-layer hierarchy: Decomposer → Executor → Sub-Executor ──────────
+
+
+def test_three_layers_registered():
+    """The hierarchy is now `Decomposer (d=0) → Executor (d=1) →
+    Sub-Executor (d=2)` — three distinct LayerSpec entries. The
+    Executor sits between the planner and the leaf executor and is
+    where the joint-first / fan-out-fallback heuristic lives."""
+    from ds.agents.dsql.code_generator import _LAYERS
+
+    assert set(_LAYERS) == {0, 1, 2}
+    assert _LAYERS[0].name == "Decomposer"
+    assert _LAYERS[1].name == "Executor"
+    assert _LAYERS[2].name == "Sub-Executor"
+
+
+def test_executor_can_spawn_subs_and_for_loops():
+    """The middle Executor (d=1) is no longer terminal — it has `sub`
+    and `for_loop` so it can fall back to per-entity fan-out when the
+    joint-source attempt fails. Without these tools the heuristic
+    couldn't be expressed at all."""
+    from ds.agents.dsql.code_generator import _LAYERS
+
+    assert "sub" in _LAYERS[1].tools
+    assert "for_loop" in _LAYERS[1].tools
+
+
+def test_sub_executor_is_terminal():
+    """The Sub-Executor (d=2) is the new leaf — primitives only, no
+    `sub`. This pushes `max_depth` to 3 in the interpreter so spawning
+    is allowed at d=2 (Executor) but blocked at d=3 (Sub-Executor)."""
+    from ds.agents.dsql.code_generator import _LAYERS
+
+    assert "sub" not in _LAYERS[2].tools
+    assert "for_loop" not in _LAYERS[2].tools
+    # Primitives + return — same shape as the old terminal Executor.
+    assert "primitive:web_search" in _LAYERS[2].tools
+    assert "primitive:fetch" in _LAYERS[2].tools
+    assert "primitive:sem_extract" in _LAYERS[2].tools
+    assert "return" in _LAYERS[2].tools
+
+
+def test_executor_role_text_emphasizes_joint_first_then_fanout():
+    """The Executor's prompt has to instruct the LLM to TRY a single
+    joint source first and only fall back to `sub` / `for_loop` when
+    that fails — that's the entire point of the new layer. Sanity-
+    check the role text carries that contract."""
+    from ds.agents.dsql.code_generator import _LAYERS
+
+    role = _LAYERS[1].role_text.lower()
+    assert "joint" in role
+    assert "fall back" in role or "fallback" in role
+    assert "sub" in role
+    # The cardinal rule the Decomposer also follows — one joint
+    # sem_extract over N per-entity subs whenever both can answer.
+    assert "joint sem_extract" in role
+
+
+def test_layer_spec_for_maps_interp_depth_to_user_layer():
+    """`_layer_spec_for` converts interpreter depth (1-based) to the
+    user-facing layer (0-based). Confirm the new 3-row mapping is
+    correct end-to-end so a depth-2 codegen call routes to the
+    Executor (not the Sub-Executor)."""
+    from ds.agents.dsql.code_generator import _layer_spec_for
+
+    assert _layer_spec_for(1).name == "Decomposer"
+    assert _layer_spec_for(2).name == "Executor"
+    assert _layer_spec_for(3).name == "Sub-Executor"
+    # Beyond the deepest defined layer falls back to the leaf so a
+    # bug in interpreter depth tracking doesn't crash codegen.
+    assert _layer_spec_for(99).name == "Sub-Executor"
+
+
+def test_default_interpreter_config_allows_three_layers():
+    """The agent's default `InterpreterConfig` has to permit subs at
+    d=2 (so the Executor can fan out to Sub-Executors) and block them
+    at d=3. `max_depth=3` is the explicit guard."""
+    from ds.agents.dsql.agent import DsqlAgent
+
+    agent = DsqlAgent(quiet=True)
+    # Don't `setup()` (would build LLM clients); inspect the default
+    # config the constructor wires onto the agent instance.
+    # The defaults live inside `setup`, so we re-read them via the
+    # InterpreterConfig the agent builds. Simpler: stub LLM and run
+    # setup, then inspect.
+    from ds.agents.dsql.interfaces.llm import CallableLLM
+
+    agent.llm = CallableLLM(
+        ask_fn=lambda q, d: "",
+        generate_fn=lambda p: "",
+        judge_fn=lambda c, e: "",
+    )
+    agent.setup()
+    assert agent._interpreter is not None
+    cfg = agent._interpreter.config
+    assert cfg.max_depth == 3
+    # Per-depth caps cover all three LLM-driven scopes.
+    assert set(cfg.max_calls_per_depth) == {1, 2, 3}
+    assert set(cfg.max_lines_per_turn_per_depth) == {1, 2, 3}
