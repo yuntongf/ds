@@ -207,6 +207,66 @@ def test_failure_cascades_within_perturbation_only(monkeypatch):
     assert cancelled_events
 
 
+def test_empty_answer_cascades_within_perturbation(monkeypatch):
+    """Order-0 returns an empty answer (budget exhausted, never
+    committed) → order-1 in the same perturbation is cancelled with
+    reason='upstream hop returned empty answer'. The empty-answer hop
+    itself stays `status="ok"` so its partial trace still feeds the
+    merged-DAG analyzer."""
+    stub = _ProposerStub(answers={"A0": "", "A1": "x"})
+    _patch_react(monkeypatch, stub)
+    plans = [_plan(0, (0, "A0"), (1, "A1"), hint="A")]
+    rec = RecordingLogger()
+    result = execute_plans(
+        plans,
+        "root?",
+        llm=StubLLM(),
+        primitives=PrimitiveSet(llm=StubLLM()),
+        budget_factory=Budget,
+        logger=rec,
+    )
+    by_goal = {r.job.goal: r for r in result.job_results}
+    # The empty hop kept its trace and "ok" status — its calls (search,
+    # fetch, extract that ran before exhaustion) still feed reconcile.
+    assert by_goal["A0"].status == "ok"
+    assert by_goal["A0"].trace is not None
+    # The downstream hop is cancelled because chaining on "" is useless.
+    assert by_goal["A1"].status == "cancelled"
+    assert by_goal["A1"].error == "upstream hop returned empty answer"
+    cancelled_events = [
+        e for e in rec.events
+        if e.kind == "job.cancelled" and e.data.get("goal") == "A1"
+    ]
+    assert cancelled_events
+    assert cancelled_events[0].data["reason"] == "upstream hop returned empty answer"
+
+
+def test_empty_answer_cascade_isolated_to_perturbation(monkeypatch):
+    """Perturbation A's order-0 returns empty → A's order-1 cancelled.
+    Perturbation B is untouched."""
+    stub = _ProposerStub(answers={"A0": "", "A1": "x", "B0": "y", "B1": "z"})
+    _patch_react(monkeypatch, stub)
+    plans = [
+        _plan(0, (0, "A0"), (1, "A1"), hint="A"),
+        _plan(1, (0, "B0"), (1, "B1"), hint="B"),
+    ]
+    result = execute_plans(
+        plans,
+        "root?",
+        llm=StubLLM(),
+        primitives=PrimitiveSet(llm=StubLLM()),
+        budget_factory=Budget,
+        logger=RecordingLogger(),
+    )
+    by_goal = {r.job.goal: r.status for r in result.job_results}
+    assert by_goal == {
+        "A0": "ok",
+        "A1": "cancelled",
+        "B0": "ok",
+        "B1": "ok",
+    }
+
+
 def test_cancelled_jobs_have_no_trace_in_returned_traces(monkeypatch):
     stub = _ProposerStub(
         answers={"A0": "x", "B0": "y"},

@@ -403,127 +403,205 @@ def test_format_llm_call_matches_dsql_layout():
     assert "[p1]" in s
 
 
-def test_format_cluster_judge_renders_input_and_verdict():
-    """The cluster.judge event should render both the candidate values
-    + their sources (input) and the verdict (output) so the operator
-    can debug the judge's pick."""
+def test_format_dag_dump_renders_all_layers_in_order():
+    """The dag.dump event renders SEARCH → FETCH → EXTRACT sections,
+    with every super-node listed under its layer header."""
     s = format_event(
         LogEvent(
-            "cluster.judge",
+            "dag.dump",
             {
-                "intent": "Q: who drummed for X 2016-2021",
-                "candidates": [
+                "n_search": 1, "n_fetch": 2, "n_extract": 1,
+                "search": [
                     {
-                        "value": "Eliza Enman-McDaniel",
-                        "sources": ["https://wiki/the-beaches"],
-                    },
-                    {
-                        "value": "Kylie Miller",
-                        "sources": ["https://blog-a.example.com/x"],
+                        "id": "search:a1b2c3d4",
+                        "kind": "search",
+                        "n_members": 3,
+                        "inputs": [],
+                        "queries": ["pluto", "pluto dwarf"],
+                        "n_result_urls": 5,
                     },
                 ],
-                "verdict": {
-                    "value": "Eliza Enman-McDaniel",
-                    "confidence": "high",
-                    "reason": "Wikipedia is more reliable",
-                },
-                "raw_response": '{"value":"Eliza Enman-McDaniel",...}',
-                "parse_error": None,
+                "fetch": [
+                    {
+                        "id": "fetch:11111111",
+                        "kind": "fetch",
+                        "n_members": 3,
+                        "inputs": ["search:a1b2c3d4"],
+                        "url": "https://wiki/pluto",
+                        "bodies_disagree": False,
+                    },
+                    {
+                        "id": "fetch:22222222",
+                        "kind": "fetch",
+                        "n_members": 1,
+                        "inputs": [],
+                        "url": "https://nasa.gov/pluto",
+                        "bodies_disagree": True,
+                    },
+                ],
+                "extract": [
+                    {
+                        "id": "extract:99999999",
+                        "kind": "extract",
+                        "n_members": 2,
+                        "inputs": ["fetch:11111111"],
+                        "prompt": "kind of object",
+                        "value": "dwarf planet",
+                        "is_unknown": False,
+                        "members_disagree": False,
+                        "distinct_values": [],
+                    },
+                ],
             },
         )
     )
-    assert "[judge]" in s
-    assert "cand[0]:" in s and "cand[1]:" in s
-    assert "Eliza Enman-McDaniel" in s and "Kylie Miller" in s
-    assert "wiki/the-beaches" in s and "blog-a.example.com" in s
-    assert "verdict=" in s and "conf=high" in s
-    assert "reason: Wikipedia is more reliable" in s
+    # Header shows counts
+    assert "[dag]" in s
+    assert "search=1 fetch=2 extract=1" in s
+    # Section headers
+    assert "SEARCH:" in s and "FETCH:" in s and "EXTRACT:" in s
+    # Per-node detail surfaced
+    assert "pluto" in s and "https://wiki/pluto" in s
+    assert "kind of object" in s and "dwarf planet" in s
+    # Disagreement flag rendered for the conflicted fetch
+    assert "bodies disagree" in s
+    # Inputs are linked (rendered as `← search:[short_id]` / `← fetch:[short_id]`)
+    assert "search:[a1b2c3d4]" in s
+    assert "fetch:[11111111]" in s
 
 
-def test_format_cluster_judge_surfaces_parse_error():
+def test_format_dag_dump_surfaces_extract_value_disagreement():
+    """When extract members disagreed, distinct_values are listed under
+    the consensus line so the operator sees what each trace produced."""
     s = format_event(
         LogEvent(
-            "cluster.judge",
+            "dag.dump",
             {
-                "intent": "Q: ?",
+                "n_search": 0, "n_fetch": 0, "n_extract": 1,
+                "search": [], "fetch": [],
+                "extract": [
+                    {
+                        "id": "extract:abc",
+                        "kind": "extract",
+                        "n_members": 3,
+                        "inputs": [],
+                        "prompt": "drummer",
+                        "value": "Eliza Enman-McDaniel",
+                        "is_unknown": False,
+                        "members_disagree": True,
+                        "distinct_values": [
+                            "Eliza Enman-McDaniel",
+                            "Kylie Miller",
+                        ],
+                    },
+                ],
+            },
+        )
+    )
+    assert "↯" in s  # disagreement marker
+    assert "Eliza" in s and "Kylie" in s
+
+
+def test_format_analysis_report_renders_all_sections():
+    """The analysis.report event renders CANDIDATES, CONFLICTS,
+    DEAD BRANCHES, CROSS-VALIDATIONS, and FATAL ISSUES sections."""
+    s = format_event(
+        LogEvent(
+            "analysis.report",
+            {
+                "n_candidates": 2,
+                "n_conflicts": 1,
+                "n_dead_branches": 1,
+                "n_cross_validations": 1,
+                "fatal_issues": [],
+                "candidates": [
+                    {
+                        "value": "dwarf planet",
+                        "super_node_id": "extract:c1",
+                        "member_count": 3,
+                        "cross_validated": True,
+                        "sources": ["https://wiki/pluto", "https://nasa.gov/pluto"],
+                        "search_queries": ["pluto"],
+                        "provenance": [
+                            {"kind": "search", "summary": "search 'pluto'", "id": "s1"},
+                            {"kind": "fetch", "summary": "fetch wiki", "id": "f1"},
+                            {"kind": "extract", "summary": "extract type", "id": "c1"},
+                        ],
+                    },
+                    {
+                        "value": "1930",
+                        "super_node_id": "extract:c2",
+                        "member_count": 1,
+                        "cross_validated": False,
+                        "sources": ["https://wiki/pluto"],
+                        "search_queries": [],
+                        "provenance": [],
+                    },
+                ],
+                "conflicts": [
+                    {
+                        "super_node_id": "extract:c3",
+                        "layer": "extract",
+                        "intent": "drummer",
+                        "values": [
+                            {"value": "Eliza", "member_count": 2, "member_ids": ["m1", "m2"]},
+                            {"value": "Kylie", "member_count": 1, "member_ids": ["m3"]},
+                        ],
+                    },
+                ],
+                "dead_branches": [
+                    {
+                        "leaf_node_id": "extract:dead1",
+                        "reason": "all_unknown_consensus",
+                        "n_member_extracts": 2,
+                    },
+                ],
+                "cross_validations": [
+                    {
+                        "fetch_super_node_id": "fetch:f1",
+                        "extract_pair": ["extract:c1", "extract:c2"],
+                        "agreed_fields": [],
+                    },
+                ],
+            },
+        )
+    )
+    assert "[analysis]" in s
+    assert "CANDIDATES (2):" in s
+    assert "dwarf planet" in s and "1930" in s
+    assert "cross-validated" in s
+    assert "https://wiki/pluto" in s
+    assert "provenance:" in s
+    assert "CONFLICTS (1):" in s
+    assert "Eliza" in s and "Kylie" in s
+    assert "DEAD BRANCHES (1):" in s
+    assert "all_unknown_consensus" in s
+    assert "CROSS-VALIDATIONS (1):" in s
+    assert "scalar agreement" in s
+
+
+def test_format_analysis_report_surfaces_fatal_issues():
+    """When fatal_issues is non-empty, render a dedicated FATAL ISSUES
+    section in red."""
+    s = format_event(
+        LogEvent(
+            "analysis.report",
+            {
+                "n_candidates": 0,
+                "n_conflicts": 0,
+                "n_dead_branches": 3,
+                "n_cross_validations": 0,
+                "fatal_issues": ["every candidate dropped by filters"],
                 "candidates": [],
-                "verdict": {"value": "UNKNOWN", "confidence": "low"},
-                "raw_response": "garbage",
-                "parse_error": "JSONDecodeError(...)",
+                "conflicts": [],
+                "dead_branches": [],
+                "cross_validations": [],
             },
         )
     )
-    assert "parse_error:" in s and "garbage" in s
-
-
-def test_format_cluster_renders_sources_when_present():
-    """Cluster events should surface the source URLs the value was
-    extracted from — essential for debugging cluster verdicts."""
-    s = format_event(
-        LogEvent(
-            "cluster",
-            {
-                "agreement": "unanimous",
-                "confidence": "high",
-                "n_members": 3,
-                "intent": "Q: pluto type",
-                "value": "dwarf planet",
-                "sources": ["https://wiki/pluto", "https://nasa.gov/pluto"],
-            },
-        )
-    )
-    assert "sources:" in s
-    assert "https://wiki/pluto" in s and "https://nasa.gov/pluto" in s
-
-
-def test_format_cluster_clips_long_source_list():
-    s = format_event(
-        LogEvent(
-            "cluster",
-            {
-                "agreement": "majority",
-                "confidence": "medium",
-                "n_members": 7,
-                "intent": "Q: …",
-                "value": "x",
-                "sources": [f"https://wiki/{i}" for i in range(8)],
-            },
-        )
-    )
-    assert "+3 more" in s  # 8 sources → 5 shown, 3 hidden
-
-
-def test_format_cluster_omits_sources_line_when_empty():
-    s = format_event(
-        LogEvent(
-            "cluster",
-            {
-                "agreement": "singleton",
-                "confidence": "low",
-                "n_members": 1,
-                "intent": "Q: …",
-                "value": "UNKNOWN",
-                "sources": [],
-            },
-        )
-    )
-    assert "sources:" not in s
-
-
-def test_format_cluster_carries_intent_and_value():
-    s = format_event(
-        LogEvent(
-            "cluster",
-            {
-                "agreement": "unanimous",
-                "confidence": "high",
-                "n_members": 3,
-                "intent": "Q: pluto type",
-                "value": "dwarf planet",
-            },
-        )
-    )
-    assert "[cluster unanimous]" in s and "n=3" in s and "dwarf planet" in s
+    assert "FATAL ISSUES (1):" in s
+    assert "every candidate dropped" in s
+    assert "Insufficient evidence" in s  # rendered in the no-candidates note
 
 
 # ── Stream + File loggers ──
@@ -683,6 +761,10 @@ def test_agent_emits_plan_exec_run_events():
     agent = LeeuwenAgent(
         llm=PlanAwareLLM(),
         n_perturbations=2,
+        # Single iteration so per-event counts match the per-perturbation
+        # assertions below; the iteration-loop tests cover multi-iteration
+        # behavior explicitly.
+        max_iterations=1,
         proposer_budget=Budget(max_steps=4, max_seconds=10.0),
         logger=rec,
         log_to_terminal=False,

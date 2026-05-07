@@ -408,8 +408,8 @@ def _format_trace_evidence(tr: Trace, max_calls: int = 30) -> str:
     exhaustion), falls back to the original chronological format so the
     judge still sees what happened.
 
-    Imported from `reconcile` lazily to avoid an import cycle."""
-    from .reconcile import answer_calls, subgraph_for
+    Walks the trace via the depth-1 lineage helpers from ``trace.py``."""
+    from .trace import answer_calls, subgraph_for
 
     if not tr.calls:
         return "(no calls recorded)"

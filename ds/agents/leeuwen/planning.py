@@ -124,13 +124,49 @@ Examples (illustrative, not for the current question):
 """
 
 
+def _format_prior_plans(prior_plans: list["Plan"]) -> str:
+    """Render previously-tried plans for the decomposer's anti-context
+    block. The decomposer is told these failed to produce a confident
+    answer and asked to take a structurally different angle."""
+    if not prior_plans:
+        return ""
+    lines: list[str] = []
+    for i, p in enumerate(prior_plans, start=1):
+        hint_str = p.hint if p.hint else "(no specific hint)"
+        lines.append(f'PRIOR PLAN {i} (hint: "{hint_str}"):')
+        for h in p.hops:
+            lines.append(f"  HOP {h.order}: {h.goal}")
+    return "\n".join(lines)
+
+
 def _build_messages(
-    question: str, hint: str, max_hops: int, *, correction: str | None
+    question: str,
+    hint: str,
+    max_hops: int,
+    *,
+    correction: str | None,
+    prior_plans: list["Plan"] | None = None,
 ) -> list[dict]:
     sys = _DECOMPOSER_SYSTEM.format(
         max_hops=max_hops, hint=hint or "(no specific lens — use your default)"
     )
     user = f"QUESTION:\n{question}"
+    # When prior iterations produced plans that didn't yield a
+    # confident answer, surface them as anti-context so the decomposer
+    # knows to take a DIFFERENT angle. Capped at the most recent 6
+    # plans to keep the prompt bounded.
+    if prior_plans:
+        recent = prior_plans[-6:]
+        user += (
+            "\n\n## PRIOR ATTEMPTS (failed to produce a confident answer)\n"
+            + _format_prior_plans(recent)
+            + "\n\n"
+            "These prior plans did not produce a confident answer. "
+            "Take a STRUCTURALLY DIFFERENT angle: a different entity to "
+            "anchor on, a different attribute to look up first, a "
+            "different decomposition shape, or a different source family. "
+            "Do NOT repeat the decomposition strategy of any prior plan."
+        )
     if correction:
         # Surface the previous attempt's failure so the model can fix it
         # — same shape dsql's code-generator uses.
@@ -202,18 +238,26 @@ def decompose(
     max_retries: int = 2,
     logger: Logger | None = None,
     perturbation_id: int | None = None,
+    prior_plans: list["Plan"] | None = None,
 ) -> tuple[Hop, ...]:
     """Decompose a question into ordered hops via a mid-tier LLM call.
 
     Retries up to ``max_retries`` times on parse/validation failure,
     feeding the previous error back into the next prompt as a
     `## CORRECTION` block. Raises :class:`PlanError` if every attempt
-    fails."""
+    fails.
+
+    When ``prior_plans`` is non-empty (iteration > 1 in the agent's
+    iteration loop), they're surfaced in the user message as
+    anti-context so the decomposer takes a structurally different
+    angle from prior attempts."""
     log = logger or NullLogger()
     last_error: str | None = None
     for attempt in range(max_retries + 1):
         messages = _build_messages(
-            question, hint, max_hops, correction=last_error
+            question, hint, max_hops,
+            correction=last_error,
+            prior_plans=prior_plans,
         )
         resp = llm.chat(
             messages,
@@ -245,6 +289,154 @@ def decompose(
     )
 
 
+# ── Adaptive hint generation ────────────────────────────────────────────
+
+
+_HINT_SYSTEM = """\
+You generate diverse "angle hints" for a multi-perturbation research \
+ensemble. Each hint is one short imperative phrase that frames how a \
+research agent should attack the QUESTION.
+
+Goal: maximize diversity across the N_HINTS hints. They must explore \
+STRUCTURALLY DIFFERENT strategies — different entry points, different \
+anchor entities, different source families (encyclopedic vs. official \
+records vs. news vs. databases), different decomposition shapes \
+(top-down vs. bottom-up, forward-chaining vs. backward-chaining from \
+the answer shape).
+
+Constraints:
+- Each hint: ONE sentence, imperative voice, ≤ 25 words.
+- Hints SHOULD be question-specific when the question gives you \
+something to anchor on (named entity, year, source type). Generic \
+fallback phrasing is acceptable when the question is too abstract.
+- No two hints describe the same strategy.
+
+OUTPUT (strict JSON, no prose, no fences):
+{"hints": ["...", "...", "..."]}
+
+Examples of good hint shapes (illustrative — adapt to the question):
+- "Anchor on the year and walk forward through dated official press releases."
+- "Find an authoritative leaderboard or index page covering the whole set before extracting."
+- "Work backwards from the required answer shape — what canonical table contains it?"
+- "Resolve the named entity first; only then evaluate the qualifier."
+"""
+
+
+def _format_prior_hints_block(prior_plans: list["Plan"]) -> str:
+    """Render previously-used hints as a deduplicated bullet list. Hints
+    are the per-perturbation angle string carried on each Plan; multiple
+    plans may share a hint (it cycles), so dedupe in emission order."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for p in prior_plans:
+        h = (p.hint or "").strip() or "(no specific hint)"
+        if h in seen:
+            continue
+        seen.add(h)
+        out.append(f"- {h}")
+    return "\n".join(out)
+
+
+def generate_hints(
+    question: str,
+    *,
+    n_hints: int,
+    llm: LLMClient,
+    fallback: list[str],
+    tier: str = "cheap",
+    prior_plans: list["Plan"] | None = None,
+    logger: Logger | None = None,
+) -> list[str]:
+    """Ask an LLM to generate ``n_hints`` diverse research-angle hints
+    tailored to the question. Each hint becomes one perturbation's
+    framing for both planning and execution.
+
+    When ``prior_plans`` is non-empty (iteration > 1 in the agent's loop),
+    the prompt surfaces the hints already used and the plans they
+    produced as anti-context, so the new hints complement what failed.
+
+    On any failure (LLM error, parse failure, empty/malformed list) the
+    function falls back to cycling the static ``fallback`` list — the
+    iteration loop never bails on hint-generation flake."""
+    log = logger or NullLogger()
+
+    def _from_fallback() -> list[str]:
+        if not fallback:
+            return [""] * n_hints
+        return [fallback[i % len(fallback)] for i in range(n_hints)]
+
+    if n_hints <= 0:
+        return []
+
+    user = f"QUESTION:\n{question}\n\nN_HINTS: {n_hints}"
+    if prior_plans:
+        user += (
+            "\n\n## PRIOR HINTS (already used; do NOT repeat the same strategy)\n"
+            + _format_prior_hints_block(prior_plans)
+        )
+        user += (
+            "\n\n## PRIOR PLANS (these hints produced these decompositions; "
+            "none yielded a confident answer)\n"
+            + _format_prior_plans(prior_plans[-6:])
+            + "\n\nGenerate NEW hints that take structurally different angles "
+            "from every prior hint above."
+        )
+
+    try:
+        resp = llm.chat(
+            [
+                {"role": "system", "content": _HINT_SYSTEM},
+                {"role": "user", "content": user},
+            ],
+            tier=tier,
+            temperature=0.7,
+            max_tokens=512,
+            response_format={"type": "json_object"},
+            caller="hints",
+        )
+        raw = message_text(resp.choices[0].message)
+        obj = json.loads(raw or "{}")
+        if not isinstance(obj, dict):
+            raise ValueError(f"top-level not an object: {type(obj).__name__}")
+        raw_hints = obj.get("hints")
+        if not isinstance(raw_hints, list):
+            raise ValueError("'hints' is missing or not a list")
+        cleaned: list[str] = []
+        for h in raw_hints:
+            if not isinstance(h, str):
+                continue
+            s = h.strip()
+            if s and s not in cleaned:
+                cleaned.append(s)
+        if not cleaned:
+            raise ValueError("no usable hints in response")
+        # Pad with fallback hints (de-duplicated against what we got)
+        # if the LLM returned fewer than requested.
+        if len(cleaned) < n_hints and fallback:
+            for fb in fallback:
+                if len(cleaned) >= n_hints:
+                    break
+                if fb and fb not in cleaned:
+                    cleaned.append(fb)
+        # Last-resort padding: cycle the fallback (or empty string).
+        i = 0
+        while len(cleaned) < n_hints:
+            cleaned.append(
+                fallback[i % len(fallback)] if fallback else ""
+            )
+            i += 1
+        result = cleaned[:n_hints]
+        log.log("hints.generated", {"hints": result, "source": "llm"})
+        return result
+    except Exception as e:  # noqa: BLE001
+        result = _from_fallback()
+        log.log(
+            "hints.generated",
+            {"hints": result, "source": "fallback", "error": repr(e)},
+        )
+        return result
+
+
 # ── Perturbation fan-out ────────────────────────────────────────────────
 
 
@@ -259,13 +451,25 @@ def build_plans(
     max_retries: int = 2,
     logger: Logger | None = None,
     max_workers: int | None = None,
+    prior_plans: list[Plan] | None = None,
+    perturbation_id_offset: int = 0,
 ) -> list[Plan]:
     """Run one ``decompose`` per perturbation in parallel.
 
     Picks the first ``n_perturbations`` hints (cycling if needed) so the
     caller can simply pass ``DECOMPOSITION_HINTS`` and a count. Any
     individual perturbation failure raises :class:`PlanError` — there is
-    no salvage path; the user opted for hard failure."""
+    no salvage path; the user opted for hard failure.
+
+    ``prior_plans`` (when non-empty) flows into each decompose call as
+    anti-context — the planner is told these failed and asked to take
+    a different angle. Used by the agent's iteration loop to avoid
+    repeating decomposition strategies that didn't yield candidates.
+
+    ``perturbation_id_offset`` lets the caller produce non-overlapping
+    perturbation ids across iterations (iteration 1 emits 0..N-1,
+    iteration 2 emits N..2N-1, etc.) so the merged DAG can disambiguate
+    which iteration each member came from."""
     log = logger or NullLogger()
     if n_perturbations <= 0:
         raise ValueError(f"n_perturbations must be >= 1, got {n_perturbations}")
@@ -275,11 +479,17 @@ def build_plans(
 
     log.log(
         "plan.start",
-        {"n_perturbations": n_perturbations, "max_hops": max_hops, "tier": tier},
+        {
+            "n_perturbations": n_perturbations,
+            "max_hops": max_hops,
+            "tier": tier,
+            "n_prior_plans": len(prior_plans or []),
+        },
     )
 
     def _one(i: int) -> Plan:
         hint = chosen_hints[i]
+        pid = perturbation_id_offset + i
         try:
             hops = decompose(
                 question,
@@ -289,16 +499,17 @@ def build_plans(
                 tier=tier,
                 max_retries=max_retries,
                 logger=log,
-                perturbation_id=i,
+                perturbation_id=pid,
+                prior_plans=prior_plans,
             )
         except PlanError as e:
-            log.log("plan.failed", {"perturbation_id": i, "error": str(e)})
+            log.log("plan.failed", {"perturbation_id": pid, "error": str(e)})
             raise
-        plan = Plan(perturbation_id=i, hint=hint, hops=hops)
+        plan = Plan(perturbation_id=pid, hint=hint, hops=hops)
         log.log(
             "plan.decomposed",
             {
-                "perturbation_id": i,
+                "perturbation_id": pid,
                 "hint": hint,
                 "hops": [{"order": h.order, "goal": h.goal} for h in hops],
             },
@@ -337,6 +548,7 @@ __all__ = [
     "decompose",
     "build_plans",
     "flatten_to_jobs",
+    "generate_hints",
 ]
 
 

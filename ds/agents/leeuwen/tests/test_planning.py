@@ -14,6 +14,7 @@ from ds.agents.leeuwen.planning import (
     _parse_hops,
     build_plans,
     decompose,
+    generate_hints,
 )
 
 
@@ -281,3 +282,131 @@ def test_plan_dataclass_is_frozen_and_hashable():
     p = Plan(perturbation_id=0, hint="x", hops=(Hop(order=0, goal="g"),))
     # frozen=True ⇒ hash works
     assert hash(p) == hash(p)
+
+
+# ── generate_hints ─────────────────────────────────────────────────────
+
+
+_FALLBACK = ["fb-0", "fb-1", "fb-2"]
+
+
+def test_generate_hints_happy_path():
+    """LLM returns valid JSON with N hints → those exact strings come
+    back, source='llm' is logged."""
+    llm = ScriptedLLM([json.dumps({"hints": ["a", "b", "c"]})])
+    rec = RecordingLogger()
+    out = generate_hints(
+        "Q?", n_hints=3, llm=llm, fallback=_FALLBACK, logger=rec,
+    )
+    assert out == ["a", "b", "c"]
+    ev = next(e for e in rec.events if e.kind == "hints.generated")
+    assert ev.data["source"] == "llm"
+
+
+def test_generate_hints_pads_when_llm_returns_too_few():
+    """LLM returned only 1 hint but we asked for 3 → pad from fallback,
+    skipping any duplicates of the LLM-returned hints."""
+    llm = ScriptedLLM([json.dumps({"hints": ["only-one"]})])
+    out = generate_hints(
+        "Q?", n_hints=3, llm=llm, fallback=_FALLBACK,
+    )
+    assert len(out) == 3
+    assert out[0] == "only-one"
+    # Pads with the first fallbacks that aren't duplicates.
+    assert "fb-0" in out and "fb-1" in out
+
+
+def test_generate_hints_truncates_when_llm_returns_too_many():
+    llm = ScriptedLLM(
+        [json.dumps({"hints": ["a", "b", "c", "d", "e"]})]
+    )
+    out = generate_hints(
+        "Q?", n_hints=3, llm=llm, fallback=_FALLBACK,
+    )
+    assert out == ["a", "b", "c"]
+
+
+def test_generate_hints_dedupes_within_llm_response():
+    """If the LLM emits duplicates, we keep only the first occurrence
+    and pad to n_hints from fallback."""
+    llm = ScriptedLLM([json.dumps({"hints": ["a", "a", "b"]})])
+    out = generate_hints(
+        "Q?", n_hints=3, llm=llm, fallback=_FALLBACK,
+    )
+    # 'a' appears once; 'b' once; padded with first non-duplicate fallback.
+    assert out[0] == "a" and out[1] == "b"
+    assert len(out) == 3 and len(set(out)) == 3
+
+
+def test_generate_hints_falls_back_on_invalid_json():
+    """Malformed LLM output → cycled fallback list, source='fallback'
+    in the log event with an `error` field."""
+    llm = ScriptedLLM(["not json at all"])
+    rec = RecordingLogger()
+    out = generate_hints(
+        "Q?", n_hints=3, llm=llm, fallback=_FALLBACK, logger=rec,
+    )
+    assert out == ["fb-0", "fb-1", "fb-2"]
+    ev = next(e for e in rec.events if e.kind == "hints.generated")
+    assert ev.data["source"] == "fallback"
+    assert ev.data.get("error")
+
+
+def test_generate_hints_falls_back_on_empty_list():
+    """LLM returned a valid JSON object but with an empty `hints` list
+    — treated as failure, fall back."""
+    llm = ScriptedLLM([json.dumps({"hints": []})])
+    out = generate_hints(
+        "Q?", n_hints=2, llm=llm, fallback=_FALLBACK,
+    )
+    assert out == ["fb-0", "fb-1"]
+
+
+def test_generate_hints_falls_back_on_missing_key():
+    llm = ScriptedLLM([json.dumps({"other": ["a"]})])
+    out = generate_hints(
+        "Q?", n_hints=2, llm=llm, fallback=_FALLBACK,
+    )
+    assert out == ["fb-0", "fb-1"]
+
+
+def test_generate_hints_user_message_includes_prior_plans_block():
+    """When prior_plans is non-empty, the user message has a PRIOR HINTS
+    block listing each prior plan's hint and a PRIOR PLANS block listing
+    the hops they generated. Drives the iteration-2+ anti-context."""
+    llm = ScriptedLLM([json.dumps({"hints": ["a", "b"]})])
+    prior = [
+        Plan(
+            perturbation_id=0,
+            hint="prior-hint-X",
+            hops=(Hop(order=0, goal="prior-goal-1"),),
+        ),
+        Plan(
+            perturbation_id=1,
+            hint="prior-hint-Y",
+            hops=(Hop(order=0, goal="prior-goal-2"),),
+        ),
+    ]
+    generate_hints(
+        "Q?", n_hints=2, llm=llm, fallback=_FALLBACK, prior_plans=prior,
+    )
+    user_msg = next(
+        m["content"] for m in llm.calls[0]
+        if isinstance(m, dict) and m["role"] == "user"
+    )
+    assert "PRIOR HINTS" in user_msg
+    assert "prior-hint-X" in user_msg and "prior-hint-Y" in user_msg
+    assert "PRIOR PLANS" in user_msg
+    assert "prior-goal-1" in user_msg
+
+
+def test_generate_hints_no_prior_plans_means_no_prior_block():
+    """First-iteration call: user message has no PRIOR HINTS block."""
+    llm = ScriptedLLM([json.dumps({"hints": ["a"]})])
+    generate_hints("Q?", n_hints=1, llm=llm, fallback=_FALLBACK)
+    user_msg = next(
+        m["content"] for m in llm.calls[0]
+        if isinstance(m, dict) and m["role"] == "user"
+    )
+    assert "PRIOR HINTS" not in user_msg
+    assert "PRIOR PLANS" not in user_msg

@@ -193,3 +193,49 @@ def derived(value: Any, *, from_: Any) -> Any:
             tr._origin[id(value)] = origin
             tr._refs.append(value)
     return value
+
+
+# ── Trace walking utilities (used by the proposer's commit-evidence
+# formatter and by the reconciler's analyzer) ────────────────────────
+
+
+def subgraph_for(trace: Trace, call_id: str) -> list[Call]:
+    """Transitive closure under ``derived_from`` of a leaf call.
+
+    Returns every call that fed (transitively) into ``call_id``,
+    including itself. Order is whatever the depth-first walk produced;
+    callers that need chronological order should re-sort by the
+    call's index in ``trace.calls``."""
+    by_id = {c.id: c for c in trace.calls}
+    seen: set[str] = set()
+    stack = [call_id]
+    while stack:
+        cid = stack.pop()
+        if cid in seen or cid not in by_id:
+            continue
+        seen.add(cid)
+        stack.extend(by_id[cid].derived_from)
+    return [by_id[c] for c in seen]
+
+
+def answer_calls(trace: Trace) -> list[Call]:
+    """Leaf-level extracts whose outputs aren't consumed downstream.
+
+    These are the "answer-producing" calls — the points where the
+    proposer committed to a sub-answer. Returns the list of leaf
+    extracts in the order they appear in the trace. Falls back to the
+    last successful call when no extract exists (proposer terminated
+    via commit/budget without ever extracting), so the consumer still
+    has a representative leaf to work with."""
+    consumed: set[str] = set()
+    for c in trace.calls:
+        for dep in c.derived_from:
+            consumed.add(dep)
+    leaves = [
+        c
+        for c in trace.calls
+        if c.id not in consumed and c.fn == "extract" and c.error is None
+    ]
+    if leaves:
+        return leaves
+    return [c for c in trace.calls if c.error is None][-1:]

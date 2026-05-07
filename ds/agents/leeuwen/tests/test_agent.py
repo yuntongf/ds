@@ -71,18 +71,48 @@ class ScriptedAgentLLM(LLMClient):
     that's the only valid termination path now that free-text
     completions are pushed back."""
 
-    def __init__(self, plan_json: str, hop_answers: dict[str, Any], synth_reply: str):
+    def __init__(
+        self,
+        plan_json: str,
+        hop_answers: dict[str, Any],
+        synth_reply: str,
+        hint_replies: list[str] | None = None,
+    ):
         # plan_json: the JSON string the planner LLM returns
         # hop_answers: map from goal-string → answer the proposer commits
         # synth_reply: the synthesizer's final answer (when synth fires)
+        # hint_replies: optional queue of JSON strings for caller="hints"
+        # (otherwise the stub auto-generates "adaptive-hint-{i}" payloads)
         self.plan_json = plan_json
         self.hop_answers = dict(hop_answers)
         self.synth_reply = synth_reply
+        self.hint_replies: list[str] = list(hint_replies or [])
         self.calls: list[tuple[str, list[dict]]] = []
 
     def chat(self, messages, *, caller="leeuwen", **kw):
         del kw
         self.calls.append((caller, list(messages)))
+        if caller == "hints":
+            # Default: emit a JSON list of N hints by inspecting the
+            # N_HINTS line in the user prompt. Tests that want a
+            # specific hint payload can override `hint_replies` below.
+            if self.hint_replies:
+                return _R([_C(_M(content=self.hint_replies.pop(0)))])
+            user = next(
+                (m for m in messages if isinstance(m, dict) and m.get("role") == "user"),
+                None,
+            )
+            text = (user or {}).get("content", "") if isinstance(user, dict) else ""
+            n = 1
+            for line in text.splitlines():
+                if line.startswith("N_HINTS:"):
+                    try:
+                        n = int(line.split(":", 1)[1].strip())
+                    except ValueError:
+                        n = 1
+                    break
+            payload = {"hints": [f"adaptive-hint-{i}" for i in range(n)]}
+            return _R([_C(_M(content=json.dumps(payload)))])
         if caller == "planner":
             return _R([_C(_M(content=self.plan_json))])
         if caller == "proposer":
@@ -118,11 +148,13 @@ class ScriptedAgentLLM(LLMClient):
         return [[0.0] for _ in texts]
 
 
-def test_agent_plan_execute_synthesize_end_to_end():
-    """Single perturbation → 2 hops in series → execution + reconcile
-    + synthesize all run. Each hop terminates via a `commit(answer=)`
-    tool call (the only legit termination now that free-text bail-outs
-    are pushed back)."""
+def test_agent_plan_execute_synthesize_end_to_end_with_no_extracts():
+    """Single perturbation → 2 hops in series. Hops commit directly
+    (no extract calls). Under v2's merged-DAG analyzer this means:
+    NO terminal extract super-nodes → no candidates → fatal_issues
+    set → synth reports "Insufficient evidence" (the structural
+    enforcement at work — the synth cannot invent an answer the
+    analyzer didn't surface)."""
     plan = {
         "hops": [
             {"order": 0, "goal": "identify the band that won X"},
@@ -136,35 +168,44 @@ def test_agent_plan_execute_synthesize_end_to_end():
     llm = ScriptedAgentLLM(
         plan_json=json.dumps(plan),
         hop_answers=hop_answers,
-        synth_reply="The drummer is Eliza Enman-McDaniel.",
+        # Synth correctly reports insufficient evidence — the test's
+        # scripted LLM produces this exact text when caller=="synthesize".
+        synth_reply='{"answer": "Insufficient evidence: no extracts were performed", "reasoning": "no candidates"}',
     )
     agent = LeeuwenAgent(
         llm=llm,
         n_perturbations=1,
+        # Cap iterations at 1 so the no-candidates outcome doesn't
+        # trigger the loop's "try again with new plans" path. The
+        # iteration-loop tests below cover that behavior explicitly.
+        max_iterations=1,
         proposer_budget=Budget(max_steps=4, max_seconds=10.0),
         log_to_terminal=False,
     )
     result = agent.answer("Who drummed for the band that won X?")
 
-    # Each hop's commit creates a singleton cluster (the commit call is
-    # treated as the leaf when no extract calls exist). With singletons
-    # present, the synth LLM IS called and its answer flows through.
-    assert "Eliza" in result.answer
+    # The synth correctly reports the absence of evidence.
+    assert "insufficient" in result.answer.lower()
 
     # Caller breakdown — one planner, one proposer + one commit per hop,
-    # one synth.
+    # one synth (validates first try, no retry needed because synth
+    # answered "Insufficient evidence" which matches the fatal-issues
+    # validation path).
     callers = [c for c, _ in llm.calls]
     assert callers.count("planner") == 1
     assert callers.count("proposer") == 2
     assert callers.count("commit") == 2
     assert callers.count("synthesize") == 1
 
-    # Metadata carries the plan and execution summary.
+    # Metadata carries the plan and execution summary, plus the new
+    # GraphInsights-derived fields.
     assert "plans" in result.metadata
     assert len(result.metadata["plans"]) == 1
     assert len(result.metadata["plans"][0]["hops"]) == 2
     assert result.metadata["execution"]["n_jobs"] == 2
     assert result.metadata["execution"]["n_failed"] == 0
+    assert result.metadata["n_candidates"] == 0
+    assert result.metadata["fatal_issues"]  # at least one issue surfaced
 
 
 def test_agent_hop_2_sees_hop_1_answer_in_upstream_context():
@@ -250,6 +291,206 @@ def test_agent_silent_when_NullLogger():
     )
     result = agent.answer("anything?")
     assert "answer" in result.answer
+
+
+# ── Iteration loop ─────────────────────────────────────────────────
+
+
+def test_agent_terminates_after_first_iteration_when_criterion_satisfied():
+    """When `termination_criterion` returns True after iteration 1, the
+    loop stops there: planner runs once per perturbation, no further
+    plans built, `n_iterations=1`."""
+    plan = {"hops": [{"order": 0, "goal": "trivial"}]}
+    llm = ScriptedAgentLLM(
+        plan_json=json.dumps(plan),
+        hop_answers={"trivial": "answer"},
+        synth_reply='{"answer": "answer", "reasoning": "ok"}',
+    )
+    agent = LeeuwenAgent(
+        llm=llm,
+        n_perturbations=2,
+        max_iterations=3,
+        # Always-true criterion: stop after iteration 1 regardless of
+        # whether the analyzer found candidates.
+        termination_criterion=lambda insights, i: True,
+        proposer_budget=Budget(max_steps=4),
+        log_to_terminal=False,
+    )
+    result = agent.answer("Q?")
+    assert result.metadata["n_iterations"] == 1
+    # Planner called once per perturbation in iteration 1; iterations 2+
+    # never happened.
+    callers = [c for c, _ in llm.calls]
+    assert callers.count("planner") == 2
+    assert len(result.metadata["plans"]) == 2
+
+
+def test_agent_runs_all_iterations_when_criterion_never_satisfied():
+    """When the criterion never fires, the loop runs `max_iterations`
+    times — building a fresh batch of plans each iteration and
+    accumulating traces. `prior_plans` grows monotonically."""
+    plan = {"hops": [{"order": 0, "goal": "trivial"}]}
+    llm = ScriptedAgentLLM(
+        plan_json=json.dumps(plan),
+        hop_answers={"trivial": "answer"},
+        synth_reply='{"answer": "Insufficient evidence: no candidates", "reasoning": "ok"}',
+    )
+    agent = LeeuwenAgent(
+        llm=llm,
+        n_perturbations=2,
+        max_iterations=3,
+        termination_criterion=lambda insights, i: False,
+        proposer_budget=Budget(max_steps=4),
+        log_to_terminal=False,
+    )
+    result = agent.answer("Q?")
+    assert result.metadata["n_iterations"] == 3
+    assert result.metadata["terminated_early"] is False
+    # 2 perturbations × 3 iterations = 6 planner calls and 6 plans.
+    callers = [c for c, _ in llm.calls]
+    assert callers.count("planner") == 6
+    assert len(result.metadata["plans"]) == 6
+
+
+def test_agent_prior_plans_threaded_into_decomposer_on_iteration_2():
+    """On iteration 2 the planner sees iteration-1 plans as anti-context
+    via the `## PRIOR ATTEMPTS` block in the user message — pushing it
+    to take a structurally different angle."""
+    plan = {"hops": [{"order": 0, "goal": "first attempt goal"}]}
+    llm = ScriptedAgentLLM(
+        plan_json=json.dumps(plan),
+        hop_answers={"first attempt goal": "answer"},
+        synth_reply='{"answer": "Insufficient evidence", "reasoning": "ok"}',
+    )
+    agent = LeeuwenAgent(
+        llm=llm,
+        n_perturbations=1,
+        max_iterations=2,
+        termination_criterion=lambda insights, i: False,
+        proposer_budget=Budget(max_steps=4),
+        log_to_terminal=False,
+    )
+    agent.answer("Q?")
+
+    planner_calls = [msgs for c, msgs in llm.calls if c == "planner"]
+    assert len(planner_calls) == 2
+    # Iteration-1 planner: no PRIOR ATTEMPTS block.
+    user_iter1 = next(
+        m["content"] for m in planner_calls[0]
+        if isinstance(m, dict) and m.get("role") == "user"
+    )
+    assert "PRIOR ATTEMPTS" not in user_iter1
+    # Iteration-2 planner: PRIOR ATTEMPTS block carrying iteration-1's hop.
+    user_iter2 = next(
+        m["content"] for m in planner_calls[1]
+        if isinstance(m, dict) and m.get("role") == "user"
+    )
+    assert "PRIOR ATTEMPTS" in user_iter2
+    assert "first attempt goal" in user_iter2
+
+
+def test_agent_adaptive_hints_called_per_iteration_with_prior_plans():
+    """When `use_adaptive_hints=True`, every iteration calls the LLM
+    with caller='hints' once. Iteration 1's hint call has no PRIOR HINTS
+    block; iteration 2+ does (so the LLM can pick complementary angles)."""
+    plan = {"hops": [{"order": 0, "goal": "trivial"}]}
+    llm = ScriptedAgentLLM(
+        plan_json=json.dumps(plan),
+        hop_answers={"trivial": "answer"},
+        synth_reply='{"answer": "Insufficient evidence", "reasoning": "ok"}',
+    )
+    agent = LeeuwenAgent(
+        llm=llm,
+        n_perturbations=2,
+        max_iterations=2,
+        use_adaptive_hints=True,
+        termination_criterion=lambda insights, i: False,
+        proposer_budget=Budget(max_steps=4),
+        log_to_terminal=False,
+    )
+    agent.answer("Q?")
+
+    # One hints call per iteration → 2 total.
+    hint_calls = [msgs for c, msgs in llm.calls if c == "hints"]
+    assert len(hint_calls) == 2
+
+    # Iteration 1: no PRIOR HINTS block in the hint-generator's prompt.
+    user_iter1 = next(
+        m["content"] for m in hint_calls[0]
+        if isinstance(m, dict) and m.get("role") == "user"
+    )
+    assert "PRIOR HINTS" not in user_iter1
+
+    # Iteration 2: PRIOR HINTS block is present and contains the
+    # adaptive-hints emitted on iteration 1.
+    user_iter2 = next(
+        m["content"] for m in hint_calls[1]
+        if isinstance(m, dict) and m.get("role") == "user"
+    )
+    assert "PRIOR HINTS" in user_iter2
+    assert "adaptive-hint-0" in user_iter2 or "adaptive-hint-1" in user_iter2
+
+
+def test_agent_use_adaptive_hints_false_does_not_call_hint_llm():
+    """When `use_adaptive_hints=False`, the agent goes straight to the
+    static `decomposition_hints` list — no caller='hints' LLM call."""
+    plan = {"hops": [{"order": 0, "goal": "trivial"}]}
+    llm = ScriptedAgentLLM(
+        plan_json=json.dumps(plan),
+        hop_answers={"trivial": "answer"},
+        synth_reply='{"answer": "Insufficient evidence", "reasoning": "ok"}',
+    )
+    agent = LeeuwenAgent(
+        llm=llm,
+        n_perturbations=2,
+        max_iterations=2,
+        use_adaptive_hints=False,
+        decomposition_hints=["static-hint-A", "static-hint-B"],
+        termination_criterion=lambda insights, i: False,
+        proposer_budget=Budget(max_steps=4),
+        log_to_terminal=False,
+    )
+    agent.answer("Q?")
+
+    callers = [c for c, _ in llm.calls]
+    assert "hints" not in callers
+    # The static hints flow through to the planner on every iteration —
+    # they appear in the decomposer system prompt's PERSPECTIVE block.
+    planner_msgs = [msgs for c, msgs in llm.calls if c == "planner"]
+    seen_hints: set[str] = set()
+    for msgs in planner_msgs:
+        sys_msg = next(
+            (m for m in msgs if isinstance(m, dict) and m.get("role") == "system"),
+            None,
+        )
+        text = (sys_msg or {}).get("content", "")
+        for h in ("static-hint-A", "static-hint-B"):
+            if h in text:
+                seen_hints.add(h)
+    assert seen_hints == {"static-hint-A", "static-hint-B"}
+
+
+def test_agent_perturbation_ids_dont_collide_across_iterations():
+    """Perturbation ids are offset by `(iteration - 1) * n_perturbations`
+    so every plan in `metadata["plans"]` has a unique id even when the
+    loop runs multiple iterations."""
+    plan = {"hops": [{"order": 0, "goal": "trivial"}]}
+    llm = ScriptedAgentLLM(
+        plan_json=json.dumps(plan),
+        hop_answers={"trivial": "answer"},
+        synth_reply='{"answer": "Insufficient evidence", "reasoning": "ok"}',
+    )
+    agent = LeeuwenAgent(
+        llm=llm,
+        n_perturbations=2,
+        max_iterations=3,
+        termination_criterion=lambda insights, i: False,
+        proposer_budget=Budget(max_steps=4),
+        log_to_terminal=False,
+    )
+    result = agent.answer("Q?")
+    pids = [p["perturbation_id"] for p in result.metadata["plans"]]
+    assert pids == [0, 1, 2, 3, 4, 5]
 
 
 # Quiet pyright for the unused Any import (kept for parity with the

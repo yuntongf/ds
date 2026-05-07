@@ -7,12 +7,12 @@ Per-perturbation contract (each perturbation runs independently):
 - A job at order N sees the answers from completed jobs at orders < N
   in its perturbation, prepended to its proposer prompt as upstream
   context.
-- If any job at order N fails (Python exception), all jobs at orders
-  > N **in the same perturbation** are cancelled; other perturbations
-  are unaffected.
-
-Budget exhaustion is **not** a failure — it's a normal termination, the
-partial trace is still useful, and downstream hops still run.
+- If any job at order N fails (Python exception) OR completes with an
+  empty answer (budget exhausted, proposer never committed, etc.), all
+  jobs at orders > N **in the same perturbation** are cancelled; other
+  perturbations are unaffected. Empty-answer hops keep their partial
+  trace (still useful to the merged-DAG analyzer) — only their
+  downstream peers get cancelled.
 
 The level-grouping pattern is similar to
 ``deep_research/execution_layer.py:117-137``'s Kahn-style grouping but
@@ -204,14 +204,20 @@ def _run_perturbation(
                     )
                 )
         completed.extend(results)
-        if any(r.status == "failed" for r in results):
-            # Cascade: cancel every higher order in THIS perturbation.
+        # Cascade triggers: a hard failure (Python exception) OR a hop
+        # that completed with no answer (budget exhausted, proposer
+        # never committed, etc.). The latter is "ok" status — its
+        # partial trace still feeds the merged DAG — but downstream
+        # hops can't reasonably chain on an empty value, so we cancel
+        # them. The empty hop's own trace is kept.
+        cascade_reason = _cascade_reason(results)
+        if cascade_reason is not None:
             higher_orders = [lv for lv in levels if lv > level]
             for higher in sorted(higher_orders):
                 for j in levels[higher]:
                     logger.log(
                         "job.cancelled",
-                        {"goal": j.goal, "reason": "upstream hop failed"},
+                        {"goal": j.goal, "reason": cascade_reason},
                         perturbation_id=j.perturbation_id,
                         order=j.order,
                     )
@@ -220,11 +226,29 @@ def _run_perturbation(
                             job=j,
                             trace=None,
                             status="cancelled",
-                            error="upstream hop failed",
+                            error=cascade_reason,
                         )
                     )
             return completed
     return completed
+
+
+def _cascade_reason(results: list[JobResult]) -> str | None:
+    """If any result in this level should trigger the failure cascade,
+    return a short reason string for logging; otherwise None.
+
+    Triggers: Python exception (`status="failed"`), or `status="ok"`
+    with an empty `trace.return_value` (the proposer never committed
+    an answer — budget exhaustion, max_steps, etc.). In both cases
+    downstream hops have nothing meaningful to chain on."""
+    for r in results:
+        if r.status == "failed":
+            return "upstream hop failed"
+        if r.status == "ok" and (
+            r.trace is None or not (r.trace.return_value or "").strip()
+        ):
+            return "upstream hop returned empty answer"
+    return None
 
 
 # ── Top-level driver ────────────────────────────────────────────────────
