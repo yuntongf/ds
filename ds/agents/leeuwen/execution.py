@@ -11,12 +11,16 @@ Per-perturbation contract (each perturbation runs independently):
   empty answer (budget exhausted, proposer never committed, etc.), all
   jobs at orders > N **in the same perturbation** are cancelled; other
   perturbations are unaffected. Empty-answer hops keep their partial
-  trace (still useful to the merged-DAG analyzer) — only their
-  downstream peers get cancelled.
+  trace — only their downstream peers get cancelled.
 
 The level-grouping pattern is similar to
 ``deep_research/execution_layer.py:117-137``'s Kahn-style grouping but
 much simpler: ``order`` IS the level, no dependency analysis needed.
+
+The reconciler reads the per-hop ``JobResult``s directly. Cross-hop
+lineage is reconstructed at reconcile time from each hop's
+(perturbation_id, order) pair — no synthetic hop_init markers, no
+combined per-perturbation trace.
 """
 
 from __future__ import annotations
@@ -316,6 +320,9 @@ def execute_plans(
             all_results = list(ex.map(_one, plans))
 
     flat: list[JobResult] = [r for sub in all_results for r in sub]
+    # One trace per ok-status hop (cancelled/failed jobs have None).
+    # The reconciler walks `JobResult`s directly to build the hop DAG
+    # — no per-perturbation concatenation needed.
     traces = [r.trace for r in flat if r.trace is not None]
     n_failed = sum(1 for r in flat if r.status == "failed")
     n_cancelled = sum(1 for r in flat if r.status == "cancelled")

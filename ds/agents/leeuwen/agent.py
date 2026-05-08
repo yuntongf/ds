@@ -33,18 +33,18 @@ from .logger import Logger, build_default_logger, current_proposer_id
 from .planning import Plan, build_plans, generate_hints
 from .primitives import PrimitiveSet
 from .proposer import DECOMPOSITION_HINTS, current_budget
-from .reconcile import GraphInsights, reconcile_traces
+from .reconcile import HopDAG, reconcile_traces
 from .synthesize import synthesize, to_metadata
 
 
-def _default_termination(insights: GraphInsights, iteration: int) -> bool:
-    """Default iteration-loop termination: stop when the analyzer
-    surfaces at least one candidate that survived its filters. The
-    iteration count is available for criteria that want to enforce a
-    minimum (e.g. "always run ≥2 iterations regardless of candidate
-    count") — this default ignores it."""
+def _default_termination(dag: HopDAG, iteration: int) -> bool:
+    """Default iteration-loop termination: stop when the merged DAG
+    has at least one leaf hop (i.e., at least one perturbation reached
+    a successful commit). The iteration count is available for
+    criteria that want to enforce a minimum or require cross-
+    perturbation agreement — this default ignores it."""
     del iteration
-    return len(insights.candidates) >= 1
+    return len(dag.leaves()) >= 1
 
 
 @dataclass
@@ -118,7 +118,7 @@ class LeeuwenAgent(Agent):
     # embedding model for similarity; otherwise they fall back to
     # BoW cosine over tokens. Embeddings are more accurate but cost a
     # bit per question; the BoW fallback is free and usually adequate.
-    use_embeddings_for_merging: bool = False
+    use_embeddings_for_merging: bool = True
 
     # Wiring slots — leave any None and a sensible default is built.
     llm: LLMClient | None = None
@@ -136,7 +136,7 @@ class LeeuwenAgent(Agent):
     # True to stop the loop. Default: ≥1 candidate survives. Override
     # to require corroboration (e.g. ≥2 candidates), cross-validation,
     # or higher member counts.
-    termination_criterion: Callable[[GraphInsights, int], bool] = field(
+    termination_criterion: Callable[[HopDAG, int], bool] = field(
         default=_default_termination
     )
 
@@ -241,16 +241,17 @@ class LeeuwenAgent(Agent):
             )
 
         # Iteration state — survives across iterations; reset per call.
-        # `accumulated_traces` rebuilds the merged DAG end-of-iteration
-        # (equivalent to incremental merge but simpler to reason about).
-        # `prior_plans` flows back into the planner as anti-context so
-        # subsequent iterations take structurally different angles.
-        accumulated_traces = []
+        # `accumulated_jobs` accumulates per-hop JobResults across
+        # iterations; the reconciler rebuilds the hop DAG over all of
+        # them at the end of each iteration. `prior_plans` flows back
+        # into the planner as anti-context so subsequent iterations
+        # take structurally different angles.
+        accumulated_jobs: list = []
         prior_plans: list[Plan] = []
         accumulated_exec = {"n_jobs": 0, "n_ok": 0, "n_failed": 0, "n_cancelled": 0}
         embed_fn = self.llm.embed if self.use_embeddings_for_merging else None
 
-        insights: GraphInsights | None = None
+        dag: HopDAG | None = None
         terminated = False
         terminated_iteration = 0
 
@@ -261,7 +262,7 @@ class LeeuwenAgent(Agent):
                     "iteration": iteration,
                     "max_iterations": self.max_iterations,
                     "n_prior_plans": len(prior_plans),
-                    "n_accumulated_traces": len(accumulated_traces),
+                    "n_accumulated_jobs": len(accumulated_jobs),
                 },
             )
 
@@ -310,36 +311,36 @@ class LeeuwenAgent(Agent):
                 tier=self.proposer_tier,
                 logger=self.logger,
             )
-            accumulated_traces.extend(exec_result.traces)
+            accumulated_jobs.extend(exec_result.job_results)
             iter_summary = exec_result.summary()
             for k in accumulated_exec:
                 accumulated_exec[k] += iter_summary.get(k, 0)
 
-            # 4. Reconcile: rebuild the merged DAG over EVERY trace
-            # accumulated so far. Pure-Python; no LLM calls inside.
-            current_insights: GraphInsights = reconcile_traces(
-                accumulated_traces,
+            # 4. Reconcile: rebuild the hop DAG over every JobResult
+            # accumulated so far. Pure-Python — no LLM calls inside,
+            # except optional embedding lookups for goal similarity.
+            current_dag: HopDAG = reconcile_traces(
+                accumulated_jobs,
                 embed_fn=embed_fn,
                 logger=self.logger,
             )
-            insights = current_insights
+            dag = current_dag
 
-            # 5. Termination check. The default criterion stops on ≥1
-            # candidate; override via `termination_criterion=` for
-            # stricter rules (e.g. require cross-validation).
-            terminated = self.termination_criterion(current_insights, iteration)
+            # 5. Termination check. The default criterion stops on
+            # ≥1 leaf hop (any perturbation reached a final commit);
+            # override via `termination_criterion=` for stricter
+            # rules (e.g. require multiple perturbations to agree).
+            terminated = self.termination_criterion(current_dag, iteration)
 
             self.logger.log(
                 "iteration.end",
                 {
                     "iteration": iteration,
-                    "n_traces_added": len(exec_result.traces),
-                    "n_accumulated_traces": len(accumulated_traces),
-                    "n_candidates": len(current_insights.candidates),
-                    "n_conflicts": len(current_insights.conflicts),
-                    "n_dead_branches": len(current_insights.dead_branches),
-                    "n_cross_validations": len(current_insights.cross_validations),
-                    "fatal_issues": list(current_insights.fatal_issues),
+                    "n_jobs_added": len(exec_result.job_results),
+                    "n_accumulated_jobs": len(accumulated_jobs),
+                    "n_nodes": len(current_dag.nodes),
+                    "n_leaves": len(current_dag.leaves()),
+                    "n_roots": len(current_dag.roots()),
                     "terminated": terminated,
                 },
             )
@@ -348,8 +349,8 @@ class LeeuwenAgent(Agent):
                     "reconcile.done",
                     {
                         "iteration": iteration,
-                        "n_candidates": len(current_insights.candidates),
-                        "n_conflicts": len(current_insights.conflicts),
+                        "n_nodes": len(current_dag.nodes),
+                        "n_leaves": len(current_dag.leaves()),
                         "terminated": terminated,
                     },
                 )
@@ -360,22 +361,22 @@ class LeeuwenAgent(Agent):
 
         if not terminated:
             terminated_iteration = self.max_iterations
-        # Defensive: `insights` must be set (loop ran ≥1 iteration).
-        assert insights is not None
+        # Defensive: `dag` must be set (loop ran ≥1 iteration).
+        assert dag is not None
 
-        # 5. Synthesize over the final GraphInsights. The synth's
-        # output validator enforces structural derivability from the
-        # candidate list.
+        # 6. Synthesize over the final hop DAG. The synth's output
+        # validator enforces structural derivability — the answer
+        # MUST match a leaf hop's committed value.
         synth = synthesize(
             question,
-            insights,
+            dag,
             llm=self.llm,
             tier=self.synth_tier,
             logger=self.logger,
         )
         latency = time.time() - t0
 
-        meta = to_metadata(insights, synth)
+        meta = to_metadata(dag, synth)
         meta["latency"] = latency
         meta["plans"] = [
             {
@@ -385,7 +386,7 @@ class LeeuwenAgent(Agent):
             }
             for p in prior_plans
         ]
-        meta["execution"] = accumulated_exec | {"n_traces": len(accumulated_traces)}
+        meta["execution"] = accumulated_exec | {"n_jobs_total": len(accumulated_jobs)}
         meta["n_iterations"] = terminated_iteration
         meta["terminated_early"] = (
             terminated and terminated_iteration < self.max_iterations

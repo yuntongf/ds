@@ -11,7 +11,7 @@ from ds.agents.leeuwen.execution import _format_upstream, execute_plans
 from ds.agents.leeuwen.logger import LogEvent, Logger
 from ds.agents.leeuwen.planning import Hop, Job, Plan
 from ds.agents.leeuwen.primitives import PrimitiveSet
-from ds.agents.leeuwen.trace import Trace
+from ds.agents.leeuwen.trace import Call, Trace
 
 
 # ── Fakes ──
@@ -329,6 +329,11 @@ def test_first_hop_gets_empty_upstream(monkeypatch):
 
 
 # ── ExecutionResult bookkeeping ──
+
+
+# ── Per-perturbation combined trace (cross-hop lineage) ──
+
+
 
 
 def test_execution_result_summary_counts():

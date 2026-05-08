@@ -216,203 +216,119 @@ def _short_id(node_id: str, width: int = 12) -> str:
 
 
 def _format_dag_dump(data: dict, color: bool) -> str:
-    """Render every super-node in the merged DAG, grouped by layer
-    (search → fetch → extract). Each line shows id, member count,
-    inputs, and a layer-specific summary (query for search, URL for
-    fetch, prompt → value for extract)."""
-    n_search = int(data.get("n_search", 0))
-    n_fetch = int(data.get("n_fetch", 0))
-    n_extract = int(data.get("n_extract", 0))
-    header = _paint("[dag]", BOLD + CYAN, color) + (
-        f" supernodes: search={n_search} fetch={n_fetch} extract={n_extract}"
-    )
-    out: list[str] = [header]
+    """Render the hop-centric merged DAG as one ASCII tree per chain.
 
-    search_nodes = data.get("search") or []
-    if search_nodes:
-        out.append(_paint("  SEARCH:", BOLD + DIM, color))
-        for n in search_nodes:
-            queries = n.get("queries") or []
-            queries_str = " | ".join(_shorten(q, 60) for q in queries[:3])
-            extra_q = (
-                f" +{len(queries) - 3} more" if len(queries) > 3 else ""
-            )
-            n_urls = int(n.get("n_result_urls", 0))
-            tag = _paint(f"    [{_short_id(n['id'])}]", DIM + CYAN, color)
-            out.append(
-                f"{tag} q={queries_str!r}{extra_q}  ({n['n_members']} traces, {n_urls} urls)"
-            )
+    Each chain starts at a root hop (no parent) and walks downstream
+    through children. Each node is one line with the goal, plus
+    indented sub-lines for each per-perturbation member showing the
+    committed answer and its search/fetch/extract lineage.
 
-    fetch_nodes = data.get("fetch") or []
-    if fetch_nodes:
-        out.append(_paint("  FETCH:", BOLD + DIM, color))
-        for n in fetch_nodes:
-            url = n.get("url", "?")
-            disagree = (
-                _paint("  ⚠ bodies disagree", BOLD + YELLOW, color)
-                if n.get("bodies_disagree")
-                else ""
-            )
-            inputs = n.get("inputs") or []
-            inputs_str = (
-                _paint(
-                    f"  ← search:[{', '.join(_short_id(i, 8) for i in inputs[:3])}{'+' if len(inputs) > 3 else ''}]",
-                    DIM,
-                    color,
-                )
-                if inputs
-                else ""
-            )
-            tag = _paint(f"    [{_short_id(n['id'])}]", DIM + CYAN, color)
-            out.append(
-                f"{tag} {url}  ({n['n_members']} traces){disagree}{inputs_str}"
-            )
-
-    extract_nodes = data.get("extract") or []
-    if extract_nodes:
-        out.append(_paint("  EXTRACT:", BOLD + DIM, color))
-        for n in extract_nodes:
-            prompt = _shorten(n.get("prompt", ""), 60)
-            value = _shorten(n.get("value", ""), 80)
-            inputs = n.get("inputs") or []
-            inputs_str = (
-                _paint(
-                    f"  ← fetch:[{', '.join(_short_id(i, 8) for i in inputs[:3])}{'+' if len(inputs) > 3 else ''}]",
-                    DIM,
-                    color,
-                )
-                if inputs
-                else ""
-            )
-            tag = _paint(f"    [{_short_id(n['id'])}]", DIM + CYAN, color)
-            line = (
-                f"{tag} q={prompt!r} → {value!r}  "
-                f"({n['n_members']} traces){inputs_str}"
-            )
-            out.append(line)
-            # When members disagreed, dump the distinct values so the
-            # operator can see what each trace produced before
-            # consensus picked the modal.
-            if n.get("members_disagree"):
-                distinct = n.get("distinct_values") or []
-                for v in distinct[:5]:
-                    out.append(
-                        _paint(f"        ↯ {_shorten(v, 100)}", BOLD + YELLOW, color)
-                    )
-    return "\n".join(out)
-
-
-def _format_analysis_report(data: dict, color: bool) -> str:
-    """Render the analyzer's full GraphInsights report as one event.
-    Sections: CANDIDATES (with provenance + sources), CONFLICTS,
-    DEAD BRANCHES, CROSS-VALIDATIONS, FATAL ISSUES."""
-    n_c = int(data.get("n_candidates", 0))
-    n_cf = int(data.get("n_conflicts", 0))
-    n_d = int(data.get("n_dead_branches", 0))
-    n_cv = int(data.get("n_cross_validations", 0))
-    fatal = data.get("fatal_issues") or []
-
+    Leaves are marked with ``★`` — those are the perturbations'
+    final-hop answers that the synthesizer chooses among."""
+    n_nodes = int(data.get("n_nodes", 0))
+    n_chains = int(data.get("n_chains", 0))
+    n_leaves = int(data.get("n_leaves", 0))
     header = (
-        _paint("[analysis]", BOLD + CYAN, color)
-        + f" candidates={n_c} conflicts={n_cf} dead={n_d} cross_val={n_cv}"
+        _paint("[dag]", BOLD + CYAN, color)
+        + f" {n_nodes} hop nodes · {n_chains} chain(s) · {n_leaves} leaf hop(s)"
     )
     out: list[str] = [header]
 
-    # CANDIDATES — the core deliverable. Each entry shows value,
-    # member_count, cross_validated flag, sources, search context, and
-    # the full provenance chain.
-    candidates = data.get("candidates") or []
-    out.append(_paint(f"  CANDIDATES ({len(candidates)}):", BOLD + GREEN, color))
-    if not candidates:
-        out.append(_paint("    (none — synth will report Insufficient evidence)", DIM, color))
-    for i, c in enumerate(candidates):
-        value = _shorten(c.get("value", ""), 120)
-        n_members = int(c.get("member_count", 0))
-        cv = "✓ cross-validated" if c.get("cross_validated") else ""
-        cv_paint = _paint(cv, BOLD + GREEN, color) if cv else ""
+    if n_nodes == 0:
         out.append(
-            _paint(f"    [{i}]", BOLD + GREEN, color)
-            + f" value={value!r}  (n={n_members}) {cv_paint}"
-        )
-        sources = c.get("sources") or []
-        if sources:
-            shown = sources[:5]
-            extra = f" +{len(sources) - 5} more" if len(sources) > 5 else ""
-            out.append(
-                _paint(f"        sources: {', '.join(shown)}{extra}", DIM, color)
+            _paint(
+                "  (empty — no perturbation reached a successful commit)",
+                DIM,
+                color,
             )
-        queries = c.get("search_queries") or []
-        if queries:
-            shown_q = ", ".join(_shorten(q, 40) for q in queries[:3])
-            extra_q = f" +{len(queries) - 3} more" if len(queries) > 3 else ""
-            out.append(
-                _paint(f"        search queries: {shown_q}{extra_q}", DIM, color)
-            )
-        provenance = c.get("provenance") or []
-        if provenance:
-            out.append(_paint("        provenance:", DIM, color))
-            for step in provenance:
-                out.append(
-                    _paint(
-                        f"          {step.get('kind', '?'):>7} → {_shorten(step.get('summary', ''), 100)}",
-                        DIM,
-                        color,
-                    )
-                )
-
-    # CONFLICTS — non-zero only when members of a super-node disagreed.
-    conflicts = data.get("conflicts") or []
-    out.append(_paint(f"  CONFLICTS ({len(conflicts)}):", BOLD + YELLOW, color))
-    if not conflicts:
-        out.append(_paint("    (none)", DIM, color))
-    for cf in conflicts:
-        layer = cf.get("layer", "?")
-        intent = _shorten(cf.get("intent", ""), 100)
-        out.append(_paint(f"    [{layer}] {intent}", YELLOW, color))
-        for v in (cf.get("values") or [])[:5]:
-            value = _shorten(v.get("value", ""), 80)
-            n = int(v.get("member_count", 0))
-            out.append(_paint(f"        {value!r} (×{n})", DIM, color))
-
-    # DEAD BRANCHES — candidates the analyzer dropped, with reason.
-    dead = data.get("dead_branches") or []
-    out.append(_paint(f"  DEAD BRANCHES ({len(dead)}):", DIM + GRAY, color))
-    if not dead:
-        out.append(_paint("    (none)", DIM, color))
-    for d in dead[:10]:
-        reason = _shorten(d.get("reason", ""), 80)
-        leaf = _short_id(d.get("leaf_node_id", ""), 12)
-        n = int(d.get("n_member_extracts", 0))
-        out.append(
-            _paint(f"    [{leaf}] {reason} ({n} member extracts)", DIM, color)
         )
-    if len(dead) > 10:
-        out.append(_paint(f"    + {len(dead) - 10} more", DIM, color))
+        return "\n".join(out)
 
-    # CROSS-VALIDATIONS — pairs of extracts on the same fetch that agreed.
-    cross_vals = data.get("cross_validations") or []
-    out.append(
-        _paint(f"  CROSS-VALIDATIONS ({len(cross_vals)}):", BOLD + GREEN, color)
-    )
-    if not cross_vals:
-        out.append(_paint("    (none)", DIM, color))
-    for cv in cross_vals[:10]:
-        pair = cv.get("extract_pair") or []
-        pair_str = " ↔ ".join(_short_id(p, 8) for p in pair)
-        agreed = cv.get("agreed_fields") or []
-        agreed_str = (
-            f" on fields {agreed}" if agreed else " (scalar agreement)"
-        )
-        fetch = _short_id(cv.get("fetch_super_node_id", ""), 8)
-        out.append(_paint(f"    {pair_str} on fetch:{fetch}{agreed_str}", DIM, color))
-
-    # FATAL ISSUES — non-empty only when every candidate was dropped.
-    if fatal:
-        out.append(_paint(f"  FATAL ISSUES ({len(fatal)}):", BOLD + RED, color))
-        for issue in fatal:
-            out.append(_paint(f"    - {_shorten(issue, 240)}", BOLD + RED, color))
-
+    chains = data.get("chains") or []
+    for ci, chain in enumerate(chains):
+        if not chain:
+            continue
+        out.append(_paint(f"  CHAIN {ci}:", BOLD + DIM, color))
+        for entry in chain:
+            out.extend(_format_hop_node(entry, color=color))
     return "\n".join(out)
+
+
+def _format_hop_node(entry: dict, *, color: bool) -> list[str]:
+    """One hop node = a header line (id, goal, leaf marker, parents)
+    plus one block per member (committed value + lineage)."""
+    depth = int(entry.get("depth", 0))
+    is_leaf = bool(entry.get("is_leaf"))
+    parents = entry.get("parent_ids") or []
+    prefix = "    " + ("│  " * depth) + ("└─ " if depth > 0 else "")
+
+    short = _short_id(entry.get("id", ""), 10)
+    leaf_mark = (
+        _paint(" ★ LEAF", BOLD + GREEN, color) if is_leaf else ""
+    )
+    parent_str = (
+        _paint(
+            f"  ← parents: {', '.join(_short_id(p, 8) for p in parents[:3])}"
+            + ("+" if len(parents) > 3 else ""),
+            DIM,
+            color,
+        )
+        if parents
+        else _paint("  (root)", DIM, color)
+    )
+    n_members = int(entry.get("n_members", 0))
+    tag = _paint(f"[{short}]", BOLD + CYAN, color)
+    goal = _shorten(entry.get("goal", ""), 110)
+    lines: list[str] = [
+        f"{prefix}{tag} HOP{leaf_mark}  ({n_members} member{'s' if n_members != 1 else ''}){parent_str}",
+        _paint(f"{prefix}    goal: {goal!r}", DIM, color),
+    ]
+
+    member_indent = "    " + ("│  " * depth) + "    "
+    for m in entry.get("members") or []:
+        pid = m.get("perturbation_id")
+        order = m.get("order")
+        scope_tag = _paint(
+            f"[p{pid}.h{order}]", BOLD + MAGENTA, color
+        )
+        committed = _shorten(m.get("committed_value", ""), 140)
+        surrogate = (
+            _paint("  [surrogate lineage]", DIM + YELLOW, color)
+            if m.get("is_surrogate")
+            else ""
+        )
+        lines.append(
+            f"{member_indent}{scope_tag} committed={committed!r}{surrogate}"
+        )
+        for step in m.get("lineage") or []:
+            lines.append(_format_lineage_step(step, indent=member_indent + "      ", color=color))
+    return lines
+
+
+def _format_lineage_step(step: dict, *, indent: str, color: bool) -> str:
+    fn = step.get("fn", "?")
+    if fn == "search":
+        q = _shorten(step.get("query", ""), 70)
+        n_urls = int(step.get("n_urls", 0))
+        return _paint(
+            f"{indent}→ search  q={q!r} ({n_urls} urls)", DIM, color
+        )
+    if fn == "fetch":
+        urls = step.get("urls") or []
+        if not urls:
+            return _paint(f"{indent}→ fetch   (no urls)", DIM, color)
+        first = _shorten(urls[0], 90)
+        more = f" +{len(urls) - 1} more" if len(urls) > 1 else ""
+        return _paint(
+            f"{indent}→ fetch   {first}{more}", DIM, color
+        )
+    if fn == "extract":
+        prompt = _shorten(step.get("prompt", ""), 60)
+        value = _shorten(step.get("value", ""), 80)
+        return _paint(
+            f"{indent}→ extract q={prompt!r} → {value!r}", DIM, color
+        )
+    return _paint(f"{indent}→ {fn}", DIM, color)
 
 
 # Per-perturbation color rotation. Same ANSI palette dsql uses elsewhere
@@ -640,64 +556,65 @@ def format_event(event: LogEvent, *, color: bool = False) -> str:
         label = "[iter.end ✓]" if terminated else "[iter.end]"
         tag = _paint(label, codes, color)
         i = int(data.get("iteration", 0))
-        added = int(data.get("n_traces_added", 0))
-        total = int(data.get("n_accumulated_traces", 0))
-        nc = int(data.get("n_candidates", 0))
-        ncf = int(data.get("n_conflicts", 0))
-        ndb = int(data.get("n_dead_branches", 0))
-        ncv = int(data.get("n_cross_validations", 0))
-        line = (
-            f"{tag} {i}  +{added} traces (total {total})  "
-            f"candidates={nc} conflicts={ncf} dead={ndb} cross_val={ncv}"
+        added = int(data.get("n_jobs_added", 0))
+        total = int(data.get("n_accumulated_jobs", 0))
+        nn = int(data.get("n_nodes", 0))
+        nl = int(data.get("n_leaves", 0))
+        nr = int(data.get("n_roots", 0))
+        return (
+            f"{tag} {i}  +{added} jobs (total {total})  "
+            f"hops={nn} roots={nr} leaves={nl}"
         )
-        fatal = data.get("fatal_issues") or []
-        if fatal:
-            line += "\n" + _paint(
-                "  fatal: " + "; ".join(str(f) for f in fatal[:3]),
-                BOLD + RED,
-                color,
-            )
-        return line
 
     # ── Reconcile + synthesis (existing) ─────────────────────────
 
     if kind == "reconcile.start":
         tag = _paint("[reconcile]", BOLD + CYAN, color)
-        n_traces = int(data.get("n_traces", 0))
-        return f"{tag} traces={n_traces}"
+        n_jobs = int(data.get("n_jobs", 0))
+        return f"{tag} jobs={n_jobs}"
 
     if kind == "reconcile.done":
         tag = _paint("[reconcile-done]", BOLD + CYAN, color)
-        n = int(data.get("n_candidates", 0))
-        return f"{tag} candidates={n}"
+        n_nodes = int(data.get("n_nodes", 0))
+        n_leaves = int(data.get("n_leaves", 0))
+        return f"{tag} nodes={n_nodes} leaves={n_leaves}"
 
     if kind == "dag.dump":
         return _format_dag_dump(data, color)
 
-    if kind == "analysis.report":
-        return _format_analysis_report(data, color)
-
     if kind == "synthesis.start":
         tag = _paint("[synth]", BOLD + MAGENTA, color)
-        c = int(data.get("n_candidates", 0))
-        cf = int(data.get("n_conflicts", 0))
-        d = int(data.get("n_dead_branches", 0))
-        cv = int(data.get("n_cross_validations", 0))
+        n_nodes = int(data.get("n_nodes", 0))
+        n_leaves = int(data.get("n_leaves", 0))
         tier = data.get("tier", "expensive")
-        out = f"{tag} candidates={c} conflicts={cf} dead={d} cross_val={cv} tier={tier}"
-        fatal = data.get("fatal_issues") or []
-        if fatal:
-            out += "\n" + _paint(
-                "  fatal: " + "; ".join(str(f) for f in fatal[:3]),
-                BOLD + RED,
-                color,
-            )
-        return out
+        return f"{tag} nodes={n_nodes} leaves={n_leaves} tier={tier}"
 
     if kind == "synthesis.end":
         tag = _paint("[synth-done]", BOLD + MAGENTA, color)
         ans = _shorten(data.get("answer", ""), 200)
         return f"{tag} {ans}"
+
+    if kind == "synthesis.response.invalid":
+        attempt = int(data.get("attempt", 0))
+        raw = data.get("raw", "")
+        parsed = data.get("parsed_answer", "")
+        leaves = data.get("leaf_values") or []
+        tag = _paint(
+            f"[synth invalid attempt={attempt}]", BOLD + RED, color
+        )
+        lines: list[str] = [tag]
+        lines.append(_paint("  raw response:", DIM, color))
+        for line in (raw.splitlines() if raw else [""]):
+            lines.append(_paint(f"    {line}", DIM, color))
+        lines.append(_paint(f"  parsed: {parsed!r}", DIM, color))
+        lines.append(
+            _paint(f"  allowed leaf values ({len(leaves)}):", DIM, color)
+        )
+        for v in leaves[:10]:
+            lines.append(_paint(f"    - {v}", DIM, color))
+        if len(leaves) > 10:
+            lines.append(_paint(f"    + {len(leaves) - 10} more", DIM, color))
+        return "\n".join(lines)
 
     if kind == "llm_call":
         # Mirror dsql's `[llm]` line exactly so the per-call telemetry

@@ -1,198 +1,163 @@
-"""Public API for the merged-DAG reconciler.
+"""Public API for the hop-centric reconciler.
 
-End-to-end: take N proposer traces, build a merged DAG by per-layer
-equivalence (URL identity for fetch; query+URL similarity for search;
-input-set+prompt for extract), run the deterministic analyzer, return
-a structured ``GraphInsights`` report. The synthesizer consumes the
-report and picks the final value — no LLM calls inside reconcile."""
+End-to-end: take per-hop ``JobResult``s from the executor, build one
+``HopMember`` per successful commit (with its filtered lineage), merge
+members across perturbations by goal similarity into ``HopNode``s,
+return the resulting ``HopDAG``. The synthesizer consumes the DAG
+directly — no analyzer step.
+
+The reconciler emits a single comprehensive log event ``dag.dump``
+that the formatter renders as a per-chain ASCII tree, so the operator
+can read the full reasoning chain top-to-bottom in one place."""
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Any, Callable
 
 from ..logger import Logger, NullLogger
-from ..trace import Trace
-from .analyzer import analyze
-from .dag import build_merged_dag, compute_consensus
-from .types import (
-    AnswerCandidate,
-    ConflictPoint,
-    CrossValidation,
-    DeadBranch,
-    GraphInsights,
-    MergedDAG,
-    ProvenanceStep,
-    SuperNode,
-)
+from .dag import build_hop_dag, compute_hop_lineage, extract_hop_members, merge_by_goal
+from .types import HopDAG, HopMember, HopNode
 
 
 def reconcile_traces(
-    traces: list[Trace],
+    job_results: list,
     *,
     embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
     logger: Logger | None = None,
-) -> GraphInsights:
-    """Build the merged DAG and analyze it. Emits two comprehensive
-    log events for debugging: ``dag.dump`` (full ordered node listing,
-    one entry per super-node) and ``analysis.report`` (full insights
-    breakdown — every candidate, conflict, dead branch, cross-validation
-    in one structured event)."""
+) -> HopDAG:
+    """Build the hop DAG from per-hop ``JobResult``s. Emits one
+    structured ``dag.dump`` event with the full DAG structure for
+    the operator's debug surface."""
     log = logger or NullLogger()
-    log.log("reconcile.start", {"n_traces": len(traces)})
-    dag = build_merged_dag(traces, embed_fn=embed_fn)
+    log.log("reconcile.start", {"n_jobs": len(job_results)})
+    dag = build_hop_dag(job_results, embed_fn=embed_fn)
     log.log("dag.dump", _dag_dump_payload(dag))
-    insights = analyze(dag)
-    log.log("analysis.report", _analysis_report_payload(insights))
-    log.log("reconcile.done", {"n_candidates": len(insights.candidates)})
-    return insights
+    log.log(
+        "reconcile.done",
+        {"n_nodes": len(dag.nodes), "n_leaves": len(dag.leaves())},
+    )
+    return dag
 
 
-def _dag_dump_payload(dag: MergedDAG) -> dict:
-    """Build a structured snapshot of every super-node in the DAG,
-    grouped by kind (search → fetch → extract). Each entry carries the
-    fields the formatter needs to render a one-line summary plus
-    per-node detail (members, inputs, disagreement flag)."""
-    def _node_payload(s: SuperNode) -> dict:
-        m = s.members[0] if s.members else None
-        if s.kind == "search":
-            queries: list[str] = []
-            seen: set[str] = set()
-            for member in s.members:
-                q = member.kwargs.get("query") or (
-                    member.args[0] if member.args else ""
-                )
-                q = str(q) if q else ""
-                if q and q not in seen:
-                    seen.add(q)
-                    queries.append(q)
-            n_urls = (
-                len(s.consensus_value) if isinstance(s.consensus_value, tuple) else 0
-            )
-            detail = {"queries": queries, "n_result_urls": n_urls}
-        elif s.kind == "fetch":
-            url = s.consensus_value if isinstance(s.consensus_value, str) else ""
-            detail = {"url": url, "bodies_disagree": s.has_disagreement}
-        else:  # extract
-            prompt = ""
-            if m is not None:
-                prompt = str(
-                    m.kwargs.get("prompt") or (m.args[1] if len(m.args) > 1 else "")
-                )
-            value = s.consensus_value if not s.is_consensus_unknown else "UNKNOWN"
-            distinct_values: list[str] = []
-            if s.has_disagreement:
-                for key, member_ids in s.member_groups:
-                    if key == "__unknown__":
-                        continue
-                    rep = next((mm for mm in s.members if mm.id == member_ids[0]), None)
-                    if rep is not None:
-                        distinct_values.append(str(rep.result))
-            detail = {
-                "prompt": prompt,
-                "value": value,
-                "is_unknown": s.is_consensus_unknown,
-                "members_disagree": s.has_disagreement,
-                "distinct_values": distinct_values,
-            }
+def _dag_dump_payload(dag: HopDAG) -> dict:
+    """Build a structured per-chain snapshot of the DAG. Each chain
+    is rooted at a hop with no parent (perturbation order=0). Within
+    a chain, nodes are ordered by walking children depth-first.
+
+    Each node payload carries: id, goal, parent_ids, and one entry
+    per member with (perturbation_id, order, committed_value as
+    string, lineage as list of one-line summaries, is_surrogate)."""
+    chains: list[list[dict]] = []
+    visited: set[str] = set()
+    for root in sorted(dag.roots(), key=lambda n: n.id):
+        chain: list[dict] = []
+        _walk_chain(root, dag, chain, visited, depth=0)
+        if chain:
+            chains.append(chain)
+    return {
+        "n_nodes": len(dag.nodes),
+        "n_chains": len(chains),
+        "n_leaves": len(dag.leaves()),
+        "chains": chains,
+    }
+
+
+def _walk_chain(
+    node: HopNode,
+    dag: HopDAG,
+    out: list[dict],
+    visited: set[str],
+    depth: int,
+) -> None:
+    """Depth-first walk from ``node`` through its children. Uses
+    ``visited`` to avoid revisiting nodes (a merged hop can be
+    reachable through multiple parents in a real DAG)."""
+    from .types import HopNode  # local import to silence Pyright noise
+
+    _ = HopNode  # keep mypy happy
+    if node.id in visited:
+        return
+    visited.add(node.id)
+    out.append(_node_payload(node, dag, depth))
+    children = sorted(dag.children_of(node.id), key=lambda c: c.id)
+    for child in children:
+        _walk_chain(child, dag, out, visited, depth + 1)
+
+
+def _node_payload(node: HopNode, dag: HopDAG, depth: int) -> dict:
+    is_leaf = not dag.children_of(node.id)
+    return {
+        "id": node.id,
+        "goal": node.goal,
+        "parent_ids": list(node.parent_ids),
+        "depth": depth,
+        "is_leaf": is_leaf,
+        "n_members": len(node.members),
+        "members": [_member_payload(m) for m in node.members],
+    }
+
+
+def _member_payload(m: HopMember) -> dict:
+    return {
+        "perturbation_id": m.perturbation_id,
+        "order": m.order,
+        "goal": m.goal,
+        "committed_value": _stringify(m.committed_value),
+        "is_surrogate": m.is_surrogate,
+        "lineage": [_call_summary(c) for c in m.lineage],
+    }
+
+
+def _call_summary(c) -> dict:
+    """One-line summary of a Call in a member's lineage."""
+    if c.fn == "search":
+        q = str(c.kwargs.get("query") or (c.args[0] if c.args else ""))
+        n_urls = len(c.result) if isinstance(c.result, list) else 0
+        return {"fn": "search", "query": q, "n_urls": n_urls}
+    if c.fn == "fetch":
+        from ..primitives import Sources
+
+        urls: list[str] = []
+        if isinstance(c.result, Sources):
+            for item in c.result.items:
+                u = item.get("url", "")
+                if u:
+                    urls.append(u)
+        return {"fn": "fetch", "urls": urls}
+    if c.fn == "extract":
+        prompt = str(
+            c.kwargs.get("prompt")
+            or (c.args[1] if len(c.args) > 1 else (c.args[0] if c.args else ""))
+        )
+        value = c.result
         return {
-            "id": s.id,
-            "kind": s.kind,
-            "n_members": len(s.members),
-            "inputs": list(s.inputs),
-            **detail,
+            "fn": "extract",
+            "prompt": prompt,
+            "value": _stringify(value),
         }
-
-    # Order: search → fetch → extract. Within each kind, order by id
-    # for stable output across runs.
-    by_kind: dict[str, list[dict]] = {"search": [], "fetch": [], "extract": []}
-    for kind in ("search", "fetch", "extract"):
-        for s in sorted(dag.by_kind(kind), key=lambda n: n.id):
-            by_kind[kind].append(_node_payload(s))
-    return {
-        "n_search": len(by_kind["search"]),
-        "n_fetch": len(by_kind["fetch"]),
-        "n_extract": len(by_kind["extract"]),
-        "search": by_kind["search"],
-        "fetch": by_kind["fetch"],
-        "extract": by_kind["extract"],
-    }
+    return {"fn": c.fn, "summary": repr(c.result)[:80]}
 
 
-def _analysis_report_payload(insights: GraphInsights) -> dict:
-    """Full structured analysis report. The formatter renders this as
-    sections (CANDIDATES / CONFLICTS / DEAD BRANCHES / CROSS-VALS /
-    FATAL ISSUES) so the operator can read it as a single coherent
-    debug surface."""
-    candidates = []
-    for c in insights.candidates:
-        provenance = [
-            {"kind": step.kind, "summary": step.summary, "id": step.super_node_id}
-            for step in c.provenance
-        ]
-        candidates.append(
-            {
-                "value": c.value,
-                "super_node_id": c.super_node_id,
-                "member_count": c.member_count,
-                "cross_validated": c.cross_validated,
-                "sources": list(c.sources),
-                "search_queries": list(c.search_queries),
-                "provenance": provenance,
-            }
-        )
-    conflicts = []
-    for cf in insights.conflicts:
-        conflicts.append(
-            {
-                "super_node_id": cf.super_node_id,
-                "layer": cf.layer,
-                "intent": cf.intent,
-                "values": [
-                    {"value": v, "member_count": len(ids), "member_ids": list(ids)}
-                    for v, ids in cf.candidate_values
-                ],
-            }
-        )
-    dead = [
-        {
-            "leaf_node_id": d.leaf_node_id,
-            "reason": d.reason,
-            "n_member_extracts": len(d.member_extracts),
-        }
-        for d in insights.dead_branches
-    ]
-    cross_vals = [
-        {
-            "fetch_super_node_id": cv.fetch_super_node_id,
-            "extract_pair": list(cv.extract_pair),
-            "agreed_fields": list(cv.agreed_fields),
-        }
-        for cv in insights.cross_validations
-    ]
-    return {
-        "n_candidates": len(candidates),
-        "n_conflicts": len(conflicts),
-        "n_dead_branches": len(dead),
-        "n_cross_validations": len(cross_vals),
-        "fatal_issues": list(insights.fatal_issues),
-        "candidates": candidates,
-        "conflicts": conflicts,
-        "dead_branches": dead,
-        "cross_validations": cross_vals,
-    }
+def _stringify(v: Any) -> str:
+    """Coerce to a one-line string for log rendering. JSON-dumps
+    non-string structured values; truncates long strings."""
+    if isinstance(v, str):
+        return v
+    try:
+        import json
+
+        return json.dumps(v, default=str, sort_keys=True)
+    except Exception:  # noqa: BLE001
+        return str(v)
 
 
 __all__ = [
     "reconcile_traces",
-    "build_merged_dag",
-    "analyze",
-    "compute_consensus",
-    "MergedDAG",
-    "SuperNode",
-    "GraphInsights",
-    "AnswerCandidate",
-    "ConflictPoint",
-    "CrossValidation",
-    "DeadBranch",
-    "ProvenanceStep",
+    "build_hop_dag",
+    "extract_hop_members",
+    "compute_hop_lineage",
+    "merge_by_goal",
+    "HopDAG",
+    "HopNode",
+    "HopMember",
 ]

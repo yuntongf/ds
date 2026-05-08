@@ -148,13 +148,15 @@ class ScriptedAgentLLM(LLMClient):
         return [[0.0] for _ in texts]
 
 
-def test_agent_plan_execute_synthesize_end_to_end_with_no_extracts():
-    """Single perturbation → 2 hops in series. Hops commit directly
-    (no extract calls). Under v2's merged-DAG analyzer this means:
-    NO terminal extract super-nodes → no candidates → fatal_issues
-    set → synth reports "Insufficient evidence" (the structural
-    enforcement at work — the synth cannot invent an answer the
-    analyzer didn't surface)."""
+def test_agent_plan_execute_synthesize_end_to_end_with_committed_hops():
+    """Single perturbation → 2 hops in series. Each hop's commit
+    becomes a hop_commit super-node; the LAST hop's commit (singleton,
+    not consumed by any further hop_init) surfaces as the candidate.
+    The synth picks it (or the validator's fallback does).
+
+    No extracts in this test: under the new analyzer model commits
+    alone are sufficient to surface a candidate — the chain doesn't
+    need extract evidence for the analyzer to find a last-hop answer."""
     plan = {
         "hops": [
             {"order": 0, "goal": "identify the band that won X"},
@@ -168,44 +170,45 @@ def test_agent_plan_execute_synthesize_end_to_end_with_no_extracts():
     llm = ScriptedAgentLLM(
         plan_json=json.dumps(plan),
         hop_answers=hop_answers,
-        # Synth correctly reports insufficient evidence — the test's
-        # scripted LLM produces this exact text when caller=="synthesize".
-        synth_reply='{"answer": "Insufficient evidence: no extracts were performed", "reasoning": "no candidates"}',
+        # Synth picks the last-hop commit; the candidate value MUST
+        # match what the validator surfaces. We hard-code "The Beaches"
+        # here because the scripted proposer's substring-matching
+        # commits hop-0's answer for hop-1 too (both goals mention
+        # "the band").
+        synth_reply='{"answer": "The Beaches", "reasoning": "last-hop commit"}',
     )
     agent = LeeuwenAgent(
         llm=llm,
         n_perturbations=1,
-        # Cap iterations at 1 so the no-candidates outcome doesn't
-        # trigger the loop's "try again with new plans" path. The
-        # iteration-loop tests below cover that behavior explicitly.
+        # Cap iterations at 1 so callers/counts are deterministic; the
+        # iteration-loop tests cover multi-iteration semantics.
         max_iterations=1,
         proposer_budget=Budget(max_steps=4, max_seconds=10.0),
         log_to_terminal=False,
     )
     result = agent.answer("Who drummed for the band that won X?")
 
-    # The synth correctly reports the absence of evidence.
-    assert "insufficient" in result.answer.lower()
+    # The committed value surfaces as the answer.
+    assert result.answer == "The Beaches"
 
     # Caller breakdown — one planner, one proposer + one commit per hop,
-    # one synth (validates first try, no retry needed because synth
-    # answered "Insufficient evidence" which matches the fatal-issues
-    # validation path).
+    # one hint-generator (adaptive_hints default), one synth.
     callers = [c for c, _ in llm.calls]
     assert callers.count("planner") == 1
     assert callers.count("proposer") == 2
     assert callers.count("commit") == 2
     assert callers.count("synthesize") == 1
 
-    # Metadata carries the plan and execution summary, plus the new
-    # GraphInsights-derived fields.
+    # Metadata carries the plan, execution summary, and hop-DAG shape.
     assert "plans" in result.metadata
     assert len(result.metadata["plans"]) == 1
     assert len(result.metadata["plans"][0]["hops"]) == 2
     assert result.metadata["execution"]["n_jobs"] == 2
     assert result.metadata["execution"]["n_failed"] == 0
-    assert result.metadata["n_candidates"] == 0
-    assert result.metadata["fatal_issues"]  # at least one issue surfaced
+    # Two hops × one perturbation = 2 hop nodes; the last hop is the leaf.
+    assert result.metadata["n_nodes"] == 2
+    assert result.metadata["n_leaves"] == 1
+    assert result.metadata["n_roots"] == 1
 
 
 def test_agent_hop_2_sees_hop_1_answer_in_upstream_context():
@@ -276,12 +279,15 @@ def test_agent_planner_failure_propagates_as_PlanError():
 
 
 def test_agent_silent_when_NullLogger():
-    """NullLogger silences output; agent still works end-to-end."""
+    """NullLogger silences output; agent still works end-to-end. The
+    last-hop commit ('answer') surfaces as the candidate, the synth's
+    plain-string reply parses to itself, and the validator accepts it
+    because it matches the candidate."""
     plan = {"hops": [{"order": 0, "goal": "trivial"}]}
     llm = ScriptedAgentLLM(
         plan_json=json.dumps(plan),
         hop_answers={"trivial": "answer"},
-        synth_reply="answer",
+        synth_reply='{"answer": "answer", "reasoning": "ok"}',
     )
     agent = LeeuwenAgent(
         llm=llm,

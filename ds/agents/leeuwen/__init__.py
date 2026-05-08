@@ -9,17 +9,18 @@ Per question:
    hops at the same order in parallel; orders serial; failure of any
    hop cancels all higher orders in that perturbation only. Each hop
    sees the prior hops' answers as upstream context.
-3. **Reconcile** — flat list of surviving traces feeds into the
-   merged-DAG reconciler. Layers (search → fetch → extract) are
-   merged by per-layer equivalence (URL identity for fetch, query +
-   URL overlap for search, shared inputs + prompt similarity for
-   extract). A pure-Python deterministic analyzer walks the merged
-   DAG and produces a structured `GraphInsights` report (candidates,
-   conflicts, dead branches, cross-validations).
-4. **Synthesize** — single expensive call reads the structured
-   report and picks the final answer. Output is structurally
-   validated against the candidate list — the synth cannot emit a
-   value the analyzer didn't surface.
+3. **Reconcile** — per-hop ``JobResult``s feed into the hop-centric
+   reconciler. Each successful commit becomes a ``HopMember`` whose
+   lineage (the search/fetch/extract chain that produced the
+   committed value) is extracted via ``derived_from`` backtracking
+   from the commit (with a surrogate fallback when the LLM passed a
+   literal answer string). Members are merged across perturbations
+   by goal similarity into a ``HopDAG`` — the only structure the
+   synth sees.
+4. **Synthesize** — single expensive call reads the DAG and picks
+   the final answer from the leaf hops' committed values. Output is
+   structurally validated — the synth cannot emit a value the DAG
+   didn't surface.
 
 Public entry point: :class:`LeeuwenAgent`."""
 
@@ -36,16 +37,7 @@ from .logger import (
     TerminalLogger,
 )
 from .planning import Hop, Job, Plan, PlanError, PlanParseError
-from .reconcile import (
-    AnswerCandidate,
-    ConflictPoint,
-    CrossValidation,
-    DeadBranch,
-    GraphInsights,
-    MergedDAG,
-    ProvenanceStep,
-    SuperNode,
-)
+from .reconcile import HopDAG, HopMember, HopNode
 
 __all__ = [
     "LeeuwenAgent",
@@ -65,13 +57,8 @@ __all__ = [
     # Execution surface
     "JobResult",
     "ExecutionResult",
-    # Reconcile surface (merged-DAG analyzer)
-    "GraphInsights",
-    "AnswerCandidate",
-    "ConflictPoint",
-    "CrossValidation",
-    "DeadBranch",
-    "MergedDAG",
-    "SuperNode",
-    "ProvenanceStep",
+    # Reconcile surface (hop DAG)
+    "HopDAG",
+    "HopNode",
+    "HopMember",
 ]

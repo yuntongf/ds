@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 @dataclass
 class Budget:
-    max_steps: int = 30
+    max_steps: int = 25
     max_searches: int = 20
     max_fetches: int = 20
     max_tokens: int = 500_000

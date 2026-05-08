@@ -195,6 +195,35 @@ def derived(value: Any, *, from_: Any) -> Any:
     return value
 
 
+# ── Synthetic call construction ──────────────────────────────────────
+
+
+def make_synthetic_call(
+    fn: str,
+    *,
+    args: tuple = (),
+    kwargs: dict | None = None,
+    result: Any = None,
+    derived_from: list[str] | None = None,
+) -> Call:
+    """Build a `Call` with caller-supplied fields and a fresh id.
+
+    Used by the executor to synthesize hop_init markers at hop
+    boundaries so the merged DAG can express cross-hop lineage
+    (`hop_init.derived_from` points at the prior hop's commit call).
+    Synthetic calls have `elapsed_ms=0.0` and `error=None`."""
+    return Call(
+        id=uuid.uuid4().hex[:8],
+        fn=fn,
+        args=args,
+        kwargs=dict(kwargs) if kwargs else {},
+        result=result,
+        derived_from=list(derived_from) if derived_from else [],
+        elapsed_ms=0.0,
+        error=None,
+    )
+
+
 # ── Trace walking utilities (used by the proposer's commit-evidence
 # formatter and by the reconciler's analyzer) ────────────────────────
 

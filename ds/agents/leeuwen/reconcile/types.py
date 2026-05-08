@@ -1,166 +1,84 @@
-"""Data types for the merged-DAG reconciler.
+"""Data types for the hop-centric merged DAG.
 
-The reconciler unions N proposer traces into a single ``MergedDAG`` of
-``SuperNode`` objects (one per equivalent group of original ``Call``
-instances), then a deterministic analyzer walks the DAG and produces a
-``GraphInsights`` report. The synthesizer consumes the report and
-picks a final value — no LLM judge in the reconciliation step itself.
-"""
+Each per-perturbation hop becomes one ``HopMember``. Members are
+grouped into ``HopNode``s by goal similarity (one node per equivalence
+class of goals across perturbations), and the resulting ``HopDAG`` is
+the only structure the synthesizer sees.
+
+There is intentionally NO analyzer in this design: the DAG is the
+final output of the reconciliation step, and the synthesizer reads
+the leaves' committed values directly. The DAG is simple enough to
+read top-to-bottom in the log without a separate analysis pass."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from ..trace import Call
 
 
 @dataclass(frozen=True)
-class SuperNode:
-    """A group of equivalent original ``Call`` instances across one or
-    more proposer traces. Each layer (search / fetch / extract) merges
-    by its own equivalence rule:
+class HopMember:
+    """One perturbation's contribution to a merged hop node.
 
-    - **fetch**: URL identity (deterministic; no LLM, no embeddings).
-    - **search**: query-embedding cosine ≥ threshold AND result-URL
-      Jaccard ≥ threshold.
-    - **extract**: shared input super-nodes AND prompt cosine ≥
-      threshold (different output schemas never merge).
+    Carries the per-hop metadata the executor stamped on the job
+    (``perturbation_id``, ``order``, ``goal``), the value that was
+    successfully committed, and the *filtered* lineage of primitive
+    calls that produced that value.
 
-    `inputs` lists the super-node ids of every upstream input across
-    the merged members, deduped. Walking inputs back is how the
-    analyzer builds provenance chains and detects cross-validation."""
+    The lineage is the search → fetch → extract chain reachable from
+    the commit's ``derived_from``. When the LLM dispatched commit with
+    a literal answer string (no ``_origin`` to chain through), the
+    lineage falls back to a SURROGATE: every successful search/fetch/
+    extract call between the commit and the most recent failed extract
+    in the same hop. Failed extracts mark dead-end exploration; calls
+    after them led to the eventual successful commit. The
+    ``is_surrogate`` flag tells the synth (and the operator reading
+    logs) that the lineage was inferred rather than derivation-proven."""
+
+    perturbation_id: int
+    order: int
+    goal: str
+    committed_value: Any
+    lineage: tuple[Call, ...]
+    is_surrogate: bool
+
+
+@dataclass(frozen=True)
+class HopNode:
+    """A merged hop in the DAG. One node per equivalence class of
+    semantically similar goals across perturbations.
+
+    ``parent_ids`` is the set of hop super-node ids whose members are
+    the per-perturbation prior hops (order-1) of any member in this
+    node. A merged node CAN have multiple parents when its members
+    came from perturbations whose own prior hops didn't merge — that's
+    a real DAG, not a tree. Roots have no parents. Leaves have no
+    children (no other node lists this node in its parent_ids)."""
 
     id: str
-    kind: str  # "search" | "fetch" | "extract"
-    members: tuple[Call, ...]
-    inputs: tuple[str, ...]
-    consensus_value: Any
-    is_consensus_unknown: bool
-    has_disagreement: bool
-    # Member-equivalence-class breakdown of the consensus computation.
-    # Each entry: (normalized_value_key, list_of_member_call_ids).
-    # Surfaced for `ConflictPoint.candidate_values` + the cluster-judge
-    # debug surface (when v2 adds it back).
-    member_groups: tuple[tuple[str, tuple[str, ...]], ...] = field(default_factory=tuple)
+    goal: str
+    members: tuple[HopMember, ...]
+    parent_ids: tuple[str, ...]
 
 
 @dataclass(frozen=True)
-class MergedDAG:
-    """The unioned DAG of all proposer traces. Indexed by super-node id
-    for cheap upstream/downstream walks."""
+class HopDAG:
+    """The reconciled hop-centric DAG. Indexed by super-node id."""
 
-    super_nodes: dict[str, SuperNode]
+    nodes: dict[str, HopNode]
 
-    def by_kind(self, kind: str) -> list[SuperNode]:
-        return [s for s in self.super_nodes.values() if s.kind == kind]
+    def roots(self) -> list[HopNode]:
+        return [n for n in self.nodes.values() if not n.parent_ids]
 
-    def upstream(self, node_id: str) -> list[SuperNode]:
-        node = self.super_nodes.get(node_id)
-        if node is None:
-            return []
-        return [self.super_nodes[i] for i in node.inputs if i in self.super_nodes]
+    def children_of(self, node_id: str) -> list[HopNode]:
+        return [n for n in self.nodes.values() if node_id in n.parent_ids]
 
-    def downstream(self, node_id: str) -> list[SuperNode]:
-        return [
-            s for s in self.super_nodes.values()
-            if node_id in s.inputs
-        ]
-
-    def terminals(self) -> list[SuperNode]:
-        """Extract super-nodes whose outputs aren't consumed by any
-        other extract — the answer-bearing leaves."""
-        consumed_by_extract: set[str] = set()
-        for s in self.super_nodes.values():
-            if s.kind != "extract":
-                continue
-            consumed_by_extract.update(s.inputs)
-        return [
-            s for s in self.super_nodes.values()
-            if s.kind == "extract" and s.id not in consumed_by_extract
-        ]
-
-
-@dataclass(frozen=True)
-class ProvenanceStep:
-    """One step in a candidate's evidence chain. The chain reads
-    naturally as "search → fetch → extract" when rendered."""
-
-    kind: str  # "search" | "fetch" | "extract"
-    summary: str  # one-line human-readable description
-    super_node_id: str
-
-
-@dataclass(frozen=True)
-class AnswerCandidate:
-    """An answer the analyzer accepted as viable. The synth's final
-    output MUST be present in this list — output validation enforces
-    that structurally so the synth cannot confabulate.
-
-    `cross_validated` flips True when this candidate's terminal
-    super-node has a sibling extract on the same fetch super-node
-    whose value agrees on overlapping fields. Strong "different
-    question shapes, same evidence" signal."""
-
-    value: Any
-    super_node_id: str
-    member_count: int
-    supporting_extract_ids: tuple[str, ...]
-    provenance: tuple[ProvenanceStep, ...]
-    sources: tuple[str, ...]
-    search_queries: tuple[str, ...]
-    cross_validated: bool
-
-
-@dataclass(frozen=True)
-class ConflictPoint:
-    """A super-node whose members produced ≥2 distinct non-UNKNOWN
-    values. Surfaced at every layer (search / fetch / extract) — the
-    synth needs to see fetch-layer conflicts (e.g. same URL produced
-    different bodies in two fetches → page changed mid-run) as well
-    as extract-layer."""
-
-    super_node_id: str
-    layer: str
-    intent: str
-    candidate_values: tuple[tuple[Any, tuple[str, ...]], ...]
-
-
-@dataclass(frozen=True)
-class DeadBranch:
-    """A subgraph the analyzer dropped from the candidate list. The
-    `reason` names which filter rule fired so the operator (and the
-    synth, if it asks) can see WHY a branch was pruned."""
-
-    leaf_node_id: str
-    reason: str
-    member_extracts: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class CrossValidation:
-    """A pair of extract super-nodes sharing a fetch super-node, with
-    overlapping fields whose values agree across the pair. For scalar
-    answers, `agreed_fields` is empty (the values themselves agree)."""
-
-    fetch_super_node_id: str
-    extract_pair: tuple[str, str]
-    agreed_fields: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class GraphInsights:
-    """The analyzer's output, consumed by the synthesizer.
-
-    `candidates` is POST-FILTER: only viable candidates make it here.
-    Filtered ones surface in `dead_branches` with the rule that
-    dropped them. `fatal_issues` is non-empty only when EVERY candidate
-    was dropped — synth handles that case explicitly (insufficient
-    evidence; do not confabulate)."""
-
-    candidates: tuple[AnswerCandidate, ...]
-    conflicts: tuple[ConflictPoint, ...]
-    dead_branches: tuple[DeadBranch, ...]
-    cross_validations: tuple[CrossValidation, ...]
-    coverage_gaps: tuple[str, ...]
-    fatal_issues: tuple[str, ...]
+    def leaves(self) -> list[HopNode]:
+        """Nodes that no other node lists as a parent — the
+        perturbations' final-hop answers."""
+        consumed: set[str] = set()
+        for n in self.nodes.values():
+            consumed.update(n.parent_ids)
+        return [n for n in self.nodes.values() if n.id not in consumed]

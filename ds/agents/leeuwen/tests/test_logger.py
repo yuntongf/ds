@@ -403,205 +403,150 @@ def test_format_llm_call_matches_dsql_layout():
     assert "[p1]" in s
 
 
-def test_format_dag_dump_renders_all_layers_in_order():
-    """The dag.dump event renders SEARCH → FETCH → EXTRACT sections,
-    with every super-node listed under its layer header."""
+# ── Hop DAG rendering ──
+
+
+def test_format_dag_dump_renders_hop_dag():
+    """The dag.dump event renders one ASCII tree per chain. Each hop
+    node shows id, goal, leaf marker, parent links, and per-member
+    committed values + lineage."""
     s = format_event(
         LogEvent(
             "dag.dump",
             {
-                "n_search": 1, "n_fetch": 2, "n_extract": 1,
-                "search": [
-                    {
-                        "id": "search:a1b2c3d4",
-                        "kind": "search",
-                        "n_members": 3,
-                        "inputs": [],
-                        "queries": ["pluto", "pluto dwarf"],
-                        "n_result_urls": 5,
-                    },
-                ],
-                "fetch": [
-                    {
-                        "id": "fetch:11111111",
-                        "kind": "fetch",
-                        "n_members": 3,
-                        "inputs": ["search:a1b2c3d4"],
-                        "url": "https://wiki/pluto",
-                        "bodies_disagree": False,
-                    },
-                    {
-                        "id": "fetch:22222222",
-                        "kind": "fetch",
-                        "n_members": 1,
-                        "inputs": [],
-                        "url": "https://nasa.gov/pluto",
-                        "bodies_disagree": True,
-                    },
-                ],
-                "extract": [
-                    {
-                        "id": "extract:99999999",
-                        "kind": "extract",
-                        "n_members": 2,
-                        "inputs": ["fetch:11111111"],
-                        "prompt": "kind of object",
-                        "value": "dwarf planet",
-                        "is_unknown": False,
-                        "members_disagree": False,
-                        "distinct_values": [],
-                    },
+                "n_nodes": 2,
+                "n_chains": 1,
+                "n_leaves": 1,
+                "chains": [
+                    [
+                        {
+                            "id": "hop:aaaa1111",
+                            "goal": "find the band that won X",
+                            "parent_ids": [],
+                            "depth": 0,
+                            "is_leaf": False,
+                            "n_members": 1,
+                            "members": [
+                                {
+                                    "perturbation_id": 0,
+                                    "order": 0,
+                                    "goal": "find the band that won X",
+                                    "committed_value": "The Beaches",
+                                    "is_surrogate": False,
+                                    "lineage": [
+                                        {"fn": "search", "query": "phoenix new times", "n_urls": 5},
+                                        {"fn": "fetch", "urls": ["https://wiki/band"]},
+                                        {"fn": "extract", "prompt": "name", "value": "The Beaches"},
+                                    ],
+                                }
+                            ],
+                        },
+                        {
+                            "id": "hop:bbbb2222",
+                            "goal": "find the drummer",
+                            "parent_ids": ["hop:aaaa1111"],
+                            "depth": 1,
+                            "is_leaf": True,
+                            "n_members": 1,
+                            "members": [
+                                {
+                                    "perturbation_id": 0,
+                                    "order": 1,
+                                    "goal": "find the drummer",
+                                    "committed_value": "Eliza Enman-McDaniel",
+                                    "is_surrogate": True,
+                                    "lineage": [
+                                        {"fn": "search", "query": "the beaches drummer", "n_urls": 3},
+                                    ],
+                                }
+                            ],
+                        },
+                    ]
                 ],
             },
         )
     )
-    # Header shows counts
+    # Header counts.
+    assert "[dag]" in s and "2 hop nodes" in s and "1 chain" in s and "1 leaf" in s
+    # Both hops rendered with goal text.
+    assert "find the band that won X" in s and "find the drummer" in s
+    # Leaf marker on the second hop.
+    assert "★" in s
+    # Per-member scope tags.
+    assert "[p0.h0]" in s and "[p0.h1]" in s
+    # Committed values surfaced.
+    assert "The Beaches" in s and "Eliza Enman-McDaniel" in s
+    # Surrogate-lineage flag rendered for the second member.
+    assert "surrogate" in s.lower()
+    # Lineage steps rendered.
+    assert "search" in s and "fetch" in s and "extract" in s
+    assert "https://wiki/band" in s
+    # Parent-link line on the child node.
+    assert "parents:" in s
+
+
+def test_format_synth_invalid_renders_full_raw_response_and_leaf_values():
+    """When the synth's response fails the leaf-value validator, the
+    formatter must surface the FULL raw text (not truncated), the
+    parsed shape, and the allowed leaf values so the operator can
+    diagnose why validation rejected it."""
+    s = format_event(
+        LogEvent(
+            "synthesis.response.invalid",
+            {
+                "attempt": 1,
+                "raw": (
+                    '{"answer": "Owen Evens",\n'  # typo, multi-line JSON
+                    ' "reasoning": "drummer of AJJ"}'
+                ),
+                "parsed_answer": "Owen Evens",
+                "leaf_values": [
+                    "owen evans",
+                    "eliza enman-mcdaniel",
+                ],
+            },
+        )
+    )
+    assert "[synth invalid attempt=1]" in s
+    # Full raw rendered, including BOTH lines of multi-line JSON.
+    assert '"answer": "Owen Evens"' in s
+    assert '"reasoning": "drummer of AJJ"' in s
+    # Parsed shape rendered.
+    assert "parsed:" in s and "Owen Evens" in s
+    # Allowed leaf values listed.
+    assert "allowed leaf values (2)" in s
+    assert "owen evans" in s
+    assert "eliza enman-mcdaniel" in s
+
+
+def test_format_synth_invalid_truncates_long_leaf_value_list():
+    """When more than 10 leaf values exist, only the first 10 render
+    plus a `+ N more` footer."""
+    s = format_event(
+        LogEvent(
+            "synthesis.response.invalid",
+            {
+                "attempt": 2,
+                "raw": '{"answer": "x"}',
+                "parsed_answer": "x",
+                "leaf_values": [f"v{i}" for i in range(15)],
+            },
+        )
+    )
+    assert "+ 5 more" in s
+
+
+def test_format_dag_dump_empty_dag():
+    """An empty DAG (no perturbation reached a successful commit)
+    renders a single explanatory line."""
+    s = format_event(
+        LogEvent(
+            "dag.dump",
+            {"n_nodes": 0, "n_chains": 0, "n_leaves": 0, "chains": []},
+        )
+    )
     assert "[dag]" in s
-    assert "search=1 fetch=2 extract=1" in s
-    # Section headers
-    assert "SEARCH:" in s and "FETCH:" in s and "EXTRACT:" in s
-    # Per-node detail surfaced
-    assert "pluto" in s and "https://wiki/pluto" in s
-    assert "kind of object" in s and "dwarf planet" in s
-    # Disagreement flag rendered for the conflicted fetch
-    assert "bodies disagree" in s
-    # Inputs are linked (rendered as `← search:[short_id]` / `← fetch:[short_id]`)
-    assert "search:[a1b2c3d4]" in s
-    assert "fetch:[11111111]" in s
-
-
-def test_format_dag_dump_surfaces_extract_value_disagreement():
-    """When extract members disagreed, distinct_values are listed under
-    the consensus line so the operator sees what each trace produced."""
-    s = format_event(
-        LogEvent(
-            "dag.dump",
-            {
-                "n_search": 0, "n_fetch": 0, "n_extract": 1,
-                "search": [], "fetch": [],
-                "extract": [
-                    {
-                        "id": "extract:abc",
-                        "kind": "extract",
-                        "n_members": 3,
-                        "inputs": [],
-                        "prompt": "drummer",
-                        "value": "Eliza Enman-McDaniel",
-                        "is_unknown": False,
-                        "members_disagree": True,
-                        "distinct_values": [
-                            "Eliza Enman-McDaniel",
-                            "Kylie Miller",
-                        ],
-                    },
-                ],
-            },
-        )
-    )
-    assert "↯" in s  # disagreement marker
-    assert "Eliza" in s and "Kylie" in s
-
-
-def test_format_analysis_report_renders_all_sections():
-    """The analysis.report event renders CANDIDATES, CONFLICTS,
-    DEAD BRANCHES, CROSS-VALIDATIONS, and FATAL ISSUES sections."""
-    s = format_event(
-        LogEvent(
-            "analysis.report",
-            {
-                "n_candidates": 2,
-                "n_conflicts": 1,
-                "n_dead_branches": 1,
-                "n_cross_validations": 1,
-                "fatal_issues": [],
-                "candidates": [
-                    {
-                        "value": "dwarf planet",
-                        "super_node_id": "extract:c1",
-                        "member_count": 3,
-                        "cross_validated": True,
-                        "sources": ["https://wiki/pluto", "https://nasa.gov/pluto"],
-                        "search_queries": ["pluto"],
-                        "provenance": [
-                            {"kind": "search", "summary": "search 'pluto'", "id": "s1"},
-                            {"kind": "fetch", "summary": "fetch wiki", "id": "f1"},
-                            {"kind": "extract", "summary": "extract type", "id": "c1"},
-                        ],
-                    },
-                    {
-                        "value": "1930",
-                        "super_node_id": "extract:c2",
-                        "member_count": 1,
-                        "cross_validated": False,
-                        "sources": ["https://wiki/pluto"],
-                        "search_queries": [],
-                        "provenance": [],
-                    },
-                ],
-                "conflicts": [
-                    {
-                        "super_node_id": "extract:c3",
-                        "layer": "extract",
-                        "intent": "drummer",
-                        "values": [
-                            {"value": "Eliza", "member_count": 2, "member_ids": ["m1", "m2"]},
-                            {"value": "Kylie", "member_count": 1, "member_ids": ["m3"]},
-                        ],
-                    },
-                ],
-                "dead_branches": [
-                    {
-                        "leaf_node_id": "extract:dead1",
-                        "reason": "all_unknown_consensus",
-                        "n_member_extracts": 2,
-                    },
-                ],
-                "cross_validations": [
-                    {
-                        "fetch_super_node_id": "fetch:f1",
-                        "extract_pair": ["extract:c1", "extract:c2"],
-                        "agreed_fields": [],
-                    },
-                ],
-            },
-        )
-    )
-    assert "[analysis]" in s
-    assert "CANDIDATES (2):" in s
-    assert "dwarf planet" in s and "1930" in s
-    assert "cross-validated" in s
-    assert "https://wiki/pluto" in s
-    assert "provenance:" in s
-    assert "CONFLICTS (1):" in s
-    assert "Eliza" in s and "Kylie" in s
-    assert "DEAD BRANCHES (1):" in s
-    assert "all_unknown_consensus" in s
-    assert "CROSS-VALIDATIONS (1):" in s
-    assert "scalar agreement" in s
-
-
-def test_format_analysis_report_surfaces_fatal_issues():
-    """When fatal_issues is non-empty, render a dedicated FATAL ISSUES
-    section in red."""
-    s = format_event(
-        LogEvent(
-            "analysis.report",
-            {
-                "n_candidates": 0,
-                "n_conflicts": 0,
-                "n_dead_branches": 3,
-                "n_cross_validations": 0,
-                "fatal_issues": ["every candidate dropped by filters"],
-                "candidates": [],
-                "conflicts": [],
-                "dead_branches": [],
-                "cross_validations": [],
-            },
-        )
-    )
-    assert "FATAL ISSUES (1):" in s
-    assert "every candidate dropped" in s
-    assert "Insufficient evidence" in s  # rendered in the no-candidates note
+    assert "empty" in s.lower()
 
 
 # ── Stream + File loggers ──
