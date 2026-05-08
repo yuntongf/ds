@@ -1,23 +1,21 @@
 """Layer 3: a single expensive synthesis pass over the hop DAG.
 
-The reconciler now produces a hop-centric DAG with no analyzer step:
+The reconciler produces a hop-centric DAG with no analyzer step:
 each leaf hop carries one or more committed values from different
 perturbations, plus the search/fetch/extract lineage that produced
 each value. The synth's job is to read the DAG, pick the single best
 final answer from the leaves, and emit it.
 
-**Output is structurally validated**: the synth's answer MUST match a
-committed value present in some leaf hop. If it doesn't, we retry once
-with a stricter prompt enumerating the allowed values; failing that,
-we fall back to the leaf hop value with the highest member_count.
-This makes hallucination at synthesis structurally impossible — not
-just statistically rare.
-"""
+The synth's response is passed through verbatim (modulo JSON parsing
+of the `answer` field). No validator, no retry, no fallback — the
+LLM is trusted to pick a sensible answer from the DAG. Format
+mismatches between the synth's restating of a value and the literal
+leaf-committed value (capitalisation, whitespace, quoted-list-vs-list)
+should not block the answer from surfacing."""
 
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -176,56 +174,6 @@ def _emit_chain(
         _emit_chain(child, dag, out, visited, depth + 1)
 
 
-# ── Output validation ───────────────────────────────────────────────
-
-
-def _normalize(v: Any) -> str:
-    if isinstance(v, str):
-        return re.sub(r"\s+", " ", v.strip().lower())
-    if isinstance(v, (dict, list)):
-        try:
-            return json.dumps(v, sort_keys=True, default=str)
-        except Exception:  # noqa: BLE001
-            return repr(v)
-    return repr(v).lower()
-
-
-def _leaf_values(dag: HopDAG) -> list[Any]:
-    """Every committed value from every member of every leaf hop."""
-    out: list[Any] = []
-    for leaf in dag.leaves():
-        for m in leaf.members:
-            out.append(m.committed_value)
-    return out
-
-
-def _validate_output(answer: Any, dag: HopDAG) -> bool:
-    """Synth's answer must match a leaf hop's committed value (after
-    normalization). Insufficient-evidence text passes when the DAG
-    has no leaves at all."""
-    if isinstance(answer, str) and answer.lower().startswith("insufficient evidence"):
-        return not dag.leaves()
-    target = _normalize(answer)
-    return any(_normalize(v) == target for v in _leaf_values(dag))
-
-
-def _allowed_values_clause(dag: HopDAG) -> str:
-    enumerations: list[str] = []
-    seen: set[str] = set()
-    for v in _leaf_values(dag):
-        key = _normalize(v)
-        if key in seen:
-            continue
-        seen.add(key)
-        enumerations.append(
-            f"  - {json.dumps(v, default=str) if not isinstance(v, str) else v}"
-        )
-    return (
-        "Your previous answer didn't match any leaf committed value. "
-        "Choose ONE of these EXACT values:\n" + "\n".join(enumerations)
-    )
-
-
 def _collect_sources(dag: HopDAG) -> list[str]:
     """Union of fetch URLs across all members' lineages."""
     out: list[str] = []
@@ -254,8 +202,6 @@ def _collect_sources(dag: HopDAG) -> list[str]:
 class Synthesis:
     answer: str
     sources: list[str]
-    used_validator_retry: bool = False
-    used_fallback: bool = False
 
 
 def synthesize(
@@ -267,13 +213,22 @@ def synthesize(
     logger: Logger | None = None,
 ) -> Synthesis:
     """One careful pass over the hop DAG. Returns the final answer
-    plus the union of fetch URLs across every member's lineage."""
+    plus the union of fetch URLs across every member's lineage.
+
+    Pass-through: the synth's response is parsed (JSON `answer` field
+    when present, otherwise raw text) and returned as-is. No
+    validator, no retry, no fallback. The LLM is trusted to pick a
+    sensible answer from the DAG; format mismatches between the
+    LLM's restating and a leaf's literal committed value (whitespace,
+    quoting) shouldn't block the answer from surfacing."""
     log = logger or NullLogger()
     sources_union = _collect_sources(dag)
     leaves = dag.leaves()
 
     # Hard short-circuit: no leaves means no perturbation reached a
-    # successful commit. The synth has nothing to pick from.
+    # successful commit. The synth has nothing to pick from, so we
+    # save an LLM call and return the canonical insufficient-evidence
+    # message directly.
     if not leaves:
         log.log(
             "warning",
@@ -281,7 +236,7 @@ def synthesize(
         )
         msg = "Insufficient evidence: no perturbation reached a final commit."
         log.log("synthesis.end", {"answer": msg})
-        return Synthesis(answer=msg, sources=sources_union, used_fallback=True)
+        return Synthesis(answer=msg, sources=sources_union)
 
     log.log(
         "synthesis.start",
@@ -307,82 +262,13 @@ def synthesize(
     raw = message_text(resp.choices[0].message).strip()
     answer_value = _parse_synth_response(raw)
 
-    used_retry = False
-    used_fallback = False
-    if not _validate_output(answer_value, dag):
-        log.log(
-            "synthesis.response.invalid",
-            {
-                "attempt": 1,
-                "raw": raw,
-                "parsed_answer": str(answer_value)[:500],
-                "leaf_values": [
-                    _normalize(v)[:120] for v in _leaf_values(dag)
-                ],
-            },
-        )
-        used_retry = True
-        retry_resp = llm.chat(
-            [
-                {"role": "system", "content": SYNTHESIS_SYSTEM},
-                {"role": "user", "content": user},
-                {"role": "assistant", "content": raw},
-                {"role": "user", "content": _allowed_values_clause(dag)},
-            ],
-            tier=tier,
-            temperature=0.0,
-            max_tokens=1024,
-            response_format={"type": "json_object"},
-            caller="synthesize",
-        )
-        raw = message_text(retry_resp.choices[0].message).strip()
-        answer_value = _parse_synth_response(raw)
-
-        if not _validate_output(answer_value, dag):
-            log.log(
-                "synthesis.response.invalid",
-                {
-                    "attempt": 2,
-                    "raw": raw,
-                    "parsed_answer": str(answer_value)[:500],
-                    "leaf_values": [
-                        _normalize(v)[:120] for v in _leaf_values(dag)
-                    ],
-                },
-            )
-            # Final fallback: most-corroborated leaf member.
-            best_member: HopMember | None = None
-            best_score = -1
-            for leaf in leaves:
-                # Score = the leaf's member count (higher = more
-                # cross-perturbation agreement on this final answer).
-                score = len(leaf.members)
-                if score > best_score:
-                    best_score = score
-                    best_member = leaf.members[0]
-            if best_member is not None:
-                answer_value = best_member.committed_value
-                used_fallback = True
-                log.log(
-                    "warning",
-                    {
-                        "message": "validator retry failed; falling back to most-corroborated leaf",
-                        "fallback_value": str(best_member.committed_value)[:200],
-                    },
-                )
-
     final_answer = (
         answer_value
         if isinstance(answer_value, str)
         else json.dumps(answer_value, default=str)
     )
     log.log("synthesis.end", {"answer": final_answer})
-    return Synthesis(
-        answer=final_answer,
-        sources=sources_union,
-        used_validator_retry=used_retry,
-        used_fallback=used_fallback,
-    )
+    return Synthesis(answer=final_answer, sources=sources_union)
 
 
 def _parse_synth_response(raw: str) -> Any:
@@ -404,6 +290,4 @@ def to_metadata(dag: HopDAG, synth: Synthesis) -> dict[str, Any]:
         "n_leaves": len(dag.leaves()),
         "n_roots": len(dag.roots()),
         "sources": synth.sources,
-        "used_validator_retry": synth.used_validator_retry,
-        "used_fallback": synth.used_fallback,
     }

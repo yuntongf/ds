@@ -102,6 +102,40 @@ phrase the `goal` accordingly.
 8. **Increment `order` only when there's a real dependency.** A hop that needs a prior hop's answer goes at a strictly higher order. A hop that doesn't, doesn't.
 
 == PERSPECTIVE ==
+You'll receive a structured hint shaped as:
+  [anchor=X, direction=Y, skepticism=W]
+  <one-sentence research strategy>
+
+(Or, on iteration-1 fallback, just a plain phrase.) When the structured \
+form is present, use the axes to shape the decomposition. Source choice \
+is INTENTIONALLY not an axis — leave that to the research agent. Don't \
+pin a particular source type in the hop goals.
+
+- **anchor** — which slot to resolve first
+  * `primary_entity`        → emit a SELECT hop on the main subject first.
+  * `secondary_entity`      → emit a SELECT on the secondary subject first \
+                              (the qualifier, the person/place named alongside).
+  * `distinguishing_metric` → start with the year / number / qualifier; \
+                              the entity is derived from it.
+  * `answer_shape`          → start with a fetch-anchored hop targeting \
+                              the source whose native FORMAT contains the \
+                              answer (table, index, ranked list). The \
+                              kind of source is the agent's call.
+- **direction**
+  * `forward`  → anchor → fact, chained PROJECTs.
+  * `backward` → start with a hop that fetches the canonical source whose \
+                 native shape is the answer's shape; extract from that \
+                 single page.
+- **skepticism**
+  * `trust`       → use distinctive phrases as proper nouns; the SELECT \
+                    keeps the literal phrase.
+  * `interrogate` → distinctive phrases may be paraphrase, not named \
+                    entities; emit a SELECT that derives the entity from \
+                    DESCRIPTIVE features (the underlying property, the \
+                    year, the awarding body) rather than keyword-matching \
+                    the phrase. Add a sub-step that disambiguates if needed.
+
+THE HINT:
 {hint}
 
 == OUTPUT ==
@@ -293,33 +327,107 @@ def decompose(
 
 
 _HINT_SYSTEM = """\
-You generate diverse "angle hints" for a multi-perturbation research \
-ensemble. Each hint is one short imperative phrase that frames how a \
-research agent should attack the QUESTION.
+You generate N_HINTS angle hints. Each hint is a research STRATEGY,
+not a paraphrase of the question.
 
-Goal: maximize diversity across the N_HINTS hints. They must explore \
-STRUCTURALLY DIFFERENT strategies — different entry points, different \
-anchor entities, different source families (encyclopedic vs. official \
-records vs. news vs. databases), different decomposition shapes \
-(top-down vs. bottom-up, forward-chaining vs. backward-chaining from \
-the answer shape).
+You MUST diversify along these axes. No two hints may share the same
+(anchor, direction, skepticism) tuple.
 
-Constraints:
-- Each hint: ONE sentence, imperative voice, ≤ 25 words.
-- Hints SHOULD be question-specific when the question gives you \
-something to anchor on (named entity, year, source type). Generic \
-fallback phrasing is acceptable when the question is too abstract.
-- No two hints describe the same strategy.
+axes:
+  anchor          — which slot to resolve first
+    {primary_entity, secondary_entity, distinguishing_metric, answer_shape}
+  direction
+    forward       — anchor → fact, chain forward to the answer
+    backward      — start from the answer's expected shape (e.g. "list of 3
+                    named categories") and locate the canonical source that
+                    natively contains that shape
+  skepticism
+    trust         — treat distinctive phrases as proper nouns
+    interrogate   — assume distinctive phrases may be descriptive paraphrase;
+                    do NOT lexical-match them as named entities
+
+Source preference is intentionally NOT an axis. Don't pin the strategy
+to a particular kind of source (encyclopedic vs. news vs. official
+records, etc.); leave the source decision to the research agent. Hints
+that differ only in source preference are anti-patterns.
+
+REQUIRED COVERAGE (when N_HINTS >= 3):
+  - at least one hint with direction=backward
+  - at least one hint with skepticism=interrogate
+  - at least one hint anchored on something other than primary_entity
+
+ANTI-PATTERNS (do not produce):
+  - hints that all start "Identify X, then find Y"
+  - hints that pin a specific source family (encyclopedic / official /
+    leaderboard / news / community / database) — the agent picks
+  - hints that paraphrase the question without committing to a strategy
+
+Each phrase: one imperative sentence, ≤25 words.
 
 OUTPUT (strict JSON, no prose, no fences):
-{"hints": ["...", "...", "..."]}
-
-Examples of good hint shapes (illustrative — adapt to the question):
-- "Anchor on the year and walk forward through dated official press releases."
-- "Find an authoritative leaderboard or index page covering the whole set before extracting."
-- "Work backwards from the required answer shape — what canonical table contains it?"
-- "Resolve the named entity first; only then evaluate the qualifier."
+{"hints": [
+  {"anchor": "...", "direction": "...", "skepticism": "...",
+   "phrase": "..."},
+  ...
+]}
 """
+
+
+# Allowed axis values — used by `generate_hints` to validate the
+# structured response. A hint with any out-of-domain axis is dropped.
+_HINT_ANCHORS = frozenset(
+    {"primary_entity", "secondary_entity", "distinguishing_metric", "answer_shape"}
+)
+_HINT_DIRECTIONS = frozenset({"forward", "backward"})
+_HINT_SKEPTICISMS = frozenset({"trust", "interrogate"})
+
+
+def _render_structured_hint(h: dict) -> str:
+    """Render a parsed hint dict into the single-string shape that
+    flows through the rest of the system (planner template + proposer
+    system-hint append).
+
+    Format::
+
+        [anchor=<a>, direction=<d>, skepticism=<sk>]
+        <phrase>
+
+    Both the planner and the proposer treat the hint as opaque text,
+    so embedding the axes inline is enough — the decomposer system
+    prompt explains how to read them."""
+    return (
+        f"[anchor={h['anchor']}, direction={h['direction']}, "
+        f"skepticism={h['skepticism']}]\n"
+        f"{h['phrase'].strip()}"
+    )
+
+
+def _validate_structured_hint(h: object) -> dict | None:
+    """Coerce one LLM-emitted hint object into a clean dict, or
+    None when any required field is missing or out-of-domain."""
+    if not isinstance(h, dict):
+        return None
+    try:
+        anchor = str(h["anchor"]).strip()
+        direction = str(h["direction"]).strip()
+        skepticism = str(h["skepticism"]).strip()
+        phrase = str(h["phrase"]).strip()
+    except (KeyError, TypeError):
+        return None
+    if anchor not in _HINT_ANCHORS:
+        return None
+    if direction not in _HINT_DIRECTIONS:
+        return None
+    if skepticism not in _HINT_SKEPTICISMS:
+        return None
+    if not phrase:
+        return None
+    return {
+        "anchor": anchor,
+        "direction": direction,
+        "skepticism": skepticism,
+        "phrase": phrase,
+    }
 
 
 def _format_prior_hints_block(prior_plans: list["Plan"]) -> str:
@@ -401,31 +509,40 @@ def generate_hints(
         raw_hints = obj.get("hints")
         if not isinstance(raw_hints, list):
             raise ValueError("'hints' is missing or not a list")
-        cleaned: list[str] = []
+
+        # Validate each hint object; drop malformed entries; dedupe by
+        # the (anchor, direction, skepticism) tuple so we don't emit
+        # two perturbations with the same strategy.
+        validated: list[dict] = []
+        seen_tuples: set[tuple[str, str, str]] = set()
         for h in raw_hints:
-            if not isinstance(h, str):
+            v = _validate_structured_hint(h)
+            if v is None:
                 continue
-            s = h.strip()
-            if s and s not in cleaned:
-                cleaned.append(s)
-        if not cleaned:
+            key = (v["anchor"], v["direction"], v["skepticism"])
+            if key in seen_tuples:
+                continue
+            seen_tuples.add(key)
+            validated.append(v)
+        if not validated:
             raise ValueError("no usable hints in response")
-        # Pad with fallback hints (de-duplicated against what we got)
-        # if the LLM returned fewer than requested.
-        if len(cleaned) < n_hints and fallback:
+        rendered = [_render_structured_hint(v) for v in validated]
+
+        # Pad with fallback strings if the LLM returned fewer valid
+        # hints than requested. Fallback hints don't carry axes — they
+        # flow through as plain strings (the planner's perspective
+        # block handles either shape).
+        if len(rendered) < n_hints and fallback:
             for fb in fallback:
-                if len(cleaned) >= n_hints:
+                if len(rendered) >= n_hints:
                     break
-                if fb and fb not in cleaned:
-                    cleaned.append(fb)
-        # Last-resort padding: cycle the fallback (or empty string).
+                if fb and fb not in rendered:
+                    rendered.append(fb)
         i = 0
-        while len(cleaned) < n_hints:
-            cleaned.append(
-                fallback[i % len(fallback)] if fallback else ""
-            )
+        while len(rendered) < n_hints:
+            rendered.append(fallback[i % len(fallback)] if fallback else "")
             i += 1
-        result = cleaned[:n_hints]
+        result = rendered[:n_hints]
         log.log("hints.generated", {"hints": result, "source": "llm"})
         return result
     except Exception as e:  # noqa: BLE001

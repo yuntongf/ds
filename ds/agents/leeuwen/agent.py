@@ -65,11 +65,11 @@ class LeeuwenAgent(Agent):
     # the merged-DAG analyzer consolidates by URL identity (fetches),
     # query similarity (searches), and shared inputs + prompt
     # similarity (extracts). Bump to 6-8 for accuracy-critical runs.
-    n_perturbations: int = 3
+    n_perturbations: int = 5
     # Cap on hops per perturbation. The decomposer is told this limit
     # explicitly; it retries on overrun. Three is a sensible default —
     # most multi-hop questions in deep-search benchmarks have 2-4 hops.
-    max_hops_per_perturbation: int = 3
+    max_hops_per_perturbation: int = 5
     # How many times the planner can re-prompt itself with a correction
     # before raising `PlanError`. The user opted for hard failure rather
     # than a fallback to single-hop, so the planner must succeed within

@@ -594,28 +594,6 @@ def format_event(event: LogEvent, *, color: bool = False) -> str:
         ans = _shorten(data.get("answer", ""), 200)
         return f"{tag} {ans}"
 
-    if kind == "synthesis.response.invalid":
-        attempt = int(data.get("attempt", 0))
-        raw = data.get("raw", "")
-        parsed = data.get("parsed_answer", "")
-        leaves = data.get("leaf_values") or []
-        tag = _paint(
-            f"[synth invalid attempt={attempt}]", BOLD + RED, color
-        )
-        lines: list[str] = [tag]
-        lines.append(_paint("  raw response:", DIM, color))
-        for line in (raw.splitlines() if raw else [""]):
-            lines.append(_paint(f"    {line}", DIM, color))
-        lines.append(_paint(f"  parsed: {parsed!r}", DIM, color))
-        lines.append(
-            _paint(f"  allowed leaf values ({len(leaves)}):", DIM, color)
-        )
-        for v in leaves[:10]:
-            lines.append(_paint(f"    - {v}", DIM, color))
-        if len(leaves) > 10:
-            lines.append(_paint(f"    + {len(leaves) - 10} more", DIM, color))
-        return "\n".join(lines)
-
     if kind == "llm_call":
         # Mirror dsql's `[llm]` line exactly so the per-call telemetry
         # looks the same across both agents.

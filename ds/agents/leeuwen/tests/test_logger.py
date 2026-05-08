@@ -485,56 +485,6 @@ def test_format_dag_dump_renders_hop_dag():
     assert "parents:" in s
 
 
-def test_format_synth_invalid_renders_full_raw_response_and_leaf_values():
-    """When the synth's response fails the leaf-value validator, the
-    formatter must surface the FULL raw text (not truncated), the
-    parsed shape, and the allowed leaf values so the operator can
-    diagnose why validation rejected it."""
-    s = format_event(
-        LogEvent(
-            "synthesis.response.invalid",
-            {
-                "attempt": 1,
-                "raw": (
-                    '{"answer": "Owen Evens",\n'  # typo, multi-line JSON
-                    ' "reasoning": "drummer of AJJ"}'
-                ),
-                "parsed_answer": "Owen Evens",
-                "leaf_values": [
-                    "owen evans",
-                    "eliza enman-mcdaniel",
-                ],
-            },
-        )
-    )
-    assert "[synth invalid attempt=1]" in s
-    # Full raw rendered, including BOTH lines of multi-line JSON.
-    assert '"answer": "Owen Evens"' in s
-    assert '"reasoning": "drummer of AJJ"' in s
-    # Parsed shape rendered.
-    assert "parsed:" in s and "Owen Evens" in s
-    # Allowed leaf values listed.
-    assert "allowed leaf values (2)" in s
-    assert "owen evans" in s
-    assert "eliza enman-mcdaniel" in s
-
-
-def test_format_synth_invalid_truncates_long_leaf_value_list():
-    """When more than 10 leaf values exist, only the first 10 render
-    plus a `+ N more` footer."""
-    s = format_event(
-        LogEvent(
-            "synthesis.response.invalid",
-            {
-                "attempt": 2,
-                "raw": '{"answer": "x"}',
-                "parsed_answer": "x",
-                "leaf_values": [f"v{i}" for i in range(15)],
-            },
-        )
-    )
-    assert "+ 5 more" in s
-
 
 def test_format_dag_dump_empty_dag():
     """An empty DAG (no perturbation reached a successful commit)
