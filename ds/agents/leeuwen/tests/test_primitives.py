@@ -245,15 +245,13 @@ def test_extract_with_no_sources_returns_unknown():
 
 
 def test_extract_returns_string_without_schema():
-    # New contract: the LLM must respond with `{"answer": ..., "excerpt": ...}`,
-    # the excerpt is verified verbatim against the source, AND a
-    # post-verbatim semantic judge confirms the excerpt actually answers
-    # the question (mirrors dsql's sem_extract second judge call).
+    # Contract: the LLM must respond with `{"answer": ..., "excerpt": ...}`,
+    # the excerpt is verified verbatim against the source. There is NO
+    # post-verbatim semantic judge — the verbatim guarantee is purely
+    # anti-hallucination, and whether the excerpt actually answers the
+    # question is the synthesizer's call to make later.
     llm = ScriptedLLM(
-        replies=[
-            '{"answer": "Pluto", "excerpt": "Pluto is a dwarf planet."}',
-            '{"verdict": "supported", "reason": "answer is in the excerpt"}',
-        ]
+        replies=['{"answer": "Pluto", "excerpt": "Pluto is a dwarf planet."}']
     )
     p = _bundle(llm=llm)
     bound = p.bind(budget=Budget())
@@ -262,6 +260,8 @@ def test_extract_returns_string_without_schema():
     assert out == "Pluto"
     # The verified excerpt is exposed for the proposer/commit layer.
     assert bound.last_excerpt == "Pluto is a dwarf planet."
+    # Only one LLM call — no second semantic-check call.
+    assert len(llm.replies) == 0
 
 
 def test_extract_unknown_marker_is_recognized():
@@ -280,7 +280,6 @@ def test_extract_with_schema_parses_json():
         replies=[
             '{"answer": {"name": "Pluto", "type": "dwarf planet"}, '
             '"excerpt": "Pluto is a dwarf planet."}',
-            '{"verdict": "supported", "reason": "ok"}',
         ]
     )
     p = _bundle(llm=llm)
@@ -314,62 +313,30 @@ def test_extract_with_schema_unknown_marker():
     assert out is UNKNOWN
 
 
-def test_judge_returns_dict():
-    llm = ScriptedLLM(replies=['{"verdict": "supported", "reason": "ok"}'])
-    p = _bundle(llm=llm)
-    bound = p.bind(budget=Budget())
-    out = bound.judge("X is true", "X is true. -- source")
-    assert out["verdict"] == "supported"
-
-
-def test_extract_rejects_off_topic_verbatim_via_semantic_check():
-    """Post-verbatim semantic check (port of dsql's sem_extract second
-    judge call): the excerpt is verbatim in the source, but it doesn't
-    actually answer the question. The judge says 'not supported' and
-    the extract is dropped."""
+def test_extract_returns_value_when_excerpt_off_topic_but_verbatim():
+    """No semantic check on the excerpt: the verbatim guarantee is
+    purely anti-hallucination. An off-topic-but-verbatim quote still
+    surfaces the answer; whether it actually answers the question is
+    the synthesizer's call to make at the merged-DAG layer."""
     llm = ScriptedLLM(
         replies=[
-            # Excerpt IS in the source, but it's about a different attribute.
+            # Excerpt IS in the source, but it's about classification
+            # not mass. Under the old semantic-check regime this would
+            # have been rejected; now it passes through.
             '{"answer": "1.303 × 10^22 kg", '
             '"excerpt": "Pluto is a dwarf planet in the Kuiper belt."}',
-            # The judge sees: claim="Q: mass of Pluto?\\nA: 1.303 × 10^22 kg",
-            # evidence=excerpt about Pluto being a dwarf planet — does
-            # not support a mass claim.
-            '{"verdict": "not supported", "reason": "excerpt is about '
-            'classification, not mass"}',
         ]
     )
     p = _bundle(llm=llm)
     bound = p.bind(budget=Budget())
-    src = Sources(items=[{"url": "u", "body": "Pluto is a dwarf planet in the Kuiper belt."}])
+    src = Sources(
+        items=[{"url": "u", "body": "Pluto is a dwarf planet in the Kuiper belt."}]
+    )
     out = bound.extract(src, "What is the mass of Pluto?")
-    assert out is UNKNOWN
-    assert "semantic check failed" in bound.last_extract_error
-    assert "classification" in bound.last_extract_error
-
-
-def test_extract_semantic_check_disabled_skips_judge_call():
-    """With `extract_semantic_check=False`, the post-verbatim judge is
-    not called — the only LLM call is the extract itself. Test this by
-    providing only ONE scripted reply (the extract) and asserting it
-    returns the answer instead of failing on a missing judge reply."""
-    llm = ScriptedLLM(
-        replies=['{"answer": "Pluto", "excerpt": "Pluto is a dwarf planet."}']
-    )
-    p = PrimitiveSet(
-        llm=llm,
-        search_provider=FakeSearch(),
-        fetcher=FakeFetcher(),
-        extract_semantic_check=False,
-    )
-    bound = p.bind(budget=Budget())
-    src = Sources(items=[{"url": "u", "body": "Pluto is a dwarf planet."}])
-    out = bound.extract(src, "What is Pluto?")
-    assert out == "Pluto"
-    # Only one LLM call was scripted; if the judge had fired we'd have
-    # popped past the end of the replies list (and the empty-string
-    # response would have been parsed as "not supported" → UNKNOWN).
-    assert len(llm.replies) == 0  # the one extract reply was consumed
+    # The answer flows through; the excerpt was verbatim so the
+    # anti-hallucination contract is satisfied.
+    assert out == "1.303 × 10^22 kg"
+    assert bound.last_excerpt == "Pluto is a dwarf planet in the Kuiper belt."
 
 
 def test_extract_rejects_non_verbatim_excerpt_as_unknown():

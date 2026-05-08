@@ -290,127 +290,42 @@ def test_plan_dataclass_is_frozen_and_hashable():
 _FALLBACK = ["fb-0", "fb-1", "fb-2"]
 
 
-def _hint(
-    anchor: str = "primary_entity",
-    direction: str = "forward",
-    skepticism: str = "trust",
-    phrase: str = "Identify the entity first.",
-) -> dict:
-    """Build a structured hint object the LLM is asked to emit."""
-    return {
-        "anchor": anchor,
-        "direction": direction,
-        "skepticism": skepticism,
-        "phrase": phrase,
-    }
-
-
-def test_generate_hints_happy_path_renders_axes_inline():
-    """LLM returns structured hints; generate_hints renders each as
-    `[anchor=..., direction=..., skepticism=...]\\n<phrase>`."""
-    payload = {
-        "hints": [
-            _hint(phrase="Anchor on the primary entity."),
-            _hint(
-                anchor="distinguishing_metric",
-                direction="backward",
-                skepticism="interrogate",
-                phrase="Work backward from the answer's native shape.",
-            ),
-        ]
-    }
-    llm = ScriptedLLM([json.dumps(payload)])
+def test_generate_hints_happy_path():
+    """LLM returns valid JSON with N short hint phrases → those exact
+    strings come back, source='llm' is logged."""
+    llm = ScriptedLLM([json.dumps({"hints": ["a", "b", "c"]})])
     rec = RecordingLogger()
     out = generate_hints(
-        "Q?", n_hints=2, llm=llm, fallback=_FALLBACK, logger=rec,
+        "Q?", n_hints=3, llm=llm, fallback=_FALLBACK, logger=rec,
     )
-    assert len(out) == 2
-    # First hint renders all three axes inline followed by the phrase.
-    assert "anchor=primary_entity" in out[0]
-    assert "direction=forward" in out[0]
-    assert "skepticism=trust" in out[0]
-    assert "Anchor on the primary entity." in out[0]
-    # source_family is intentionally NOT an axis any more.
-    assert "source_family" not in out[0]
-    # Second hint preserves its distinct axes.
-    assert "anchor=distinguishing_metric" in out[1]
-    assert "direction=backward" in out[1]
-    assert "Work backward" in out[1]
+    assert out == ["a", "b", "c"]
     ev = next(e for e in rec.events if e.kind == "hints.generated")
     assert ev.data["source"] == "llm"
 
 
-def test_generate_hints_dedupes_by_axis_tuple():
-    """Two hints with the same (anchor, direction, skepticism) tuple
-    are duplicates regardless of phrase wording — keep the first,
-    drop the second, pad from fallback."""
-    payload = {
-        "hints": [
-            _hint(phrase="phrase A"),
-            _hint(phrase="phrase B (different wording, same strategy)"),
-            _hint(
-                anchor="answer_shape",
-                direction="backward",
-                skepticism="interrogate",
-                phrase="Distinct strategy.",
-            ),
-        ]
-    }
-    llm = ScriptedLLM([json.dumps(payload)])
-    out = generate_hints(
-        "Q?", n_hints=3, llm=llm, fallback=_FALLBACK,
-    )
-    # Exactly 3 hints back. The duplicate-tuple second entry was dropped;
-    # one fallback was pulled in to fill the slot.
+def test_generate_hints_pads_when_llm_returns_too_few():
+    """LLM returned only 1 hint but we asked for 3 → pad from fallback,
+    skipping any duplicates of the LLM-returned hints."""
+    llm = ScriptedLLM([json.dumps({"hints": ["only-one"]})])
+    out = generate_hints("Q?", n_hints=3, llm=llm, fallback=_FALLBACK)
     assert len(out) == 3
-    rendered = "\n---\n".join(out)
-    assert "phrase A" in rendered
-    assert "Distinct strategy." in rendered
-    # Padded from fallback list (one of fb-0/1/2 appears).
-    assert any(fb in out for fb in _FALLBACK)
+    assert out[0] == "only-one"
+    assert "fb-0" in out and "fb-1" in out
 
 
-def test_generate_hints_drops_hints_with_invalid_axis_values():
-    """A hint with an out-of-domain anchor / direction / skepticism
-    is dropped silently; valid hints survive; padding fills the rest."""
-    payload = {
-        "hints": [
-            _hint(anchor="primary_entity"),  # valid
-            _hint(anchor="bogus"),             # invalid — dropped
-            _hint(direction="sideways"),       # invalid — dropped
-            _hint(skepticism="paranoid"),      # invalid — dropped
-        ]
-    }
-    llm = ScriptedLLM([json.dumps(payload)])
-    out = generate_hints(
-        "Q?", n_hints=3, llm=llm, fallback=_FALLBACK,
-    )
-    assert len(out) == 3
-    # Exactly one valid LLM hint; remaining two come from fallback.
-    llm_hints = [h for h in out if "anchor=primary_entity" in h]
-    assert len(llm_hints) == 1
+def test_generate_hints_truncates_when_llm_returns_too_many():
+    llm = ScriptedLLM([json.dumps({"hints": ["a", "b", "c", "d", "e"]})])
+    out = generate_hints("Q?", n_hints=3, llm=llm, fallback=_FALLBACK)
+    assert out == ["a", "b", "c"]
 
 
-def test_generate_hints_drops_hints_missing_required_fields():
-    """A hint missing `phrase` or any axis is dropped."""
-    payload = {
-        "hints": [
-            _hint(),
-            {"anchor": "primary_entity"},   # missing direction/skepticism/etc.
-            {                                 # missing phrase
-                "anchor": "secondary_entity",
-                "direction": "forward",
-                "skepticism": "trust",
-            },
-        ]
-    }
-    llm = ScriptedLLM([json.dumps(payload)])
-    out = generate_hints(
-        "Q?", n_hints=3, llm=llm, fallback=_FALLBACK,
-    )
-    # Only the well-formed hint survives; the rest come from fallback.
-    valid_hints = [h for h in out if "anchor=" in h]
-    assert len(valid_hints) == 1
+def test_generate_hints_dedupes_within_llm_response():
+    """If the LLM emits duplicates, keep only the first occurrence
+    and pad to n_hints from fallback."""
+    llm = ScriptedLLM([json.dumps({"hints": ["a", "a", "b"]})])
+    out = generate_hints("Q?", n_hints=3, llm=llm, fallback=_FALLBACK)
+    assert out[0] == "a" and out[1] == "b"
+    assert len(out) == 3 and len(set(out)) == 3
 
 
 def test_generate_hints_falls_back_on_invalid_json():
@@ -445,30 +360,11 @@ def test_generate_hints_falls_back_on_missing_key():
     assert out == ["fb-0", "fb-1"]
 
 
-def test_generate_hints_falls_back_when_every_hint_is_invalid():
-    """All hints have invalid axis values → no validated hints → full
-    fallback (and `source='fallback'` in the log event)."""
-    payload = {
-        "hints": [
-            _hint(anchor="bogus"),
-            _hint(direction="sideways"),
-        ]
-    }
-    llm = ScriptedLLM([json.dumps(payload)])
-    rec = RecordingLogger()
-    out = generate_hints(
-        "Q?", n_hints=2, llm=llm, fallback=_FALLBACK, logger=rec,
-    )
-    assert out == ["fb-0", "fb-1"]
-    ev = next(e for e in rec.events if e.kind == "hints.generated")
-    assert ev.data["source"] == "fallback"
-
-
 def test_generate_hints_user_message_includes_prior_plans_block():
     """When prior_plans is non-empty, the user message has a PRIOR HINTS
     block listing each prior plan's hint and a PRIOR PLANS block listing
     the hops they generated."""
-    llm = ScriptedLLM([json.dumps({"hints": [_hint()]})])
+    llm = ScriptedLLM([json.dumps({"hints": ["a", "b"]})])
     prior = [
         Plan(
             perturbation_id=0,
@@ -496,7 +392,7 @@ def test_generate_hints_user_message_includes_prior_plans_block():
 
 def test_generate_hints_no_prior_plans_means_no_prior_block():
     """First-iteration call: user message has no PRIOR HINTS block."""
-    llm = ScriptedLLM([json.dumps({"hints": [_hint()]})])
+    llm = ScriptedLLM([json.dumps({"hints": ["a"]})])
     generate_hints("Q?", n_hints=1, llm=llm, fallback=_FALLBACK)
     user_msg = next(
         m["content"] for m in llm.calls[0]

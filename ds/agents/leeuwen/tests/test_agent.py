@@ -111,26 +111,7 @@ class ScriptedAgentLLM(LLMClient):
                     except ValueError:
                         n = 1
                     break
-            # Emit structured hints — generate_hints validates the
-            # axes and renders them inline. Vary `anchor` per index
-            # so the duplicate-tuple dedup doesn't drop us.
-            anchors = [
-                "primary_entity",
-                "secondary_entity",
-                "distinguishing_metric",
-                "answer_shape",
-            ]
-            payload = {
-                "hints": [
-                    {
-                        "anchor": anchors[i % len(anchors)],
-                        "direction": "forward",
-                        "skepticism": "trust",
-                        "phrase": f"adaptive-hint-{i}",
-                    }
-                    for i in range(n)
-                ]
-            }
+            payload = {"hints": [f"adaptive-hint-{i}" for i in range(n)]}
             return _R([_C(_M(content=json.dumps(payload)))])
         if caller == "planner":
             return _R([_C(_M(content=self.plan_json))])

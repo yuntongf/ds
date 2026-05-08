@@ -229,18 +229,6 @@ class PrimitiveSet:
     fetcher: Fetcher = field(default_factory=_default_fetcher)
     fetch_max_chars: int = 20_000
     extract_max_chars_per_source: int = 8_000
-    # Post-verbatim semantic check — mirrors dsql's `sem_extract` second
-    # judge call. After the verbatim check passes, ask a mid-tier judge
-    # whether the verbatim quote actually answers the question (catches
-    # off-topic verbatim quotes that pass the substring check but don't
-    # support the answer). Costs one extra mid-tier LLM call per
-    # successful extract; set to False to disable when cost matters
-    # more than that class of false positive.
-    extract_semantic_check: bool = True
-    # Tier the post-verbatim judge runs on. Mid by default — this is
-    # the same tier the cluster reconciler uses, so cost characteristics
-    # are predictable.
-    extract_judge_tier: str = "mid"
 
     def bind(self, budget: Any | None = None) -> "BoundPrimitives":
         return BoundPrimitives(
@@ -249,8 +237,6 @@ class PrimitiveSet:
             fetcher=self.fetcher,
             fetch_max_chars=self.fetch_max_chars,
             extract_max_chars_per_source=self.extract_max_chars_per_source,
-            extract_semantic_check=self.extract_semantic_check,
-            extract_judge_tier=self.extract_judge_tier,
             budget=budget,
         )
 
@@ -268,8 +254,6 @@ class BoundPrimitives:
     fetcher: Fetcher
     fetch_max_chars: int
     extract_max_chars_per_source: int
-    extract_semantic_check: bool = True
-    extract_judge_tier: str = "mid"
     budget: Any = None
 
     def __post_init__(self) -> None:
@@ -282,7 +266,6 @@ class BoundPrimitives:
         self.rewrite_query = _named(traced(self._rewrite_query), "rewrite_query")
         self.fetch = _named(traced(self._fetch), "fetch")
         self.extract = _named(traced(self._extract), "extract")
-        self.judge = _named(traced(self._judge), "judge")
         self.commit = _named(traced(self._commit), "commit")
         # Last-extract diagnostics — overwritten on every `_extract` call.
         # Read by the proposer's tool-log to render the verbatim verdict
@@ -588,24 +571,11 @@ class BoundPrimitives:
             # Without a schema callers expect a string; coerce.
             answer = str(answer)
 
-        # Post-verbatim semantic check — port of dsql's `sem_extract`
-        # second judge call (`dsql/primitives.py:1043-1076`). Verbatim
-        # passing only confirms "this quote is in the source"; it does
-        # NOT confirm "this quote answers the question". A model can
-        # quote a verbatim heading or sidebar that mentions the entity
-        # but doesn't contain the asked-for attribute. The judge call
-        # catches that. Costs one mid-tier LLM call per successful
-        # extract; toggle off via `PrimitiveSet(extract_semantic_check=
-        # False)` when cost matters more.
-        if self.extract_semantic_check:
-            claim = f"Q: {prompt}\nA: {answer}"
-            verdict = self._judge(claim, excerpt, tier=self.extract_judge_tier)
-            if verdict.get("verdict", "").strip().lower() == "not supported":
-                reason = (verdict.get("reason") or "off-topic excerpt").strip()
-                self.last_extract_error = f"semantic check failed: {reason}"
-                self.last_excerpt = excerpt
-                self.last_excerpt_source = matched_url
-                return UNKNOWN
+        # No semantic check on the excerpt. Verbatim already proves
+        # the quote is from the source (anti-hallucination); whether
+        # the quote actually answers the question is the synthesizer's
+        # call to make at the merged-DAG layer. The previous semantic
+        # check rejected too many on-topic-but-paraphrased excerpts.
 
         self.last_excerpt = excerpt
         self.last_excerpt_source = matched_url
@@ -703,72 +673,3 @@ class BoundPrimitives:
         verdict["answer"] = answer
         return verdict
 
-    def _judge(
-        self,
-        claim: str,
-        evidence: Sources | str,
-        tier: str = "mid",
-    ) -> dict:
-        """Verdict on whether the evidence supports the claim.
-
-        Tuned to be **lenient** by default — this runs on every successful
-        extract (one mid-tier call per extract) so false rejections are
-        expensive both in dollars and in proposer churn (rejected extract
-        → pivot → re-fetch → re-extract). Keep the bar low: reject only
-        on clear mismatches (off-topic, wrong entity, contradicted),
-        accept reasonable inferences and partial support."""
-        ev_text = (
-            evidence.joined(max_chars_each=self.extract_max_chars_per_source)
-            if isinstance(evidence, Sources)
-            else evidence
-        )
-        sys = (
-            "You are a LENIENT judge deciding whether the CLAIM is "
-            "supported by the EVIDENCE. The CLAIM is shaped as `Q: <question>"
-            "\\nA: <answer>`; the EVIDENCE is a verbatim quote from a source.\n\n"
-            "DEFAULT VERDICT IS `supported`. Reject (`not supported`) ONLY when "
-            "you can name a clear, specific reason — one of these:\n"
-            "  - The evidence is about a DIFFERENT ENTITY than the question "
-            "asks about (e.g. the question is about Pluto but the quote is "
-            "about Mars).\n"
-            "  - The evidence DIRECTLY CONTRADICTS the answer (e.g. quote "
-            "says \"discovered in 1929\" but answer says \"1930\").\n"
-            "  - The evidence is so off-topic that no reasonable reader could "
-            "derive the answer from it (e.g. quote is page navigation chrome "
-            "with no facts).\n\n"
-            "ACCEPT (`supported`) when:\n"
-            "  - The evidence directly states the answer (literal support).\n"
-            "  - The evidence implies or partially supports the answer through "
-            "reasonable inference (the answer doesn't need to be word-for-word "
-            "in the quote).\n"
-            "  - The evidence covers the right entity and isn't contradicted, "
-            "even if some details aren't in the quote (the quote was clipped "
-            "for brevity; missing context is normal).\n"
-            "  - You're uncertain. Default to `supported` when in doubt.\n\n"
-            "Reply as JSON: "
-            '{"verdict": "supported" | "not supported", '
-            '"reason": "<one short sentence>"}'
-        )
-        user = f"CLAIM: {claim}\n\nEVIDENCE:\n{ev_text}"
-        resp = self.llm.chat(
-            [
-                {"role": "system", "content": sys},
-                {"role": "user", "content": user},
-            ],
-            tier=tier,
-            temperature=0.0,
-            max_tokens=256,
-            response_format={"type": "json_object"},
-            caller="judge",
-        )
-        text = message_text(resp.choices[0].message).strip()
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            # Conservative fail-safe: when the judge gives us garbage we
-            # default to `supported` — false rejections are more costly
-            # than false acceptances given how often this fires. The
-            # verbatim check already passed at this point, so the excerpt
-            # IS in the source; the worst case is letting through a
-            # tangentially-supported answer.
-            return {"verdict": "supported", "reason": "judge returned non-JSON; defaulting to supported"}

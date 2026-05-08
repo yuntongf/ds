@@ -98,14 +98,14 @@ publishers.
 Always pass `schema` for structured answers (numbers, lists, dates).
 One logical fact per extract.
 `extract` REQUIRES the model to quote a verbatim excerpt from the
-source backing the answer; the system verifies it AND a semantic judge
-checks whether the excerpt actually answers the question. Failures
-return UNKNOWN with a reason — examples:
+source backing the answer; the system verifies the quote is literally
+present in the sources. Failures return UNKNOWN with a reason — most
+common one:
   - "excerpt not verbatim in sources" — the model paraphrased.
     Pivot: rewrite the extract prompt sharper, or fetch a different source.
-  - "semantic check failed" — the verbatim quote doesn't answer the
-    question (e.g. a heading mention without the attribute).
-    Pivot: extract from a more specific passage, or fetch a different source.
+There is NO semantic check on the excerpt — the verbatim guarantee is
+purely anti-hallucination. Whether the excerpt actually answers the
+question is your call; pick a quote that does.
 DO NOT GUESS, DO NOT USE PRIOR KNOWLEDGE. Failed extracts are a signal
 to keep searching, not to give up. There is NO "I don't know" exit —
 keep iterating until `commit` is supported or the budget runs out.
@@ -162,17 +162,17 @@ Batch URLs: `fetch([url1, url2, url3])` — one call, multiple sources.
 == EXTRACT ==
 Always pass `schema` for structured answers (numbers, lists, dates).
 `extract` REQUIRES the model to quote a verbatim excerpt from the \
-source backing the answer; the system verifies it AND a semantic \
-judge checks whether the excerpt actually answers the question. \
-Failures return UNKNOWN with a reason — examples:
+source backing the answer; the system verifies the quote is literally \
+present in the sources. Failures return UNKNOWN with a reason — most \
+common ones:
   - "excerpt not verbatim in sources" — re-extract with a sharper \
     question, or point at a different source.
-  - "semantic check failed" — the verbatim quote doesn't actually \
-    answer the question; extract from a more specific passage, or \
-    fetch a different source.
   - bare UNKNOWN — the source doesn't have it; fetch a different \
     source. This is a per-source signal, NOT a signal to give up on \
     the hop.
+There is NO semantic check on the excerpt — verbatim is purely \
+anti-hallucination. Whether the excerpt actually answers the \
+question is your call; pick a quote that does.
 DO NOT GUESS, DO NOT USE PRIOR KNOWLEDGE. There is NO "I don't know" \
 exit at the hop level — keep iterating until `commit` is supported \
 or the budget runs out (the harness handles budget exhaustion).
