@@ -42,6 +42,17 @@ class Trace:
     # id(obj) -> call_id that produced it. Identity-keyed, not equality-
     # keyed, so two distinct dicts that compare equal don't collide.
     _origin: dict[int, str] = field(default_factory=dict)
+    # Value-keyed origin map: maps a stringified result back to the
+    # `extract` call that produced it. Populated ONLY for extract
+    # results (other primitives' values — search snippets, fetched page
+    # text — would pollute the map with strings the LLM never literally
+    # commits). This is the fallback that fires when a primitive's
+    # output round-trips through JSON in an LLM tool call: the new
+    # string object has a different `id()`, so the identity-keyed map
+    # misses, but the value-keyed map still resolves the lineage. Last-
+    # write-wins on hash collisions; in practice extract results are
+    # distinctive enough that collisions are rare.
+    _origin_by_value: dict[str, str] = field(default_factory=dict)
     # Strong refs to result objects so id() in `_origin` stays valid for
     # the lifetime of the trace — without this, GC could recycle ids and
     # corrupt downstream lineage lookups.
@@ -85,7 +96,7 @@ class Trace:
             # makes downstream `_origins_in` find lineage when a future
             # call passes individual elements (or a slice / fresh list
             # rebuilt from elements) as args.
-            self._stamp_origins(result, call.id)
+            self._stamp_origins(result, call.id, fn_name=fn_name)
         return call
 
     def _origins_in(self, value: Any, depth: int = 1):
@@ -93,10 +104,19 @@ class Trace:
         direct container elements. Bounded recursion (one level only) —
         list[dict] / list[str] / dict[str, X] all work; deeper nesting
         intentionally doesn't, to avoid surprise lineage from coincidental
-        shared identities deep inside data structures."""
+        shared identities deep inside data structures.
+
+        Also consults the value-keyed map for non-empty strings — this
+        is what catches "LLM committed a string verbatim from a prior
+        extract" when the string round-tripped through JSON and lost
+        its original `id()` identity."""
         origin = self._origin.get(id(value))
         if origin is not None:
             yield origin
+        if isinstance(value, str) and value:
+            v_origin = self._origin_by_value.get(value)
+            if v_origin is not None and v_origin != origin:
+                yield v_origin
         if depth > 0:
             if isinstance(value, (list, tuple)):
                 for v in value:
@@ -105,20 +125,49 @@ class Trace:
                 for v in value.values():
                     yield from self._origins_in(v, depth=depth - 1)
 
-    def _stamp_origins(self, value: Any, call_id: str, depth: int = 1) -> None:
+    def _stamp_origins(
+        self,
+        value: Any,
+        call_id: str,
+        depth: int = 1,
+        *,
+        fn_name: str = "",
+    ) -> None:
         """Record ``id(value)`` AND its direct container elements in
         ``_origin`` so subsequent calls that pass any of them (whole
         result, individual element, or slice) can find this call as
-        their lineage origin. Mirrors `_origins_in`'s one-level depth."""
+        their lineage origin. Mirrors `_origins_in`'s one-level depth.
+
+        For ``fn_name == "extract"`` results, ALSO stamp string values
+        into the value-keyed map so a literal-string commit from the
+        LLM (whose object identity was lost across JSON round-trip)
+        still resolves to the extract that produced it. Restricted to
+        extracts so search snippets and fetched page text don't claim
+        lineage for unrelated commits that happen to share text."""
         self._origin[id(value)] = call_id
         self._refs.append(value)
+        if (
+            fn_name == "extract"
+            and isinstance(value, str)
+            and value.strip()
+        ):
+            # Last-write-wins: the most recent extract claims any tied
+            # string. Reasonable since later extracts represent more
+            # current work; older extracts whose result happens to match
+            # are still reachable via id() if the original object made
+            # it into the args.
+            self._origin_by_value[value] = call_id
         if depth > 0:
             if isinstance(value, (list, tuple)):
                 for v in value:
-                    self._stamp_origins(v, call_id, depth=depth - 1)
+                    self._stamp_origins(
+                        v, call_id, depth=depth - 1, fn_name=fn_name
+                    )
             elif isinstance(value, dict):
                 for v in value.values():
-                    self._stamp_origins(v, call_id, depth=depth - 1)
+                    self._stamp_origins(
+                        v, call_id, depth=depth - 1, fn_name=fn_name
+                    )
 
 
 _ctx: contextvars.ContextVar[Trace | None] = contextvars.ContextVar(

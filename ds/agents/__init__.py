@@ -55,6 +55,11 @@ def _leeuwen(**kw):
     return LeeuwenAgent(**kw)
 
 
+def _baseline_react(**kw):
+    from ds.agents.baseline_react import BaselineReActAgent
+    return BaselineReActAgent(**kw)
+
+
 def _pick_search_provider():
     import os
     if os.environ.get("GOOGLE_AIS_API_KEY"):
@@ -79,3 +84,4 @@ register_agent("deep-research", _deep_research)
 register_agent("sundae", _sundae)
 register_agent("dsql", _dsql)
 register_agent("leeuwen", _leeuwen)
+register_agent("baseline-react", _baseline_react)

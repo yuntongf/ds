@@ -228,7 +228,7 @@ class PrimitiveSet:
     search_provider: SearchProvider = field(default_factory=_default_search)
     fetcher: Fetcher = field(default_factory=_default_fetcher)
     fetch_max_chars: int = 20_000
-    extract_max_chars_per_source: int = 8_000
+    extract_max_chars_per_source: int = 20_000
 
     def bind(self, budget: Any | None = None) -> "BoundPrimitives":
         return BoundPrimitives(
@@ -466,7 +466,7 @@ class BoundPrimitives:
             "NOT use it to dodge an answer the sources do support.\n\n"
             "OUTER-SHAPE RULES (read carefully)\n"
             "- The OUTER value is ALWAYS one JSON object. Even when the "
-            "answer is a list (e.g. \"the three songs\"), the list goes "
+            'answer is a list (e.g. "the three songs"), the list goes '
             "INSIDE the `answer` field of one object. Do NOT emit a "
             "top-level JSON array.\n"
             "- The `answer` field is the value the question asks for: a "
@@ -496,7 +496,7 @@ class BoundPrimitives:
             "SELF-CHECK BEFORE REPLYING\n"
             "1. Is my OUTER shape a single object (not a top-level array, "
             "and not a single object whose `answer` is a stringified "
-            'list of `{answer, excerpt}` items)? If wrong, fix it.\n'
+            "list of `{answer, excerpt}` items)? If wrong, fix it.\n"
             "2. Is the value I am about to report supported by the sources? "
             'If not, reply with `{"unknown": true}`.\n'
             "3. Am I drawing on outside knowledge because the sources were "
@@ -611,6 +611,14 @@ class BoundPrimitives:
             "DEFAULT VERDICT IS `supported`. The agent has done real "
             "work to get here; reject only when there's a clear, "
             "specific reason — one of these:\n"
+            "  - **PLACEHOLDER ANSWER**: the answer is literally "
+            "`UNKNOWN`, `I don't know`, `insufficient evidence`, "
+            "`couldn't find it`, `N/A`, `none`, an empty string, or "
+            "any obvious non-answer that punts on the question. The "
+            "agent must keep iterating instead of committing a "
+            "placeholder — the harness handles budget exhaustion. "
+            "This applies to paraphrases too (e.g. `the source does "
+            "not specify`, `unable to determine`).\n"
             "  - **TYPE MISMATCH**: the question asks for one kind of "
             "thing (a person, number, date, list of N items) and the "
             "answer is a clearly different kind (e.g. asks for a city, "
@@ -644,9 +652,7 @@ class BoundPrimitives:
         )
         evidence_block = evidence.strip() or "(no evidence trace provided)"
         user = (
-            f"QUESTION:\n{question}\n\n"
-            f"ANSWER:\n{answer}\n\n"
-            f"EVIDENCE:\n{evidence_block}"
+            f"QUESTION:\n{question}\n\nANSWER:\n{answer}\n\nEVIDENCE:\n{evidence_block}"
         )
         resp = self.llm.chat(
             [

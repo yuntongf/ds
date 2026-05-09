@@ -12,10 +12,38 @@ read top-to-bottom in the log without a separate analysis pass."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
 from ..trace import Call
+
+# A member key uniquely identifies one ``HopMember`` across the entire
+# run by its (perturbation_id, order) pair. These keys are stable across
+# reconcile passes — unlike super-node ids, which are regenerated every
+# pass — so they're what we use for cross-iteration parent wiring (a
+# re-rooted plan's order==0 hop carries the anchor's member key, and
+# the reconciler translates it through the current ``member_to_node``
+# map at parent-wiring time).
+MemberKey = tuple[int, int]
+
+_MEMBER_ID_RE = re.compile(r"^p(\d+)\.h(\d+)$")
+
+
+def format_member_id(perturbation_id: int, order: int) -> str:
+    """Canonical string form of a member key — what the judge sees in
+    the DAG-format prompt and what it emits back as a frontier pick."""
+    return f"p{perturbation_id}.h{order}"
+
+
+def parse_member_id(s: str) -> "MemberKey | None":
+    """Parse a ``"p<pid>.h<order>"`` string back to a ``MemberKey``.
+    Returns ``None`` if the string doesn't match the expected shape (the
+    judge hallucinated a syntactically invalid id, e.g.)."""
+    m = _MEMBER_ID_RE.match((s or "").strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)))
 
 
 @dataclass(frozen=True)
@@ -43,6 +71,17 @@ class HopMember:
     committed_value: Any
     lineage: tuple[Call, ...]
     is_surrogate: bool
+    # Member-key anchor for re-rooted plans. When the judge picked a
+    # frontier and the planner extended from it, this is the
+    # (perturbation_id, order) of the EXACT member the new sub-chain
+    # built on — which the reconciler translates through the current
+    # ``member_to_node`` map at parent-wiring time. None for plans
+    # rooted at the original question. Only set on order==0 hops.
+    starting_member_key: "MemberKey | None" = None
+
+    @property
+    def key(self) -> MemberKey:
+        return (self.perturbation_id, self.order)
 
 
 @dataclass(frozen=True)

@@ -21,6 +21,7 @@ from typing import Any
 
 from .llm import LLMClient, message_text
 from .logger import Logger, NullLogger
+from .reconcile.types import MemberKey
 
 
 @dataclass(frozen=True)
@@ -30,10 +31,36 @@ class Hop:
 
 
 @dataclass(frozen=True)
+class StartingContext:
+    """Snapshot of a specific DAG member taken at plan-build time.
+
+    Used when the judge picks a frontier and the planner re-roots a new
+    plan at it. The snapshot freezes the anchor's member key (stable
+    across reconcile passes), its goal, and its committed value — so
+    the executor can render the value as synthetic upstream context for
+    the new plan's first hop, and the reconciler can wire the first
+    hop's parent edge to the anchor's super-node via member-key lookup.
+
+    ``member_key`` is the ``(perturbation_id, order)`` of the EXACT
+    member the judge picked. Even when a super-node has multiple
+    members that agreed, the judge names the single best one — so the
+    KNOWN FACT block is unambiguous and we don't need value
+    reconciliation across members."""
+
+    member_key: MemberKey
+    goal: str
+    value: str  # already-stringified committed_value of the anchor
+
+
+@dataclass(frozen=True)
 class Plan:
     perturbation_id: int
     hint: str
     hops: tuple[Hop, ...]
+    # Set when the plan was built by `build_plans_from_frontiers` —
+    # i.e. the planner extended from a specific DAG member the judge
+    # picked. None for plans rooted at the original question.
+    starting_context: StartingContext | None = None
 
 
 @dataclass(frozen=True)
@@ -42,6 +69,11 @@ class Job:
     order: int
     goal: str
     hint: str
+    # Carried from `Plan.starting_context.member_key` only on the
+    # order==0 hop of a re-rooted plan; the reconciler reads this to
+    # wire the new sub-chain's parent edge to the anchor's super-node
+    # via the current ``member_to_node`` map. Other hops keep it None.
+    starting_member_key: MemberKey | None = None
 
 
 class PlanError(Exception):
@@ -199,15 +231,11 @@ def _parse_hops(raw: str, *, max_hops: int) -> tuple[Hop, ...]:
         raise PlanParseError("missing required key 'hops'")
     raw_hops = obj["hops"]
     if not isinstance(raw_hops, list):
-        raise PlanParseError(
-            f"'hops' must be a list, got {type(raw_hops).__name__}"
-        )
+        raise PlanParseError(f"'hops' must be a list, got {type(raw_hops).__name__}")
     if not raw_hops:
         raise PlanParseError("'hops' list is empty — emit at least one hop")
     if len(raw_hops) > max_hops:
-        raise PlanParseError(
-            f"too many hops ({len(raw_hops)}); maximum is {max_hops}"
-        )
+        raise PlanParseError(f"too many hops ({len(raw_hops)}); maximum is {max_hops}")
     out: list[Hop] = []
     for i, item in enumerate(raw_hops):
         if not isinstance(item, dict):
@@ -255,7 +283,9 @@ def decompose(
     last_error: str | None = None
     for attempt in range(max_retries + 1):
         messages = _build_messages(
-            question, hint, max_hops,
+            question,
+            hint,
+            max_hops,
             correction=last_error,
             prior_plans=prior_plans,
         )
@@ -284,8 +314,7 @@ def decompose(
             )
             continue
     raise PlanError(
-        f"decomposer gave up after {max_retries + 1} attempts; "
-        f"last error: {last_error}"
+        f"decomposer gave up after {max_retries + 1} attempts; last error: {last_error}"
     )
 
 
@@ -515,29 +544,295 @@ def build_plans(
 
 
 def flatten_to_jobs(plans: list[Plan]) -> list[Job]:
-    """Flatten a list of :class:`Plan`s into a list of :class:`Job`s."""
+    """Flatten a list of :class:`Plan`s into a list of :class:`Job`s.
+
+    For re-rooted plans (``plan.starting_context is not None``), the
+    ``order==0`` hop's job carries the anchor's member key so the
+    reconciler can wire the right parent edge via member-key lookup."""
     jobs: list[Job] = []
     for plan in plans:
         for hop in plan.hops:
+            starting_member_key = (
+                plan.starting_context.member_key
+                if plan.starting_context is not None and hop.order == 0
+                else None
+            )
             jobs.append(
                 Job(
                     perturbation_id=plan.perturbation_id,
                     order=hop.order,
                     goal=hop.goal,
                     hint=plan.hint,
+                    starting_member_key=starting_member_key,
                 )
             )
     return jobs
+
+
+# ── Frontier-anchored planning ──────────────────────────────────────────
+
+# Sibling decomposer prompt for the "extend from a known fact" mode.
+# Differs from `_DECOMPOSER_SYSTEM` only in framing: a KNOWN FACT block
+# is given as upstream context and the planner is asked to emit hops
+# that BUILD ON it (treat the fact as resolved; close the remaining gap
+# to the original QUESTION). Hop op rules and JSON output schema are
+# identical so downstream parsing is unchanged.
+_DECOMPOSER_FROM_NODE_SYSTEM = """\
+You are a planning assistant extending an in-progress research chain. \
+A prior research step resolved a sub-question and committed a value — \
+the KNOWN FACT below. Your job: emit a small ordered list of NEW \
+sub-questions ("hops") that BUILD ON the known fact and close the \
+remaining gap to the original QUESTION.
+
+== KNOWN FACT (treat as resolved; do NOT re-derive it) ==
+Sub-question: {known_goal}
+Resolved value: {known_value}
+
+== ORDER SEMANTICS ==
+- Hops with the SAME `order` run in PARALLEL — they MUST NOT depend on \
+each other's answers.
+- Hops with DIFFERENT orders run SEQUENTIALLY: a hop at order N sees \
+the resolved answers of every hop with order < N (plus the KNOWN FACT) \
+before it runs.
+- Number your new hops starting at order=0. Maximum {max_hops} hops total.
+- Use as few hops as possible. If a single PROJECT off the known fact \
+answers the original question, emit exactly one hop at order=0.
+
+== HOP OPS (each hop performs ONE op) ==
+
+| Op | Does | When to emit a hop for it |
+|---|---|---|
+| SELECT | Resolve an entity / set from a description | Yes, separate hop |
+| PROJECT | Look up attribute Y of a known entity X | Yes; chains on KNOWN FACT or a prior hop's answer via upstream context |
+| FILTER | Narrow a set by a predicate that needs a lookup | Yes, separate hop |
+| GROUP | Per-item lookup over a known list | ONE joint hop if a single index / ranking / leaderboard / official table covers the whole set; per-item fan-out only as a fallback |
+| AGGREGATE | Count / sum / min / max / compare / any operation over a set | Yes, single hop. |
+
+== EXTEND-FROM-KNOWN-FACT RULES ==
+
+1. **One op per hop.** Never combine "find X then also find Y" in one goal.
+2. **State the return shape in every goal.** Scalar / list of N / format / type.
+3. **Reference the KNOWN FACT in your hop goal text** when the hop \
+chains on it (e.g. "for the band identified above (in KNOWN FACT section), \
+return its drummer between 2016 and 2021"). If the hint tells you to \
+operate on the KNOWN FACTS and gives you specific instructions, you should follow it \
+instead of rederiving the facts yourself. \
+4. **Build on, don't replace.** The KNOWN FACT is a settled answer to \
+its sub-question. Your hops must take it as given and push the chain \
+toward the original QUESTION; do NOT emit a hop that re-derives or \
+contradicts the known fact.
+5. **Carry constraints verbatim from the original QUESTION** into each \
+hop. Proper nouns, years, units, qualifiers — copy, don't paraphrase.
+
+== PERSPECTIVE ==
+{hint}
+
+== OUTPUT ==
+Return STRICT JSON in this shape — nothing else, no prose, no fences:
+{{"hops": [{{"order": 0, "goal": "..."}}, {{"order": 1, "goal": "..."}}]}}
+"""
+
+
+def _build_messages_from_node(
+    question: str,
+    hint: str,
+    max_hops: int,
+    *,
+    known_goal: str,
+    known_value: str,
+    correction: str | None,
+) -> list[dict]:
+    """Build the messages for `decompose_from_node`.
+
+    Mirrors `_build_messages` but uses the frontier-anchored system
+    prompt and surfaces the KNOWN FACT inline in the system prompt
+    (rather than as anti-context)."""
+    sys = _DECOMPOSER_FROM_NODE_SYSTEM.format(
+        max_hops=max_hops,
+        hint=hint or "(no specific lens — use your default)",
+        known_goal=known_goal or "(no goal recorded)",
+        known_value=known_value or "(no value recorded)",
+    )
+    user = f"QUESTION:\n{question}"
+    if correction:
+        user += (
+            f"\n\n## CORRECTION\n"
+            f"Your previous attempt failed validation: {correction}\n"
+            f"Re-emit corrected JSON conforming to the schema above."
+        )
+    return [
+        {"role": "system", "content": sys},
+        {"role": "user", "content": user},
+    ]
+
+
+def decompose_from_node(
+    question: str,
+    hint: str,
+    *,
+    starting_context: StartingContext,
+    llm: LLMClient,
+    max_hops: int,
+    tier: str = "mid",
+    max_retries: int = 2,
+    logger: Logger | None = None,
+    perturbation_id: int | None = None,
+) -> tuple[Hop, ...]:
+    """Decompose the remaining gap between a known DAG node's resolved
+    value and the original question into ordered hops.
+
+    Same retry/error contract as :func:`decompose`. The emitted hops
+    use 0-indexed orders relative to the new sub-chain (the reconciler
+    wires the order==0 hop's parent edge back to the super-node
+    containing ``starting_context.member_key``)."""
+    log = logger or NullLogger()
+    last_error: str | None = None
+    for attempt in range(max_retries + 1):
+        messages = _build_messages_from_node(
+            question,
+            hint,
+            max_hops,
+            known_goal=starting_context.goal,
+            known_value=starting_context.value,
+            correction=last_error,
+        )
+        resp = llm.chat(
+            messages,
+            tier=tier,
+            temperature=0.0,
+            max_tokens=1024,
+            response_format={"type": "json_object"},
+            caller="planner_from_node",
+        )
+        raw = message_text(resp.choices[0].message)
+        try:
+            hops = _parse_hops(raw, max_hops=max_hops)
+            return hops
+        except PlanParseError as e:
+            last_error = str(e)
+            log.log(
+                "plan.retry",
+                {
+                    "perturbation_id": perturbation_id,
+                    "attempt": attempt,
+                    "error": last_error,
+                    "from_member": (
+                        f"p{starting_context.member_key[0]}"
+                        f".h{starting_context.member_key[1]}"
+                    ),
+                },
+                proposer_id=None,
+            )
+            continue
+    raise PlanError(
+        f"decompose_from_node gave up after {max_retries + 1} attempts; "
+        f"last error: {last_error}"
+    )
+
+
+def build_plans_from_frontiers(
+    question: str,
+    *,
+    frontiers: list,  # list of judge.Frontier — typed via duck-typing to avoid cycle
+    starting_contexts: list[StartingContext],
+    max_hops: int,
+    llm: LLMClient,
+    tier: str = "mid",
+    max_retries: int = 2,
+    logger: Logger | None = None,
+    max_workers: int | None = None,
+    perturbation_id_offset: int = 0,
+) -> list[Plan]:
+    """Build one :class:`Plan` per (frontier, starting_context) pair, in
+    parallel. Each plan is anchored at its frontier MEMBER — its
+    ``starting_context`` is populated and the order==0 hop's job will
+    carry the anchor's member key for reconcile-time parent wiring.
+
+    ``frontiers`` and ``starting_contexts`` are paired by index; the
+    caller (``LeeuwenAgent.answer``) constructs both lists from the
+    judge's output before calling this. Decoupling from the judge
+    module keeps planning.py free of cross-module imports."""
+    log = logger or NullLogger()
+    if len(frontiers) != len(starting_contexts):
+        raise ValueError(
+            f"frontiers ({len(frontiers)}) and starting_contexts "
+            f"({len(starting_contexts)}) must be the same length"
+        )
+    if not frontiers:
+        return []
+
+    log.log(
+        "plan.start",
+        {
+            "n_perturbations": len(frontiers),
+            "max_hops": max_hops,
+            "tier": tier,
+            "mode": "from_frontiers",
+        },
+    )
+
+    def _one(i: int) -> Plan:
+        frontier = frontiers[i]
+        ctx = starting_contexts[i]
+        pid = perturbation_id_offset + i
+        hint = getattr(frontier, "hint", "") or ""
+        try:
+            hops = decompose_from_node(
+                question,
+                hint,
+                starting_context=ctx,
+                llm=llm,
+                max_hops=max_hops,
+                tier=tier,
+                max_retries=max_retries,
+                logger=log,
+                perturbation_id=pid,
+            )
+        except PlanError as e:
+            log.log(
+                "plan.failed",
+                {
+                    "perturbation_id": pid,
+                    "error": str(e),
+                    "from_member": f"p{ctx.member_key[0]}.h{ctx.member_key[1]}",
+                },
+            )
+            raise
+        plan = Plan(
+            perturbation_id=pid,
+            hint=hint,
+            hops=hops,
+            starting_context=ctx,
+        )
+        log.log(
+            "plan.decomposed",
+            {
+                "perturbation_id": pid,
+                "hint": hint,
+                "from_member": f"p{ctx.member_key[0]}.h{ctx.member_key[1]}",
+                "hops": [{"order": h.order, "goal": h.goal} for h in hops],
+            },
+        )
+        return plan
+
+    if len(frontiers) == 1:
+        return [_one(0)]
+    workers = max_workers or len(frontiers)
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        return list(ex.map(_one, range(len(frontiers))))
 
 
 __all__ = [
     "Hop",
     "Plan",
     "Job",
+    "StartingContext",
     "PlanError",
     "PlanParseError",
     "decompose",
+    "decompose_from_node",
     "build_plans",
+    "build_plans_from_frontiers",
     "flatten_to_jobs",
     "generate_hints",
 ]

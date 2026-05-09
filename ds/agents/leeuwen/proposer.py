@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextvars
 import json
 from contextlib import contextmanager
+from typing import Any
 
 from .budget import Budget
 from .llm import LLMClient, message_to_dict, parse_tool_args
@@ -454,6 +455,78 @@ def _format_trace_evidence(tr: Trace, max_calls: int = 30) -> str:
     return "\n\n".join(blocks)
 
 
+def _attribute_commit_lineage(tr: Trace, answer: Any) -> None:
+    """Stamp a literal-string commit ``answer`` into the trace's
+    `_origin` map by linking it to the most relevant prior extract
+    call. Run once before the @traced commit decorator, so the
+    recorded commit's `derived_from` picks up the lineage automatically.
+
+    Matching strategy (most-specific first):
+      1. **Exact equality** with a prior extract's stringified result.
+      2. **Substring containment** — the answer is a substring of an
+         extract result (extract returned more than the LLM distilled),
+         OR an extract result is a substring of the answer (extract
+         was the literal fact, answer added a wrapper sentence).
+
+    Last successful extract wins on ties: the most recent extract
+    represents the most current work, and chronologically nearer
+    matches are more likely to be the actual derivation source.
+
+    No-op when ``tr`` is None, ``answer`` isn't a non-empty string,
+    or no prior extract matches — the value-keyed lookup in `_origins_in`
+    already handles exact equality, so this scan only adds value for
+    substring cases."""
+    if tr is None:
+        return
+    if not isinstance(answer, str) or not answer.strip():
+        return
+    answer_norm = answer.strip()
+
+    # Walk extract calls in reverse chronological order so the first
+    # match is the most recent. Skip failed extracts — they didn't
+    # produce a usable result.
+    best: str | None = None
+    for c in reversed(tr.calls):
+        if c.fn != "extract" or c.error:
+            continue
+        result_str = (
+            c.result if isinstance(c.result, str) else None
+        )
+        if result_str is None:
+            # Structured extract result — render to string and check.
+            try:
+                import json as _json
+                result_str = _json.dumps(c.result, default=str)
+            except Exception:  # noqa: BLE001
+                continue
+        result_norm = result_str.strip()
+        if not result_norm:
+            continue
+        # Exact match first; then substring in either direction. The
+        # value-keyed fallback in `_origins_in` already catches exact
+        # matches, but keep the check here so we can attribute even
+        # when the LLM normalized whitespace (`answer.strip() == ...`).
+        if answer_norm == result_norm:
+            best = c.id
+            break
+        # Substring containment, with a length floor on the shorter
+        # side to avoid attributing on coincidentally-shared single
+        # words. Eight chars is enough to disambiguate "Phil" from
+        # "Phil Collins" while accepting fact-level extracts.
+        short, long = (
+            (answer_norm, result_norm)
+            if len(answer_norm) <= len(result_norm)
+            else (result_norm, answer_norm)
+        )
+        if len(short) >= 8 and short in long:
+            best = c.id
+            break
+
+    if best is not None:
+        tr._origin[id(answer)] = best
+        tr._refs.append(answer)
+
+
 def _dispatch(
     name: str,
     args: dict,
@@ -649,6 +722,18 @@ def _dispatch(
         answer = args.get("answer")
         evidence = _format_trace_evidence(tr)
         judge_target = goal if goal else question
+        # Lineage attribution: when the LLM commits with a literal
+        # string answer, identity-keyed origin lookup misses (the
+        # string round-tripped through JSON and is a fresh object).
+        # The value-keyed fallback in `_origins_in` covers exact
+        # matches; here we additionally cover SUBSTRING matches —
+        # extract returned a longer paragraph and the LLM distilled
+        # one fact from it, OR extract returned the answer plus
+        # surrounding context. By stamping `id(answer)` directly into
+        # the trace's `_origin` map BEFORE the @traced commit
+        # decorator runs, the recorded commit Call's `derived_from`
+        # picks up the matching extract as a lineage source.
+        _attribute_commit_lineage(tr, answer)
         verdict = primitives.commit(judge_target, answer, evidence)
         payload = json.dumps(verdict, default=str)[:1500]
         if verdict.get("verdict") == "supported":

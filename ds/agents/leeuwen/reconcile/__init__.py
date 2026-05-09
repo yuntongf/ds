@@ -98,12 +98,16 @@ def _node_payload(node: HopNode, dag: HopDAG, depth: int) -> dict:
 
 
 def _member_payload(m: HopMember) -> dict:
+    smk = m.starting_member_key
     return {
         "perturbation_id": m.perturbation_id,
         "order": m.order,
         "goal": m.goal,
         "committed_value": _stringify(m.committed_value),
         "is_surrogate": m.is_surrogate,
+        "starting_member_key": (
+            f"p{smk[0]}.h{smk[1]}" if smk is not None else None
+        ),
         "lineage": [_call_summary(c) for c in m.lineage],
     }
 

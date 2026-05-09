@@ -1,26 +1,26 @@
-"""Leeuwen — cheap-agent ensemble for deep-search QA, with explicit
-planning + execution split.
+"""Leeuwen — adaptive multi-iteration deep-search QA.
 
 Per question:
 
-1. **Plan** — for each perturbation (one per system-prompt hint, N
-   total), a mid-tier LLM decomposes the question into ordered hops.
-2. **Execute** — workers run the resulting jobs. Per perturbation:
-   hops at the same order in parallel; orders serial; failure of any
-   hop cancels all higher orders in that perturbation only. Each hop
-   sees the prior hops' answers as upstream context.
-3. **Reconcile** — per-hop ``JobResult``s feed into the hop-centric
-   reconciler. Each successful commit becomes a ``HopMember`` whose
-   lineage (the search/fetch/extract chain that produced the
-   committed value) is extracted via ``derived_from`` backtracking
-   from the commit (with a surrogate fallback when the LLM passed a
-   literal answer string). Members are merged across perturbations
-   by goal similarity into a ``HopDAG`` — the only structure the
-   synth sees.
-4. **Synthesize** — single expensive call reads the DAG and picks
-   the final answer from the leaf hops' committed values. Output is
-   structurally validated — the synth cannot emit a value the DAG
-   didn't surface.
+1. **Iteration 1** — for each perturbation (one per adaptive-hint
+   variant, N total), a mid-tier LLM decomposes the QUESTION into
+   ordered hops.
+2. **Execute** — per perturbation, hops at the same order run in
+   parallel; orders serial; failure of any hop cancels higher orders
+   in that perturbation only. Each hop sees the prior hops' answers
+   as upstream context.
+3. **Reconcile** — per-hop ``JobResult``s accumulate into a single
+   merged hop DAG (via ``derived_from`` lineage extraction + goal-
+   similarity merging across perturbations).
+4. **Judge** — the judge reads the DAG. Confident → return its
+   answer and terminate. Not confident → it picks up to N frontier
+   nodes (any depth in the DAG) and authors a hint per pick.
+5. **Iteration k>1** — the planner re-roots one plan per frontier,
+   extending from each frontier's resolved value toward the
+   QUESTION. Loop until confident or ``max_iterations``.
+6. **Synthesize fallback** — when the cap is hit without confidence,
+   the leaf-pick synthesizer emits a best-effort final answer over
+   the accumulated DAG.
 
 Public entry point: :class:`LeeuwenAgent`."""
 
@@ -28,6 +28,7 @@ import ds.config  # noqa: F401  # populate .env vars before any LLM client wakes
 
 from .agent import LeeuwenAgent
 from .execution import ExecutionResult, JobResult
+from .judge import Frontier, Judgment, judge
 from .logger import (
     FileLogger,
     Logger,
@@ -36,7 +37,14 @@ from .logger import (
     NullLogger,
     TerminalLogger,
 )
-from .planning import Hop, Job, Plan, PlanError, PlanParseError
+from .planning import (
+    Hop,
+    Job,
+    Plan,
+    PlanError,
+    PlanParseError,
+    StartingContext,
+)
 from .reconcile import HopDAG, HopMember, HopNode
 
 __all__ = [
@@ -52,11 +60,16 @@ __all__ = [
     "Hop",
     "Plan",
     "Job",
+    "StartingContext",
     "PlanError",
     "PlanParseError",
     # Execution surface
     "JobResult",
     "ExecutionResult",
+    # Judge surface
+    "Frontier",
+    "Judgment",
+    "judge",
     # Reconcile surface (hop DAG)
     "HopDAG",
     "HopNode",

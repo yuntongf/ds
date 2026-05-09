@@ -32,7 +32,7 @@ from typing import Callable
 from .budget import Budget
 from .llm import LLMClient
 from .logger import Logger, NullLogger, perturbation_scope
-from .planning import Job, Plan
+from .planning import Job, Plan, StartingContext
 from .primitives import PrimitiveSet
 from .proposer import react_proposer
 from .trace import Trace
@@ -58,7 +58,11 @@ class JobResult:
 # ── Upstream-context formatting ─────────────────────────────────────────
 
 
-def _format_upstream(completed: list[JobResult]) -> str:
+def _format_upstream(
+    completed: list[JobResult],
+    *,
+    starting_context: StartingContext | None = None,
+) -> str:
     """Render completed-job answers as a value-bearing block for the
     next hop's proposer prompt.
 
@@ -66,8 +70,19 @@ def _format_upstream(completed: list[JobResult]) -> str:
     pattern, but value-bearing (the next hop needs the actual prior
     answers to chain on). Skips cancelled and failed jobs — the failure
     cascade means a cancelled job's downstream peers won't run anyway,
-    and a failed job has no answer to share."""
+    and a failed job has no answer to share.
+
+    When ``starting_context`` is set (the plan was re-rooted at a DAG
+    node the judge picked), prepend a synthetic "known fact" block so
+    the order==0 hop sees the picked node's resolved value as upstream.
+    The block is always emitted first; subsequent in-perturbation
+    answers stack on top of it as additional hops."""
     blocks: list[str] = []
+    if starting_context is not None:
+        blocks.append(
+            f"### Known fact (from prior research; goal: {starting_context.goal})\n"
+            f"Answer: {starting_context.value}"
+        )
     for r in completed:
         if r.status != "ok" or r.trace is None:
             continue
@@ -163,6 +178,16 @@ def _run_perturbation(
         return []
     # Group hops by order. Stable order within a level (preserves the
     # planner's emission order, which is convenient for logs).
+    #
+    # For re-rooted plans, only the order==0 hop carries the anchor's
+    # member key — the reconciler reads it to wire the new sub-chain's
+    # parent edge to the anchor's super-node via member-key lookup.
+    # Subsequent hops keep the linear within-perturbation parent rule.
+    starting_member_key = (
+        plan.starting_context.member_key
+        if plan.starting_context is not None
+        else None
+    )
     levels: dict[int, list[Job]] = {}
     for hop in plan.hops:
         job = Job(
@@ -170,12 +195,15 @@ def _run_perturbation(
             order=hop.order,
             goal=hop.goal,
             hint=plan.hint,
+            starting_member_key=starting_member_key if hop.order == 0 else None,
         )
         levels.setdefault(hop.order, []).append(job)
 
     completed: list[JobResult] = []
     for level in sorted(levels):
-        upstream = _format_upstream(completed)
+        upstream = _format_upstream(
+            completed, starting_context=plan.starting_context
+        )
         jobs_at_level = levels[level]
         if len(jobs_at_level) == 1:
             results = [

@@ -1,25 +1,37 @@
-"""LeeuwenAgent — split planning + execution wrapped as a `ds.Agent`.
+"""LeeuwenAgent — adaptive multi-iteration deep-search QA.
 
 Per-question flow:
 
-1. **Plan** — for each perturbation (one per system-prompt hint, N total),
-   a mid-tier LLM decomposes the question into ordered hops. Same
+1. **Iteration 1** — adaptive hints, then for each perturbation a
+   mid-tier LLM decomposes the QUESTION into ordered hops. Same
    ``order`` runs in parallel; different orders run sequentially.
-2. **Execute** — workers run the resulting jobs. Per perturbation: hops
-   at the same order in parallel; orders serial; failure of any hop
-   cancels all higher orders in *that* perturbation only. Each hop
-   sees the prior hops' answers as upstream context.
-3. **Reconcile** — flat list of surviving traces feeds into the
-   existing reconciler (same as before; clusters across hops will
-   often be singletons but the synthesizer handles that).
-4. **Synthesize** — single expensive call composes the final answer
-   from verified clusters + singleton contributions.
+2. **Execute** — per perturbation: hops at the same order in parallel,
+   orders serial, failure of any hop cancels higher orders in *that*
+   perturbation only. Each hop sees the prior hops' answers as
+   upstream context.
+3. **Reconcile** — per-hop ``JobResult``s accumulate across iterations
+   into a single merged hop DAG.
+4. **Judge** — the judge (``judge.py``) reads the DAG. If a leaf
+   confidently answers the QUESTION, we terminate and return that
+   answer. Otherwise the judge picks up to ``n_perturbations`` frontier
+   nodes (any depth in the DAG) and authors a hint per pick.
+5. **Iteration k>1** — the planner re-roots one plan per frontier,
+   building hops that EXTEND from each frontier's resolved value
+   toward the QUESTION. Execute, reconcile, judge again.
+6. **Termination** — ``judge.confident`` is the canonical termination
+   signal; ``max_iterations`` is a hard budget cap;
+   ``termination_criterion`` is a pluggable early-stop hook (default:
+   never fires). When the cap is hit without judge confidence, the
+   leaf-pick synthesizer (``synthesize.py``) emits a best-effort
+   final answer over the accumulated DAG.
 """
 
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from ds.agent import Agent, AgentResult
@@ -28,9 +40,16 @@ from ds.agents.dsql.primitives import Fetcher, SearchProvider
 
 from .budget import Budget
 from .execution import execute_plans
+from .judge import Frontier, Judgment, judge
 from .llm import LiteLLMClient, LLMClient
 from .logger import Logger, build_default_logger, current_proposer_id
-from .planning import Plan, build_plans, generate_hints
+from .planning import (
+    Plan,
+    StartingContext,
+    build_plans,
+    build_plans_from_frontiers,
+    generate_hints,
+)
 from .primitives import PrimitiveSet
 from .proposer import DECOMPOSITION_HINTS, current_budget
 from .reconcile import HopDAG, reconcile_traces
@@ -38,13 +57,58 @@ from .synthesize import synthesize, to_metadata
 
 
 def _default_termination(dag: HopDAG, iteration: int) -> bool:
-    """Default iteration-loop termination: stop when the merged DAG
-    has at least one leaf hop (i.e., at least one perturbation reached
-    a successful commit). The iteration count is available for
-    criteria that want to enforce a minimum or require cross-
-    perturbation agreement — this default ignores it."""
-    del iteration
-    return len(dag.leaves()) >= 1
+    """Default early-stop hook: never fires.
+
+    The judge's confidence is the canonical termination signal — see
+    ``LeeuwenAgent.answer``. ``termination_criterion`` is preserved as
+    a pluggable override for tests / eval harnesses that want to short-
+    circuit before the judge runs (e.g. fixed iteration counts in
+    deterministic test setups). Set it to ``lambda dag, i: True`` to
+    force-stop after each iteration."""
+    del dag, iteration
+    return False
+
+
+def _stringify_committed(value: Any) -> str:
+    """Coerce a committed value to a one-line string for
+    ``StartingContext.value``. Mirrors the reconciler's ``_stringify``
+    convention so the judge and the planner-from-node see the same
+    text shape for any given node."""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, default=str, sort_keys=True)
+    except Exception:  # noqa: BLE001
+        return str(value)
+
+
+def _find_member(dag: HopDAG, member_key: tuple[Any, int]) -> Any:
+    """Look up the specific :class:`HopMember` in the DAG by its
+    member key. Returns the first match (member keys are unique in
+    practice — one member per (perturbation_id, order) pair), or None
+    if the key isn't present."""
+    for node in dag.nodes.values():
+        for m in node.members:
+            if m.key == member_key:
+                return m
+    return None
+
+
+def _starting_context_from_frontier(
+    dag: HopDAG, frontier: "Frontier"
+) -> StartingContext | None:
+    """Snapshot the member the judge picked into a
+    :class:`StartingContext` for re-rooted planning. Returns ``None``
+    when the member key is missing from the DAG (the judge's filter
+    should already prevent this, but we double-check at use site)."""
+    member = _find_member(dag, frontier.member_key)
+    if member is None:
+        return None
+    return StartingContext(
+        member_key=member.key,
+        goal=member.goal,
+        value=_stringify_committed(member.committed_value),
+    )
 
 
 @dataclass
@@ -65,7 +129,7 @@ class LeeuwenAgent(Agent):
     # the merged-DAG analyzer consolidates by URL identity (fetches),
     # query similarity (searches), and shared inputs + prompt
     # similarity (extracts). Bump to 6-8 for accuracy-critical runs.
-    n_perturbations: int = 3
+    n_perturbations: int = 4
     # Cap on hops per perturbation. The decomposer is told this limit
     # explicitly; it retries on overrun. Three is a sensible default —
     # most multi-hop questions in deep-search benchmarks have 2-4 hops.
@@ -77,16 +141,15 @@ class LeeuwenAgent(Agent):
     decomposer_max_retries: int = 2
 
     # Iteration loop. Each iteration runs `n_perturbations` plans in
-    # parallel; the resulting traces accumulate into a running list that
-    # rebuilds the merged DAG end-of-iteration. The loop terminates
-    # when `termination_criterion(insights, iteration)` returns True OR
-    # `max_iterations` is reached. The planner sees prior plans as
-    # anti-context on iterations 2+, so subsequent decompositions take
-    # structurally different angles.
-    #
-    # Default termination: ≥1 candidate survives the analyzer's
-    # filters. Pluggable via the `termination_criterion` field below.
-    max_iterations: int = 3
+    # parallel; the resulting traces accumulate into a running list
+    # that rebuilds the merged hop DAG end-of-iteration. After
+    # iteration 1's root-mode decomposition, the judge reads the DAG
+    # at the end of every iteration: confident → terminate with the
+    # judge's answer; otherwise it picks up to `n_perturbations`
+    # frontier nodes that next iteration's re-rooted plans extend
+    # from. `max_iterations` is the hard budget cap; the judge's
+    # confidence is the canonical termination signal.
+    max_iterations: int = 4
 
     proposer_tier: str = "cheap"
     judge_tier: str = "mid"
@@ -131,11 +194,13 @@ class LeeuwenAgent(Agent):
     mid_model: str | None = None
     expensive_model: str | None = None
 
-    # Iteration termination criterion. Called after each iteration with
-    # the latest GraphInsights and the 1-based iteration count. Returns
-    # True to stop the loop. Default: ≥1 candidate survives. Override
-    # to require corroboration (e.g. ≥2 candidates), cross-validation,
-    # or higher member counts.
+    # Pluggable early-stop hook, called AFTER each iteration's reconcile
+    # but BEFORE the judge runs. Default: never fires — the judge's
+    # confidence is the canonical termination signal. Override (e.g. in
+    # tests / eval harnesses) to short-circuit before the judge:
+    # `lambda dag, i: i >= 2` forces a 2-iteration cap; `lambda dag, i:
+    # len(dag.leaves()) >= 2` reproduces the legacy ≥1-leaf default
+    # extended to multi-leaf agreement.
     termination_criterion: Callable[[HopDAG, int], bool] = field(
         default=_default_termination
     )
@@ -146,8 +211,17 @@ class LeeuwenAgent(Agent):
     # tee. `log_to_terminal=False` + `log_file=...` swaps stderr for a
     # JSONL file. `on_event` is the legacy raw-callback hook; if set,
     # it sees the same events as the logger (handy for tests).
+    #
+    # `log_dir` is the integration point with the CLI / `Runner`: when
+    # the runner spawns the agent with `--log-dir foo/`, it sets this
+    # field via the `setattr(agent, "log_dir", ...)` hook in
+    # `runner.py`. On `setup()`, an unset `log_file` defaults to
+    # `<log_dir>/events.jsonl` so the structured event stream lands on
+    # disk alongside the runner's `questions.jsonl` / `summary.json`.
+    # Pass `log_file` explicitly to override the default location.
     logger: Logger | None = None
     log_to_terminal: bool = True
+    log_dir: str | Path | None = None
     log_file: str | None = None
     on_event: Callable[[str, dict], None] | None = None
 
@@ -158,6 +232,14 @@ class LeeuwenAgent(Agent):
         if self._ready:
             return
         self._cost_tracker = CostTracker()
+        # When the runner has set `log_dir` (via `--log-dir` on the CLI)
+        # but no explicit `log_file`, default the file sink to
+        # `<log_dir>/events.jsonl`. Ensures structured events are
+        # captured on disk by default whenever a run is being archived.
+        if self.log_file is None and self.log_dir is not None:
+            log_dir_path = Path(self.log_dir)
+            log_dir_path.mkdir(parents=True, exist_ok=True)
+            self.log_file = str(log_dir_path / "events.jsonl")
         if self.logger is None:
             self.logger = build_default_logger(
                 log_to_terminal=self.log_to_terminal,
@@ -221,6 +303,16 @@ class LeeuwenAgent(Agent):
         assert self.llm is not None and self.primitives is not None
         assert self.logger is not None
 
+        # Snapshot the cost tracker so we can report THIS question's
+        # spend separately. The tracker itself is shared across every
+        # `answer()` call on this agent instance (so the run-total is
+        # available too) — but `meta["cost"]` should be per-question,
+        # otherwise multi-question runs see ever-growing cost lines that
+        # over-count when summed downstream.
+        cost_pre = (
+            self._cost_tracker.summary() if self._cost_tracker is not None else None
+        )
+
         t0 = time.time()
         self.logger.log(
             "run.start",
@@ -243,65 +335,49 @@ class LeeuwenAgent(Agent):
         # Iteration state — survives across iterations; reset per call.
         # `accumulated_jobs` accumulates per-hop JobResults across
         # iterations; the reconciler rebuilds the hop DAG over all of
-        # them at the end of each iteration. `prior_plans` flows back
-        # into the planner as anti-context so subsequent iterations
-        # take structurally different angles.
+        # them at the end of each iteration. `prior_plans` carries
+        # every plan emitted so far for hint-generation anti-context
+        # and end-of-run metadata.
         accumulated_jobs: list = []
         prior_plans: list[Plan] = []
         accumulated_exec = {"n_jobs": 0, "n_ok": 0, "n_failed": 0, "n_cancelled": 0}
         embed_fn = self.llm.embed if self.use_embeddings_for_merging else None
 
-        dag: HopDAG | None = None
-        terminated = False
-        terminated_iteration = 0
+        dag: HopDAG = HopDAG(nodes={})
+        # Set when the judge ends the loop with a confident answer; the
+        # agent returns this directly without calling the leaf-pick
+        # synth.
+        confident_judgment: Judgment | None = None
+        # The plans queued to run NEXT iteration. iter 1 always uses
+        # root-mode adaptive-hint plans; subsequent iterations may
+        # switch to frontier-anchored plans depending on the judge.
+        next_plans: list[Plan] = self._plan_root_iteration(
+            question,
+            iteration=1,
+            prior_plans=prior_plans,
+        )
 
+        iteration = 0
         for iteration in range(1, self.max_iterations + 1):
             self.logger.log(
                 "iteration.start",
                 {
                     "iteration": iteration,
                     "max_iterations": self.max_iterations,
+                    "n_plans": len(next_plans),
                     "n_prior_plans": len(prior_plans),
                     "n_accumulated_jobs": len(accumulated_jobs),
+                    "mode": (
+                        "from_frontiers"
+                        if any(p.starting_context for p in next_plans)
+                        else "root"
+                    ),
                 },
             )
-
-            # 1. Hints — adaptive (LLM-generated, question-tailored,
-            # iteration-aware via prior_plans anti-context) or static
-            # (cycled from the fallback list). Either way we end up
-            # with exactly `n_perturbations` strings to feed the
-            # planner.
-            if self.use_adaptive_hints:
-                iteration_hints = generate_hints(
-                    question,
-                    n_hints=self.n_perturbations,
-                    llm=self.llm,
-                    fallback=self.decomposition_hints,
-                    tier=self.hint_tier,
-                    prior_plans=prior_plans,
-                    logger=self.logger,
-                )
-            else:
-                iteration_hints = self.decomposition_hints
-
-            # 2. Plan: one decomposition per perturbation, with prior
-            # plans as anti-context (empty on iteration 1). Perturbation
-            # ids are offset so they don't collide across iterations.
-            iteration_plans = build_plans(
-                question,
-                hints=iteration_hints,
-                n_perturbations=self.n_perturbations,
-                max_hops=self.max_hops_per_perturbation,
-                llm=self.llm,
-                tier=self.planner_tier,
-                max_retries=self.decomposer_max_retries,
-                logger=self.logger,
-                prior_plans=prior_plans,
-                perturbation_id_offset=(iteration - 1) * self.n_perturbations,
-            )
+            iteration_plans = next_plans
             prior_plans.extend(iteration_plans)
 
-            # 3. Execute: per-perturbation ordered execution.
+            # Execute the iteration's plans.
             exec_result = execute_plans(
                 iteration_plans,
                 question,
@@ -316,21 +392,12 @@ class LeeuwenAgent(Agent):
             for k in accumulated_exec:
                 accumulated_exec[k] += iter_summary.get(k, 0)
 
-            # 4. Reconcile: rebuild the hop DAG over every JobResult
-            # accumulated so far. Pure-Python — no LLM calls inside,
-            # except optional embedding lookups for goal similarity.
-            current_dag: HopDAG = reconcile_traces(
+            # Rebuild the merged hop DAG over every JobResult so far.
+            dag = reconcile_traces(
                 accumulated_jobs,
                 embed_fn=embed_fn,
                 logger=self.logger,
             )
-            dag = current_dag
-
-            # 5. Termination check. The default criterion stops on
-            # ≥1 leaf hop (any perturbation reached a final commit);
-            # override via `termination_criterion=` for stricter
-            # rules (e.g. require multiple perturbations to agree).
-            terminated = self.termination_criterion(current_dag, iteration)
 
             self.logger.log(
                 "iteration.end",
@@ -338,10 +405,9 @@ class LeeuwenAgent(Agent):
                     "iteration": iteration,
                     "n_jobs_added": len(exec_result.job_results),
                     "n_accumulated_jobs": len(accumulated_jobs),
-                    "n_nodes": len(current_dag.nodes),
-                    "n_leaves": len(current_dag.leaves()),
-                    "n_roots": len(current_dag.roots()),
-                    "terminated": terminated,
+                    "n_nodes": len(dag.nodes),
+                    "n_leaves": len(dag.leaves()),
+                    "n_roots": len(dag.roots()),
                 },
             )
             if self.on_event is not None:
@@ -349,39 +415,115 @@ class LeeuwenAgent(Agent):
                     "reconcile.done",
                     {
                         "iteration": iteration,
-                        "n_nodes": len(current_dag.nodes),
-                        "n_leaves": len(current_dag.leaves()),
-                        "terminated": terminated,
+                        "n_nodes": len(dag.nodes),
+                        "n_leaves": len(dag.leaves()),
                     },
                 )
 
-            if terminated:
-                terminated_iteration = iteration
+            # Pluggable early-stop (default: never fires). Runs BEFORE
+            # the judge so eval harnesses can bypass the judge entirely.
+            if self.termination_criterion(dag, iteration):
+                self.logger.log(
+                    "iteration.early_stop",
+                    {"iteration": iteration, "source": "termination_criterion"},
+                )
                 break
 
-        if not terminated:
-            terminated_iteration = self.max_iterations
-        # Defensive: `dag` must be set (loop ran ≥1 iteration).
-        assert dag is not None
+            # No more iterations available — skip the judge call (its
+            # output would be discarded) and fall through to the synth
+            # fallback below.
+            if iteration >= self.max_iterations:
+                break
 
-        # 6. Synthesize over the final hop DAG. The synth's output
-        # validator enforces structural derivability — the answer
-        # MUST match a leaf hop's committed value.
-        synth = synthesize(
-            question,
-            dag,
-            llm=self.llm,
-            tier=self.synth_tier,
-            logger=self.logger,
-        )
+            # Judge the DAG. Confident → terminate with the judge's
+            # answer. Not confident → use the picked frontiers to build
+            # next iteration's plans. Empty DAG / empty frontiers →
+            # fall back to root-mode adaptive-hint re-decomposition.
+            judgment = judge(
+                question,
+                dag,
+                n_frontiers=self.n_perturbations,
+                llm=self.llm,
+                tier=self.judge_tier,
+                logger=self.logger,
+            )
+            if judgment.confident and judgment.answer:
+                confident_judgment = judgment
+                break
+
+            if judgment.frontiers:
+                next_plans = self._plan_frontier_iteration(
+                    question,
+                    iteration=iteration + 1,
+                    frontiers=list(judgment.frontiers),
+                    dag=dag,
+                )
+            else:
+                next_plans = self._plan_root_iteration(
+                    question,
+                    iteration=iteration + 1,
+                    prior_plans=prior_plans,
+                )
+
+        terminated_iteration = iteration
+
         latency = time.time() - t0
 
-        meta = to_metadata(dag, synth)
+        # Choose the final answer. When the judge ended the loop with
+        # confidence, return its answer directly; otherwise fall back
+        # to the leaf-pick synthesizer over the accumulated DAG.
+        if confident_judgment is not None and confident_judgment.answer:
+            answer_text = confident_judgment.answer
+            from .reconcile.format import collect_sources
+
+            sources = collect_sources(dag)
+            meta: dict[str, Any] = {
+                "n_nodes": len(dag.nodes),
+                "n_leaves": len(dag.leaves()),
+                "n_roots": len(dag.roots()),
+                "sources": sources,
+                "answer_source": "judge",
+                "judge_reasoning": confident_judgment.reasoning,
+            }
+            self.logger.log(
+                "run.end",
+                {
+                    "answer": answer_text,
+                    "latency": latency,
+                    "answer_source": "judge",
+                },
+            )
+        else:
+            synth = synthesize(
+                question,
+                dag,
+                llm=self.llm,
+                tier=self.synth_tier,
+                logger=self.logger,
+            )
+            answer_text = synth.answer
+            meta = to_metadata(dag, synth)
+            meta["answer_source"] = "synth"
+            self.logger.log(
+                "run.end",
+                {
+                    "answer": answer_text,
+                    "latency": latency,
+                    "answer_source": "synth",
+                },
+            )
+
         meta["latency"] = latency
         meta["plans"] = [
             {
                 "perturbation_id": p.perturbation_id,
                 "hint": p.hint,
+                "starting_member_id": (
+                    f"p{p.starting_context.member_key[0]}"
+                    f".h{p.starting_context.member_key[1]}"
+                    if p.starting_context
+                    else None
+                ),
                 "hops": [{"order": h.order, "goal": h.goal} for h in p.hops],
             }
             for p in prior_plans
@@ -389,20 +531,110 @@ class LeeuwenAgent(Agent):
         meta["execution"] = accumulated_exec | {"n_jobs_total": len(accumulated_jobs)}
         meta["n_iterations"] = terminated_iteration
         meta["terminated_early"] = (
-            terminated and terminated_iteration < self.max_iterations
+            confident_judgment is not None
+            and terminated_iteration < self.max_iterations
         )
         if self._cost_tracker is not None:
-            meta["cost"] = self._cost_tracker.summary()
-            # Same final cost line dsql emits — calls / total tokens / total $.
-            self.logger.log("cost.summary", self._cost_tracker.summary())
-        self.logger.log("run.end", {"answer": synth.answer, "latency": latency})
+            cost_post = self._cost_tracker.summary()
+            # Per-question diff: subtract pre-question totals so this
+            # question's spend stands alone. The tracker's lifetime
+            # cumulative is preserved as `cost_run_total` for callers
+            # that want whole-run totals.
+            assert cost_pre is not None
+            meta["cost"] = {
+                "calls": cost_post["calls"] - cost_pre["calls"],
+                "prompt_tokens": cost_post["prompt_tokens"] - cost_pre["prompt_tokens"],
+                "completion_tokens": (
+                    cost_post["completion_tokens"] - cost_pre["completion_tokens"]
+                ),
+                "total_tokens": cost_post["total_tokens"] - cost_pre["total_tokens"],
+                "total_cost": round(
+                    cost_post["total_cost"] - cost_pre["total_cost"], 6
+                ),
+            }
+            meta["cost_run_total"] = cost_post
+            # Same final cost line dsql emits — calls / total tokens / total $
+            # — but per-question, matching `meta["cost"]`.
+            self.logger.log("cost.summary", meta["cost"])
         if self.on_event is not None:
             self.on_event(
                 "question.end",
-                {"answer": synth.answer, "cost": meta.get("cost"), "latency": latency},
+                {"answer": answer_text, "cost": meta.get("cost"), "latency": latency},
             )
 
-        return AgentResult(answer=synth.answer, metadata=meta)
+        return AgentResult(answer=answer_text, metadata=meta)
+
+    # ── Iteration helpers ─────────────────────────────────────────────
+
+    def _plan_root_iteration(
+        self,
+        question: str,
+        *,
+        iteration: int,
+        prior_plans: list[Plan],
+    ) -> list[Plan]:
+        """Build one root-mode plan per perturbation: adaptive (or
+        static) hints feeding the standard decomposer. Used for
+        iteration 1 and as the fallback when the judge has nothing
+        useful to extend (empty DAG, no valid frontiers)."""
+        assert self.llm is not None and self.logger is not None
+        if self.use_adaptive_hints:
+            iteration_hints = generate_hints(
+                question,
+                n_hints=self.n_perturbations,
+                llm=self.llm,
+                fallback=self.decomposition_hints,
+                tier=self.hint_tier,
+                prior_plans=prior_plans,
+                logger=self.logger,
+            )
+        else:
+            iteration_hints = self.decomposition_hints
+        return build_plans(
+            question,
+            hints=iteration_hints,
+            n_perturbations=self.n_perturbations,
+            max_hops=self.max_hops_per_perturbation,
+            llm=self.llm,
+            tier=self.planner_tier,
+            max_retries=self.decomposer_max_retries,
+            logger=self.logger,
+            prior_plans=prior_plans,
+            perturbation_id_offset=(iteration - 1) * self.n_perturbations,
+        )
+
+    def _plan_frontier_iteration(
+        self,
+        question: str,
+        *,
+        iteration: int,
+        frontiers: list[Frontier],
+        dag: HopDAG,
+    ) -> list[Plan]:
+        """Build one re-rooted plan per frontier member the judge
+        picked. The judge already filters out hallucinated member keys;
+        we double-check by skipping any frontier whose member can't be
+        located in the DAG."""
+        assert self.llm is not None and self.logger is not None
+        starting_contexts: list[StartingContext] = []
+        valid_frontiers: list[Frontier] = []
+        for f in frontiers:
+            ctx = _starting_context_from_frontier(dag, f)
+            if ctx is None:
+                continue
+            starting_contexts.append(ctx)
+            valid_frontiers.append(f)
+        return build_plans_from_frontiers(
+            question,
+            frontiers=valid_frontiers,
+            starting_contexts=starting_contexts,
+            max_hops=self.max_hops_per_perturbation,
+            llm=self.llm,
+            tier=self.planner_tier,
+            max_retries=self.decomposer_max_retries,
+            logger=self.logger,
+            perturbation_id_offset=(iteration - 1) * self.n_perturbations,
+        )
 
     def teardown(self) -> None:
         if self.logger is not None:

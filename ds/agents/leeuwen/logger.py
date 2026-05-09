@@ -58,11 +58,10 @@ _proposer_ctx: contextvars.ContextVar[int | None] = contextvars.ContextVar(
 )
 
 
-# Per-thread perturbation id + hop order, set by the executor so LLM
+# Per-thread perturbation id + hop order. Set by the executor so LLM
 # calls and primitive logs inside a hop's proposer inherit a richer
-# `[pN.hK]` tag. The proposer scope is still used (one perturbation can
-# spawn many proposers if N=many; we just don't use that today). When
-# only the proposer scope is set, log lines fall back to `[pN]`.
+# `[pN.hK]` tag. When only the proposer scope is set, log lines fall
+# back to `[pN]`.
 _perturbation_ctx: contextvars.ContextVar[
     tuple[int | None, int | None]
 ] = contextvars.ContextVar(
@@ -83,7 +82,10 @@ def proposer_scope(proposer_id: int | None):
 
 
 @contextmanager
-def perturbation_scope(perturbation_id: int | None, order: int | None):
+def perturbation_scope(
+    perturbation_id: int | None,
+    order: int | None,
+):
     """Bind (perturbation_id, order) for the duration of a hop. The
     executor wraps each hop's proposer call so LLM telemetry, planner
     retries, and primitive logs all inherit the right `[pN.hK]` tag."""
@@ -348,19 +350,23 @@ def _scope_tag(
 
     Priority: perturbation+order (executor flow) → perturbation only →
     proposer_id (legacy direct-proposer flow) → no tag."""
+    color_seed: int | None = None
     if perturbation_id is not None:
-        label = (
-            f"[p{perturbation_id}.h{order}]" if order is not None else f"[p{perturbation_id}]"
-        )
-        idx = perturbation_id
+        if order is not None:
+            label = f"[p{perturbation_id}.h{order}]"
+        else:
+            label = f"[p{perturbation_id}]"
+        color_seed = perturbation_id
     elif proposer_id is not None:
         label = f"[p{proposer_id}]"
-        idx = proposer_id
+        color_seed = proposer_id
     else:
         return ""
-    if not color:
+    if not color or color_seed is None:
         return label
-    return _paint(label, BOLD + _PROPOSER_COLORS[idx % len(_PROPOSER_COLORS)], True)
+    return _paint(
+        label, BOLD + _PROPOSER_COLORS[color_seed % len(_PROPOSER_COLORS)], True
+    )
 
 
 def _scope_visible_label(event: "LogEvent") -> str:
@@ -380,7 +386,7 @@ def format_event(event: LogEvent, *, color: bool = False) -> str:
     kind = event.kind
     data = event.data
     tag_pid = _scope_tag(
-        event.perturbation_id, event.order, event.proposer_id, color
+        event.perturbation_id, event.order, event.proposer_id, color,
     )
     prefix = f"{tag_pid} " if tag_pid else ""
 

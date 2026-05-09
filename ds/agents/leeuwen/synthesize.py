@@ -21,7 +21,8 @@ from typing import Any
 
 from .llm import LLMClient, message_text
 from .logger import Logger, NullLogger
-from .reconcile import HopDAG, HopMember, HopNode
+from .reconcile import HopDAG
+from .reconcile.format import collect_sources, format_dag
 
 SYNTHESIS_SYSTEM = """\
 You receive a per-perturbation reasoning chain (a hop DAG) from a
@@ -66,135 +67,6 @@ OUTPUT FORMAT (mandatory JSON):
 """
 
 
-# ── DAG → prompt formatting ─────────────────────────────────────────
-
-
-def _format_lineage(member: HopMember) -> str:
-    if not member.lineage:
-        return "      (no lineage recorded)"
-    lines: list[str] = []
-    for c in member.lineage:
-        if c.fn == "search":
-            q = str(c.kwargs.get("query") or (c.args[0] if c.args else ""))
-            n_urls = len(c.result) if isinstance(c.result, list) else 0
-            lines.append(f"      → search q={q!r} ({n_urls} urls)")
-        elif c.fn == "fetch":
-            urls: list[str] = []
-            try:
-                urls = [item.get("url", "") for item in c.result.items][:3]
-            except AttributeError:
-                pass
-            url_str = ", ".join(u for u in urls if u) or "(no urls)"
-            lines.append(f"      → fetch {url_str}")
-        elif c.fn == "extract":
-            prompt = str(
-                c.kwargs.get("prompt")
-                or (c.args[1] if len(c.args) > 1 else (c.args[0] if c.args else ""))
-            )
-            value = (
-                json.dumps(c.result, default=str)
-                if not isinstance(c.result, str)
-                else c.result
-            )
-            lines.append(f"      → extract q={prompt[:60]!r} → {value[:80]!r}")
-        else:
-            lines.append(f"      → {c.fn}")
-    return "\n".join(lines)
-
-
-def _format_node(node: HopNode, dag: HopDAG, depth: int) -> str:
-    indent = "  " * depth
-    leaf_marker = " ★ LEAF" if not dag.children_of(node.id) else ""
-    parent_str = (
-        f"  parents: {', '.join(p[:12] for p in node.parent_ids)}"
-        if node.parent_ids
-        else "  (root)"
-    )
-    out: list[str] = [
-        f"{indent}NODE [{node.id[:12]}]{leaf_marker}{parent_str}",
-        f"{indent}  goal: {node.goal[:140]!r}",
-    ]
-    for m in node.members:
-        surrogate = " [SURROGATE LINEAGE]" if m.is_surrogate else ""
-        cv = (
-            json.dumps(m.committed_value, default=str)
-            if not isinstance(m.committed_value, str)
-            else m.committed_value
-        )
-        out.append(
-            f"{indent}  member p{m.perturbation_id}.h{m.order}: "
-            f"committed={cv[:160]!r}{surrogate}"
-        )
-        out.append(_format_lineage(m))
-    return "\n".join(out)
-
-
-def _format_dag(question: str, dag: HopDAG) -> str:
-    """Render the DAG as one block per chain, walking depth-first
-    from each root through its descendants."""
-    blocks: list[str] = [f"QUESTION: {question}", ""]
-    visited: set[str] = set()
-    chain_idx = 0
-    for root in sorted(dag.roots(), key=lambda n: n.id):
-        if root.id in visited:
-            continue
-        blocks.append(f"CHAIN {chain_idx}:")
-        chain_idx += 1
-        _emit_chain(root, dag, blocks, visited, depth=1)
-        blocks.append("")
-    leaves = dag.leaves()
-    blocks.append(f"LEAF NODES ({len(leaves)}):")
-    if not leaves:
-        blocks.append("  (none — synth must report Insufficient evidence)")
-    for leaf in leaves:
-        for m in leaf.members:
-            cv = (
-                json.dumps(m.committed_value, default=str)
-                if not isinstance(m.committed_value, str)
-                else m.committed_value
-            )
-            blocks.append(
-                f"  [{leaf.id[:12]}] p{m.perturbation_id}.h{m.order} → {cv[:200]!r}"
-            )
-    return "\n".join(blocks)
-
-
-def _emit_chain(
-    node: HopNode,
-    dag: HopDAG,
-    out: list[str],
-    visited: set[str],
-    depth: int,
-) -> None:
-    if node.id in visited:
-        return
-    visited.add(node.id)
-    out.append(_format_node(node, dag, depth))
-    for child in sorted(dag.children_of(node.id), key=lambda c: c.id):
-        _emit_chain(child, dag, out, visited, depth + 1)
-
-
-def _collect_sources(dag: HopDAG) -> list[str]:
-    """Union of fetch URLs across all members' lineages."""
-    out: list[str] = []
-    seen: set[str] = set()
-    for node in dag.nodes.values():
-        for m in node.members:
-            for c in m.lineage:
-                if c.fn != "fetch":
-                    continue
-                try:
-                    items = c.result.items
-                except AttributeError:
-                    continue
-                for item in items:
-                    u = item.get("url", "")
-                    if u and u not in seen:
-                        seen.add(u)
-                        out.append(u)
-    return out
-
-
 # ── Public entry point ──────────────────────────────────────────────
 
 
@@ -222,7 +94,7 @@ def synthesize(
     LLM's restating and a leaf's literal committed value (whitespace,
     quoting) shouldn't block the answer from surfacing."""
     log = logger or NullLogger()
-    sources_union = _collect_sources(dag)
+    sources_union = collect_sources(dag)
     leaves = dag.leaves()
 
     # Hard short-circuit: no leaves means no perturbation reached a
@@ -247,7 +119,7 @@ def synthesize(
         },
     )
 
-    user = _format_dag(question, dag)
+    user = format_dag(question, dag)
     resp = llm.chat(
         [
             {"role": "system", "content": SYNTHESIS_SYSTEM},
