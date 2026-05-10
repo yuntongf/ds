@@ -58,9 +58,11 @@ class Plan:
     hint: str
     hops: tuple[Hop, ...]
     # Set when the plan was built by `build_plans_from_frontiers` —
-    # i.e. the planner extended from a specific DAG member the judge
-    # picked. None for plans rooted at the original question.
-    starting_context: StartingContext | None = None
+    # i.e. the planner extended from one or more DAG members the judge
+    # picked. Length 1 = single-anchor extension; length > 1 = fan-in
+    # (the new chain combines / reconciles multiple anchors). Empty
+    # tuple = root-mode plan rooted at the original question.
+    starting_contexts: tuple[StartingContext, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -69,11 +71,12 @@ class Job:
     order: int
     goal: str
     hint: str
-    # Carried from `Plan.starting_context.member_key` only on the
-    # order==0 hop of a re-rooted plan; the reconciler reads this to
-    # wire the new sub-chain's parent edge to the anchor's super-node
-    # via the current ``member_to_node`` map. Other hops keep it None.
-    starting_member_key: MemberKey | None = None
+    # Carried from `Plan.starting_contexts` only on the order==0 hop
+    # of a re-rooted plan; the reconciler reads this to wire the new
+    # sub-chain's parent edges to each anchor super-node via the
+    # current ``member_to_node`` map. Empty tuple for root-mode plans
+    # and for hops with order > 0.
+    starting_member_keys: tuple[MemberKey, ...] = ()
 
 
 class PlanError(Exception):
@@ -119,6 +122,7 @@ phrase the `goal` accordingly.
 | FILTER | Narrow a set by a predicate that needs a lookup | Yes, separate hop |
 | GROUP | Per-item lookup over a known list | ONE joint hop if a single index / ranking / leaderboard / official table covers the whole set; per-item fan-out (parallel hops at the same order) only as a fallback |
 | AGGREGATE | Count / sum / min / max over a set | Yes, single hop. Don't decompose into per-item hops when the set is unknown |
+| RECONCILE | Combine / verify multiple competing prior answers to the same sub-question | Only when emitted from a frontier-anchored plan with ≥ 2 KNOWN FACTs that disagree; not used in root-mode planning. |
 | UNION | Combine bound values into a list | NO hop — pure composition. The synthesizer handles this. |
 | ARITHMETIC / COMPARE | Math, ranking | NO hop — the synthesizer applies arithmetic over hop answers |
 
@@ -546,24 +550,23 @@ def build_plans(
 def flatten_to_jobs(plans: list[Plan]) -> list[Job]:
     """Flatten a list of :class:`Plan`s into a list of :class:`Job`s.
 
-    For re-rooted plans (``plan.starting_context is not None``), the
-    ``order==0`` hop's job carries the anchor's member key so the
-    reconciler can wire the right parent edge via member-key lookup."""
+    For re-rooted plans (``plan.starting_contexts`` non-empty), the
+    ``order==0`` hop's job carries the tuple of anchor member keys so
+    the reconciler can wire one parent edge per anchor via member-key
+    lookup. Length-1 = single-anchor extension; length>1 = fan-in."""
     jobs: list[Job] = []
     for plan in plans:
         for hop in plan.hops:
-            starting_member_key = (
-                plan.starting_context.member_key
-                if plan.starting_context is not None and hop.order == 0
-                else None
-            )
+            keys: tuple[MemberKey, ...] = ()
+            if plan.starting_contexts and hop.order == 0:
+                keys = tuple(c.member_key for c in plan.starting_contexts)
             jobs.append(
                 Job(
                     perturbation_id=plan.perturbation_id,
                     order=hop.order,
                     goal=hop.goal,
                     hint=plan.hint,
-                    starting_member_key=starting_member_key,
+                    starting_member_keys=keys,
                 )
             )
     return jobs
@@ -579,23 +582,22 @@ def flatten_to_jobs(plans: list[Plan]) -> list[Job]:
 # identical so downstream parsing is unchanged.
 _DECOMPOSER_FROM_NODE_SYSTEM = """\
 You are a planning assistant extending an in-progress research chain. \
-A prior research step resolved a sub-question and committed a value — \
-the KNOWN FACT below. Your job: emit a small ordered list of NEW \
-sub-questions ("hops") that BUILD ON the known fact and close the \
-remaining gap to the original QUESTION.
+One or more prior research steps each resolved a sub-question and \
+committed a value — the KNOWN FACTS below. Your job: emit a small \
+ordered list of NEW sub-questions ("hops") that BUILD ON the known \
+facts and close the remaining gap to the original QUESTION.
 
-== KNOWN FACT (treat as resolved; do NOT re-derive it) ==
-Sub-question: {known_goal}
-Resolved value: {known_value}
+== KNOWN FACTS (treat as resolved upstream context; do NOT re-derive) ==
+{known_facts_block}
 
 == ORDER SEMANTICS ==
 - Hops with the SAME `order` run in PARALLEL — they MUST NOT depend on \
 each other's answers.
 - Hops with DIFFERENT orders run SEQUENTIALLY: a hop at order N sees \
-the resolved answers of every hop with order < N (plus the KNOWN FACT) \
+the resolved answers of every hop with order < N (plus the KNOWN FACTS) \
 before it runs.
 - Number your new hops starting at order=0. Maximum {max_hops} hops total.
-- Use as few hops as possible. If a single PROJECT off the known fact \
+- Use as few hops as possible. If a single PROJECT off a known fact \
 answers the original question, emit exactly one hop at order=0.
 
 == HOP OPS (each hop performs ONE op) ==
@@ -603,26 +605,31 @@ answers the original question, emit exactly one hop at order=0.
 | Op | Does | When to emit a hop for it |
 |---|---|---|
 | SELECT | Resolve an entity / set from a description | Yes, separate hop |
-| PROJECT | Look up attribute Y of a known entity X | Yes; chains on KNOWN FACT or a prior hop's answer via upstream context |
+| PROJECT | Look up attribute Y of a known entity X | Yes; chains on a KNOWN FACT or a prior hop's answer via upstream context |
 | FILTER | Narrow a set by a predicate that needs a lookup | Yes, separate hop |
 | GROUP | Per-item lookup over a known list | ONE joint hop if a single index / ranking / leaderboard / official table covers the whole set; per-item fan-out only as a fallback |
 | AGGREGATE | Count / sum / min / max / compare / any operation over a set | Yes, single hop. |
+| RECONCILE | Combine / verify multiple competing KNOWN FACTS for the same sub-question | Use when ≥ 2 KNOWN FACTS disagree on the same sub-question; emit one hop that re-verifies / picks the canonical value before continuing the chain. |
 
-== EXTEND-FROM-KNOWN-FACT RULES ==
+== EXTEND-FROM-KNOWN-FACTS RULES ==
 
 1. **One op per hop.** Never combine "find X then also find Y" in one goal.
 2. **State the return shape in every goal.** Scalar / list of N / format / type.
-3. **Reference the KNOWN FACT in your hop goal text** when the hop \
-chains on it (e.g. "for the band identified above (in KNOWN FACT section), \
+3. **Reference the relevant KNOWN FACT in your hop goal** when the hop \
+chains on it (e.g. "for the band identified above (in KNOWN FACTS), \
 return its drummer between 2016 and 2021"). If the hint tells you to \
-operate on the KNOWN FACTS and gives you specific instructions, you should follow it \
-instead of rederiving the facts yourself. \
-4. **Build on, don't replace.** The KNOWN FACT is a settled answer to \
-its sub-question. Your hops must take it as given and push the chain \
-toward the original QUESTION; do NOT emit a hop that re-derives or \
-contradicts the known fact.
+operate on the KNOWN FACTS, follow it instead of re-deriving them.
+4. **Build on, don't replace.** Each KNOWN FACT is a settled answer to \
+its sub-question. Take it as given and push the chain toward the \
+original QUESTION; do NOT emit a hop that re-derives or contradicts a \
+known fact UNLESS the hint asks you to RECONCILE conflicting facts.
 5. **Carry constraints verbatim from the original QUESTION** into each \
 hop. Proper nouns, years, units, qualifiers — copy, don't paraphrase.
+6. **Multiple KNOWN FACTS that disagree on the same sub-question** are \
+the trigger for a RECONCILE hop. The RECONCILE goal names the \
+sub-question, lists the competing values from KNOWN FACTS, and asks \
+the agent to verify / pick the canonical one. Subsequent hops chain on \
+the reconciled value.
 
 == PERSPECTIVE ==
 {hint}
@@ -633,25 +640,46 @@ Return STRICT JSON in this shape — nothing else, no prose, no fences:
 """
 
 
+def _format_known_facts_block(
+    starting_contexts: tuple[StartingContext, ...],
+) -> str:
+    """Render the KNOWN FACTS section. Single context renders as one
+    block with sub-question + value; multiple contexts (fan-in) render
+    as a numbered list so the prompt can refer to each unambiguously."""
+    if not starting_contexts:
+        return "(no known facts)"
+    if len(starting_contexts) == 1:
+        c = starting_contexts[0]
+        return (
+            f"Sub-question: {c.goal or '(no goal recorded)'}\n"
+            f"Resolved value: {c.value or '(no value recorded)'}"
+        )
+    lines: list[str] = []
+    for i, c in enumerate(starting_contexts, start=1):
+        lines.append(
+            f"FACT {i} (sub-question: {c.goal or '(no goal recorded)'}):"
+        )
+        lines.append(f"  Resolved value: {c.value or '(no value recorded)'}")
+    return "\n".join(lines)
+
+
 def _build_messages_from_node(
     question: str,
     hint: str,
     max_hops: int,
     *,
-    known_goal: str,
-    known_value: str,
+    starting_contexts: tuple[StartingContext, ...],
     correction: str | None,
 ) -> list[dict]:
     """Build the messages for `decompose_from_node`.
 
     Mirrors `_build_messages` but uses the frontier-anchored system
-    prompt and surfaces the KNOWN FACT inline in the system prompt
-    (rather than as anti-context)."""
+    prompt and surfaces the KNOWN FACTS (one per anchor) inline in
+    the system prompt rather than as anti-context."""
     sys = _DECOMPOSER_FROM_NODE_SYSTEM.format(
         max_hops=max_hops,
         hint=hint or "(no specific lens — use your default)",
-        known_goal=known_goal or "(no goal recorded)",
-        known_value=known_value or "(no value recorded)",
+        known_facts_block=_format_known_facts_block(starting_contexts),
     )
     user = f"QUESTION:\n{question}"
     if correction:
@@ -666,11 +694,22 @@ def _build_messages_from_node(
     ]
 
 
+def _from_member_label(
+    starting_contexts: tuple[StartingContext, ...],
+) -> str:
+    """Compact `pN.hM[+pN.hM...]` label of every anchor — used in plan
+    log lines so the operator can read which members a frontier-anchored
+    plan extended from."""
+    return "+".join(
+        f"p{c.member_key[0]}.h{c.member_key[1]}" for c in starting_contexts
+    )
+
+
 def decompose_from_node(
     question: str,
     hint: str,
     *,
-    starting_context: StartingContext,
+    starting_contexts: tuple[StartingContext, ...],
     llm: LLMClient,
     max_hops: int,
     tier: str = "mid",
@@ -678,22 +717,25 @@ def decompose_from_node(
     logger: Logger | None = None,
     perturbation_id: int | None = None,
 ) -> tuple[Hop, ...]:
-    """Decompose the remaining gap between a known DAG node's resolved
-    value and the original question into ordered hops.
+    """Decompose the remaining gap between one or more known DAG
+    members' resolved values and the original question into ordered
+    hops. Length-1 ``starting_contexts`` is single-anchor extension;
+    length>1 is fan-in (the new chain combines multiple anchors).
 
     Same retry/error contract as :func:`decompose`. The emitted hops
     use 0-indexed orders relative to the new sub-chain (the reconciler
-    wires the order==0 hop's parent edge back to the super-node
-    containing ``starting_context.member_key``)."""
+    wires the order==0 hop's parent edges back to each anchor's
+    super-node via member-key lookup)."""
     log = logger or NullLogger()
+    if not starting_contexts:
+        raise ValueError("starting_contexts must be non-empty")
     last_error: str | None = None
     for attempt in range(max_retries + 1):
         messages = _build_messages_from_node(
             question,
             hint,
             max_hops,
-            known_goal=starting_context.goal,
-            known_value=starting_context.value,
+            starting_contexts=starting_contexts,
             correction=last_error,
         )
         resp = llm.chat(
@@ -716,10 +758,7 @@ def decompose_from_node(
                     "perturbation_id": perturbation_id,
                     "attempt": attempt,
                     "error": last_error,
-                    "from_member": (
-                        f"p{starting_context.member_key[0]}"
-                        f".h{starting_context.member_key[1]}"
-                    ),
+                    "from_member": _from_member_label(starting_contexts),
                 },
                 proposer_id=None,
             )
@@ -734,7 +773,7 @@ def build_plans_from_frontiers(
     question: str,
     *,
     frontiers: list,  # list of judge.Frontier — typed via duck-typing to avoid cycle
-    starting_contexts: list[StartingContext],
+    starting_contexts: list[tuple[StartingContext, ...]],
     max_hops: int,
     llm: LLMClient,
     tier: str = "mid",
@@ -743,10 +782,12 @@ def build_plans_from_frontiers(
     max_workers: int | None = None,
     perturbation_id_offset: int = 0,
 ) -> list[Plan]:
-    """Build one :class:`Plan` per (frontier, starting_context) pair, in
-    parallel. Each plan is anchored at its frontier MEMBER — its
-    ``starting_context`` is populated and the order==0 hop's job will
-    carry the anchor's member key for reconcile-time parent wiring.
+    """Build one :class:`Plan` per frontier-pick, in parallel. Each
+    plan is anchored at its frontier's MEMBER set — ``starting_contexts``
+    holds one tuple per frontier-pick (length-1 = single-anchor
+    extension; length-N = fan-in over N anchors). The order==0 hop's
+    job carries every anchor's member key for reconcile-time parent
+    wiring.
 
     ``frontiers`` and ``starting_contexts`` are paired by index; the
     caller (``LeeuwenAgent.answer``) constructs both lists from the
@@ -773,14 +814,15 @@ def build_plans_from_frontiers(
 
     def _one(i: int) -> Plan:
         frontier = frontiers[i]
-        ctx = starting_contexts[i]
+        ctxs = starting_contexts[i]
         pid = perturbation_id_offset + i
         hint = getattr(frontier, "hint", "") or ""
+        from_label = _from_member_label(ctxs)
         try:
             hops = decompose_from_node(
                 question,
                 hint,
-                starting_context=ctx,
+                starting_contexts=ctxs,
                 llm=llm,
                 max_hops=max_hops,
                 tier=tier,
@@ -794,7 +836,7 @@ def build_plans_from_frontiers(
                 {
                     "perturbation_id": pid,
                     "error": str(e),
-                    "from_member": f"p{ctx.member_key[0]}.h{ctx.member_key[1]}",
+                    "from_member": from_label,
                 },
             )
             raise
@@ -802,14 +844,15 @@ def build_plans_from_frontiers(
             perturbation_id=pid,
             hint=hint,
             hops=hops,
-            starting_context=ctx,
+            starting_contexts=ctxs,
         )
         log.log(
             "plan.decomposed",
             {
                 "perturbation_id": pid,
                 "hint": hint,
-                "from_member": f"p{ctx.member_key[0]}.h{ctx.member_key[1]}",
+                "from_member": from_label,
+                "n_anchors": len(ctxs),
                 "hops": [{"order": h.order, "goal": h.goal} for h in hops],
             },
         )

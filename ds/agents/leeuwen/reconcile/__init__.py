@@ -100,15 +100,14 @@ def _node_payload(node: HopNode, dag: HopDAG, depth: int) -> dict:
 
 
 def _member_payload(m: HopMember) -> dict:
-    smk = m.starting_member_key
     return {
         "perturbation_id": m.perturbation_id,
         "order": m.order,
         "goal": m.goal,
         "committed_value": _stringify(m.committed_value),
-        "starting_member_key": (
-            f"p{smk[0]}.h{smk[1]}" if smk is not None else None
-        ),
+        "starting_member_ids": [
+            f"p{k[0]}.h{k[1]}" for k in m.starting_member_keys
+        ],
         "evidence": [
             {"url": url, "excerpt": excerpt}
             for url, excerpt in m.evidence

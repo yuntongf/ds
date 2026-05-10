@@ -94,21 +94,30 @@ def _find_member(dag: HopDAG, member_key: tuple[Any, int]) -> Any:
     return None
 
 
-def _starting_context_from_frontier(
+def _starting_contexts_from_frontier(
     dag: HopDAG, frontier: "Frontier"
-) -> StartingContext | None:
-    """Snapshot the member the judge picked into a
-    :class:`StartingContext` for re-rooted planning. Returns ``None``
-    when the member key is missing from the DAG (the judge's filter
-    should already prevent this, but we double-check at use site)."""
-    member = _find_member(dag, frontier.member_key)
-    if member is None:
+) -> tuple[StartingContext, ...] | None:
+    """Snapshot every member the judge named in this frontier-pick
+    into a tuple of :class:`StartingContext`. Returns ``None`` when
+    ANY member key is missing from the DAG (partial fan-in changes
+    semantics; reject the whole pick rather than silently dropping
+    anchors). The judge's filter should already prevent this — we
+    double-check at use site."""
+    contexts: list[StartingContext] = []
+    for key in frontier.member_keys:
+        member = _find_member(dag, key)
+        if member is None:
+            return None
+        contexts.append(
+            StartingContext(
+                member_key=member.key,
+                goal=member.goal,
+                value=_stringify_committed(member.committed_value),
+            )
+        )
+    if not contexts:
         return None
-    return StartingContext(
-        member_key=member.key,
-        goal=member.goal,
-        value=_stringify_committed(member.committed_value),
-    )
+    return tuple(contexts)
 
 
 @dataclass
@@ -376,7 +385,7 @@ class LeeuwenAgent(Agent):
                     "n_accumulated_jobs": len(accumulated_jobs),
                     "mode": (
                         "from_frontiers"
-                        if any(p.starting_context for p in next_plans)
+                        if any(p.starting_contexts for p in next_plans)
                         else "root"
                     ),
                 },
@@ -527,12 +536,10 @@ class LeeuwenAgent(Agent):
             {
                 "perturbation_id": p.perturbation_id,
                 "hint": p.hint,
-                "starting_member_id": (
-                    f"p{p.starting_context.member_key[0]}"
-                    f".h{p.starting_context.member_key[1]}"
-                    if p.starting_context
-                    else None
-                ),
+                "starting_member_ids": [
+                    f"p{c.member_key[0]}.h{c.member_key[1]}"
+                    for c in p.starting_contexts
+                ],
                 "hops": [{"order": h.order, "goal": h.goal} for h in p.hops],
             }
             for p in prior_plans
@@ -620,18 +627,19 @@ class LeeuwenAgent(Agent):
         frontiers: list[Frontier],
         dag: HopDAG,
     ) -> list[Plan]:
-        """Build one re-rooted plan per frontier member the judge
-        picked. The judge already filters out hallucinated member keys;
-        we double-check by skipping any frontier whose member can't be
-        located in the DAG."""
+        """Build one re-rooted plan per frontier-pick the judge
+        emitted. Each pick may be single-anchor (one member) or fan-in
+        (multiple members). The judge already filters out hallucinated
+        member keys; we double-check by skipping any pick whose anchors
+        can't all be located in the DAG."""
         assert self.llm is not None and self.logger is not None
-        starting_contexts: list[StartingContext] = []
+        starting_contexts: list[tuple[StartingContext, ...]] = []
         valid_frontiers: list[Frontier] = []
         for f in frontiers:
-            ctx = _starting_context_from_frontier(dag, f)
-            if ctx is None:
+            ctxs = _starting_contexts_from_frontier(dag, f)
+            if ctxs is None:
                 continue
-            starting_contexts.append(ctx)
+            starting_contexts.append(ctxs)
             valid_frontiers.append(f)
         return build_plans_from_frontiers(
             question,

@@ -54,12 +54,15 @@ def _format_node(
     ]
     for m in node.members:
         # Provenance: when a member came from a re-rooted plan, surface
-        # the anchor member so the judge/synth can see which member's
-        # value was extended from.
-        smk = m.starting_member_key
-        origin = (
-            f" [from: p{smk[0]}.h{smk[1]}]" if smk is not None else ""
-        )
+        # the anchor member(s) so the judge/synth can see which member's
+        # value was extended from. Multiple anchors = fan-in.
+        if m.starting_member_keys:
+            anchors = ", ".join(
+                f"p{k[0]}.h{k[1]}" for k in m.starting_member_keys
+            )
+            origin = f" [from: {anchors}]"
+        else:
+            origin = ""
         cv = (
             json.dumps(m.committed_value, default=str)
             if not isinstance(m.committed_value, str)

@@ -74,7 +74,7 @@ class JobResult:
 def _format_upstream(
     completed: list[JobResult],
     *,
-    starting_context: StartingContext | None = None,
+    starting_contexts: tuple[StartingContext, ...] = (),
 ) -> str:
     """Render completed-job answers as a value-bearing block for the
     next hop's proposer prompt.
@@ -85,17 +85,26 @@ def _format_upstream(
     cascade means a cancelled job's downstream peers won't run anyway,
     and a failed job has no answer to share.
 
-    When ``starting_context`` is set (the plan was re-rooted at a DAG
-    node the judge picked), prepend a synthetic "known fact" block so
-    the order==0 hop sees the picked node's resolved value as upstream.
-    The block is always emitted first; subsequent in-perturbation
-    answers stack on top of it as additional hops."""
+    When ``starting_contexts`` is non-empty (the plan was re-rooted at
+    one or more DAG nodes the judge picked — single-anchor extension or
+    fan-in), prepend each anchor as a "known fact" block. Multiple
+    anchors render as a numbered FACT list so the agent (and the
+    planner's RECONCILE prompt) can refer to each unambiguously. The
+    blocks are always emitted first; subsequent in-perturbation answers
+    stack on top as additional hops."""
     blocks: list[str] = []
-    if starting_context is not None:
+    if len(starting_contexts) == 1:
+        sc = starting_contexts[0]
         blocks.append(
-            f"### Known fact (from prior research; goal: {starting_context.goal})\n"
-            f"Answer: {starting_context.value}"
+            f"### Known fact (from prior research; goal: {sc.goal})\n"
+            f"Answer: {sc.value}"
         )
+    elif len(starting_contexts) > 1:
+        lines = ["### Known facts (from prior research)"]
+        for i, sc in enumerate(starting_contexts, start=1):
+            lines.append(f"FACT {i} (goal: {sc.goal}):")
+            lines.append(f"  Answer: {sc.value}")
+        blocks.append("\n".join(lines))
     for r in completed:
         if r.status != "ok" or r.trace is None:
             continue
@@ -188,15 +197,17 @@ def _run_job(
 def _build_upstream_hops(
     completed: list[JobResult],
     *,
-    starting_context: StartingContext | None = None,
+    starting_contexts: tuple[StartingContext, ...] = (),
 ) -> list[UpstreamHopRef]:
     """Same chain `_format_upstream` renders, but as structured tuples
     so the proposer can seed its evidence pool with synthetic-URL
-    entries (one per upstream hop's committed answer)."""
+    entries (one per upstream hop's committed answer). Every anchor in
+    ``starting_contexts`` becomes its own seed entry, so the downstream
+    agent can quote any of them verbatim."""
     out: list[UpstreamHopRef] = []
-    if starting_context is not None:
-        pid, order = starting_context.member_key
-        out.append((pid, order, starting_context.goal, starting_context.value))
+    for sc in starting_contexts:
+        pid, order = sc.member_key
+        out.append((pid, order, sc.goal, sc.value))
     for r in completed:
         if r.status != "ok" or r.trace is None:
             continue
@@ -226,14 +237,12 @@ def _run_perturbation(
     # Group hops by order. Stable order within a level (preserves the
     # planner's emission order, which is convenient for logs).
     #
-    # For re-rooted plans, only the order==0 hop carries the anchor's
-    # member key — the reconciler reads it to wire the new sub-chain's
-    # parent edge to the anchor's super-node via member-key lookup.
-    # Subsequent hops keep the linear within-perturbation parent rule.
-    starting_member_key = (
-        plan.starting_context.member_key
-        if plan.starting_context is not None
-        else None
+    # For re-rooted plans, only the order==0 hop carries the anchor
+    # member keys — the reconciler reads them to wire one parent edge
+    # per anchor super-node via member-key lookup. Subsequent hops keep
+    # the linear within-perturbation parent rule.
+    starting_keys: tuple = tuple(
+        c.member_key for c in plan.starting_contexts
     )
     levels: dict[int, list[Job]] = {}
     for hop in plan.hops:
@@ -242,17 +251,17 @@ def _run_perturbation(
             order=hop.order,
             goal=hop.goal,
             hint=plan.hint,
-            starting_member_key=starting_member_key if hop.order == 0 else None,
+            starting_member_keys=starting_keys if hop.order == 0 else (),
         )
         levels.setdefault(hop.order, []).append(job)
 
     completed: list[JobResult] = []
     for level in sorted(levels):
         upstream = _format_upstream(
-            completed, starting_context=plan.starting_context
+            completed, starting_contexts=plan.starting_contexts
         )
         upstream_hops = _build_upstream_hops(
-            completed, starting_context=plan.starting_context
+            completed, starting_contexts=plan.starting_contexts
         )
         jobs_at_level = levels[level]
         if len(jobs_at_level) == 1:

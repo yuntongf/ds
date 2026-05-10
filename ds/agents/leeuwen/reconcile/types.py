@@ -65,13 +65,14 @@ class HopMember:
     goal: str
     committed_value: Any
     evidence: tuple[tuple[str, str], ...] = ()
-    # Member-key anchor for re-rooted plans. When the judge picked a
-    # frontier and the planner extended from it, this is the
-    # (perturbation_id, order) of the EXACT member the new sub-chain
-    # built on — which the reconciler translates through the current
-    # ``member_to_node`` map at parent-wiring time. None for plans
-    # rooted at the original question. Only set on order==0 hops.
-    starting_member_key: "MemberKey | None" = None
+    # Member-key anchors for re-rooted plans. Length-1 = single-anchor
+    # extension; length-N = fan-in over N anchors. Each entry is the
+    # (perturbation_id, order) of an anchor the new sub-chain built on;
+    # the reconciler translates them through the current
+    # ``member_to_node`` map at parent-wiring time, producing one parent
+    # edge per anchor. Empty tuple for plans rooted at the original
+    # question. Only populated on order==0 hops.
+    starting_member_keys: tuple["MemberKey", ...] = ()
 
     @property
     def key(self) -> MemberKey:

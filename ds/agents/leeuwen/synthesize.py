@@ -48,6 +48,12 @@ Each hop node lists:
 - parent_ids: which prior hops fed into this one
 - is_leaf: True when no downstream hop consumes this one
 
+After the DAG, a `LEAF SOURCES` block lists, for each leaf, a
+deduped flat list of REAL source URLs cited (transitively) across all
+members of that leaf. Use it as a quick provenance scan: a leaf with
+many independent real-URL sources is generally stronger than a leaf
+with few or repeated sources.
+
 DECISION RULES:
 1. Your answer's VALUE must be present as some leaf hop's
    committed_value. You cannot invent a value the DAG didn't surface.
@@ -133,6 +139,83 @@ def _resolve_synthetic_evidence(
     return deduped
 
 
+def _build_leaf_sources(
+    dag: HopDAG,
+    resolved_evidence: dict[MemberKey, tuple[tuple[str, str], ...]],
+) -> list[dict]:
+    """Per-leaf structured view of cited REAL source URLs.
+
+    Returns a list of ``{id, members, sources}`` dicts — one per leaf —
+    where ``members`` is a list of ``{id, committed}`` previews and
+    ``sources`` is a deduped list of real URLs across the leaf's
+    members. Synthetic ``prior-hop-...`` URLs are filtered out (they
+    were already flattened upstream by the resolution pass).
+
+    This is the structured payload both the synth LLM block (rendered
+    via :func:`_render_leaf_sources_block`) and the ``synthesis.leaf_sources``
+    log event share, so the operator's terminal output and the model's
+    prompt see the same per-leaf provenance."""
+    out: list[dict] = []
+    for leaf in dag.leaves():
+        seen: set[str] = set()
+        urls: list[str] = []
+        for m in leaf.members:
+            pairs = resolved_evidence.get(m.key) or m.evidence
+            for url, _ex in pairs:
+                if not url or is_synthetic_hop_url(url):
+                    continue
+                if url in seen:
+                    continue
+                seen.add(url)
+                urls.append(url)
+        members: list[dict] = []
+        for m in leaf.members:
+            cv = m.committed_value
+            if not isinstance(cv, str):
+                try:
+                    cv = json.dumps(cv, default=str)
+                except Exception:  # noqa: BLE001
+                    cv = str(cv)
+            members.append(
+                {
+                    "id": f"p{m.perturbation_id}.h{m.order}",
+                    "committed": cv[:80],
+                }
+            )
+        out.append({"id": leaf.id, "members": members, "sources": urls})
+    return out
+
+
+def _render_leaf_sources_block(leaves: list[dict]) -> str:
+    """Render the structured leaf-sources view as the LLM-facing block."""
+    if not leaves:
+        return ""
+    lines: list[str] = ["LEAF SOURCES (real URLs cited transitively per leaf):"]
+    for leaf in leaves:
+        members_preview = ", ".join(
+            f"{m['id']}={m['committed']!r}" for m in leaf["members"]
+        )
+        lines.append(f"  [{leaf['id'][:12]}] members: {members_preview}")
+        urls = leaf["sources"]
+        if urls:
+            for u in urls:
+                lines.append(f"    - {u}")
+        else:
+            lines.append("    - (no real-URL sources cited)")
+    return "\n".join(lines)
+
+
+def _format_leaf_sources(
+    dag: HopDAG,
+    resolved_evidence: dict[MemberKey, tuple[tuple[str, str], ...]],
+) -> str:
+    """Render the per-leaf real-URL sources block for the synth user
+    prompt. Compatibility wrapper around the structured builder."""
+    return _render_leaf_sources_block(
+        _build_leaf_sources(dag, resolved_evidence)
+    )
+
+
 def _build_resolved_evidence_map(
     dag: HopDAG,
     registry: dict[str, list[tuple[str, str]]],
@@ -204,7 +287,18 @@ def synthesize(
         },
     )
 
-    user = format_dag(question, dag, resolved_evidence=resolved_evidence)
+    dag_block = format_dag(question, dag, resolved_evidence=resolved_evidence)
+    leaf_sources = _build_leaf_sources(dag, resolved_evidence)
+    leaf_sources_block = _render_leaf_sources_block(leaf_sources)
+    # Mirror the LLM-visible per-leaf provenance into the structured
+    # log so the operator's terminal output shows what the synth saw.
+    if leaf_sources:
+        log.log("synthesis.leaf_sources", {"leaves": leaf_sources})
+    user = (
+        dag_block + "\n\n" + leaf_sources_block
+        if leaf_sources_block
+        else dag_block
+    )
     resp = llm.chat(
         [
             {"role": "system", "content": SYNTHESIS_SYSTEM},

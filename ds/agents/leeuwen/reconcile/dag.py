@@ -42,11 +42,11 @@ def extract_hop_members(
     one ``HopMember``. Jobs that failed, were cancelled, or never
     committed contribute nothing.
 
-    When the originating plan was re-rooted at a DAG node (the judge
-    picked a frontier), the job carries ``starting_member_key`` and
-    ``order == 0`` for the new sub-chain's first hop; that key is
-    stamped on the emitted member so the reconciler can wire the right
-    parent edge via ``member_to_node`` lookup."""
+    When the originating plan was re-rooted at one or more DAG members
+    (the judge picked a frontier), the job carries ``starting_member_keys``
+    and ``order == 0`` for the new sub-chain's first hop; those keys are
+    stamped on the emitted member so the reconciler can wire one parent
+    edge per anchor via ``member_to_node`` lookup."""
     members: list[HopMember] = []
     for r in job_results:
         if r.status != "ok" or r.trace is None:
@@ -56,7 +56,9 @@ def extract_hop_members(
             pid=r.job.perturbation_id,
             order=r.job.order,
             goal=r.job.goal,
-            starting_member_key=getattr(r.job, "starting_member_key", None),
+            starting_member_keys=getattr(
+                r.job, "starting_member_keys", ()
+            ),
         )
         if member is not None:
             members.append(member)
@@ -69,7 +71,7 @@ def _member_from_trace(
     pid: int,
     order: int,
     goal: str,
-    starting_member_key: MemberKey | None = None,
+    starting_member_keys: tuple[MemberKey, ...] = (),
 ) -> HopMember | None:
     """Build one :class:`HopMember` from a trace, or ``None`` when the
     trace doesn't contain a successful commit."""
@@ -84,7 +86,7 @@ def _member_from_trace(
         goal=goal,
         committed_value=committed,
         evidence=evidence,
-        starting_member_key=starting_member_key,
+        starting_member_keys=tuple(starting_member_keys),
     )
 
 
@@ -210,9 +212,9 @@ def _compute_member_ancestors(
 ) -> dict[MemberKey, set[MemberKey]]:
     """Per-member ancestor closure for the merge-time ancestry guard.
 
-    A member's ancestors are the keys of every member in its lineage
-    chain — its in-perturbation predecessors plus, transitively, the
-    chain reachable through any ``starting_member_key`` anchors. We
+    A member's ancestors are the keys of every member transitively
+    reachable through (a) its in-perturbation predecessors and (b) the
+    fan-in / single-anchor chain through ``starting_member_keys``. We
     only walk through ``by_key`` (members that committed); a missing
     member breaks the walk, which is fine in practice because the
     cascade prevents committed-without-committed-predecessor patterns.
@@ -224,21 +226,24 @@ def _compute_member_ancestors(
     def ancestors_of(key: MemberKey) -> set[MemberKey]:
         if key in cache:
             return cache[key]
+        # Pre-seed to break cycles — a fan-in member that transitively
+        # reaches itself shouldn't recurse forever.
+        cache[key] = set()
         m = by_key.get(key)
         if m is None:
-            cache[key] = set()
             return cache[key]
+        parent_keys: list[MemberKey] = []
         if m.order > 0:
-            parent_key: MemberKey | None = (m.perturbation_id, m.order - 1)
-        elif m.starting_member_key is not None:
-            parent_key = m.starting_member_key
+            parent_keys.append((m.perturbation_id, m.order - 1))
         else:
-            parent_key = None
-        if parent_key is None:
-            cache[key] = set()
-        else:
-            cache[key] = ancestors_of(parent_key) | {parent_key}
-        return cache[key]
+            # order == 0: parents are ALL fan-in / single-anchor keys.
+            parent_keys.extend(m.starting_member_keys)
+        ancestors: set[MemberKey] = set()
+        for pk in parent_keys:
+            ancestors.add(pk)
+            ancestors.update(ancestors_of(pk))
+        cache[key] = ancestors
+        return ancestors
 
     return {k: ancestors_of(k) for k in by_key}
 
@@ -386,16 +391,17 @@ def build_hop_dag(
         parent_ids: set[str] = set()
         for m in group:
             if m.order == 0:
-                # Re-rooted plans anchor their first hop to the frontier
-                # MEMBER the judge picked — translated through the current
-                # super-node membership map. Plain root-mode plans
-                # (starting_member_key is None) have no parent at order==0.
-                # The ancestry guard in merge_by_goal already prevents
-                # the anchor from co-clustering into this same super-node,
-                # so the lookup will land in a different cluster (or miss,
-                # if the anchor wasn't a member of the input pool).
-                if m.starting_member_key is not None:
-                    parent_sn = member_to_node.get(m.starting_member_key)
+                # Re-rooted plans anchor their first hop to one or more
+                # frontier MEMBERS the judge picked — single-anchor
+                # extension uses one key, fan-in uses multiple. Each
+                # anchor key resolves through the current super-node
+                # membership map and contributes one parent edge. Root-
+                # mode plans (empty starting_member_keys) have no parent
+                # at order==0. The ancestry guard in merge_by_goal
+                # prevents anchors from co-clustering into this same
+                # super-node.
+                for anchor_key in m.starting_member_keys:
+                    parent_sn = member_to_node.get(anchor_key)
                     if parent_sn is not None and parent_sn != sn_id:
                         parent_ids.add(parent_sn)
                 continue

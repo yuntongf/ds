@@ -49,8 +49,8 @@ Your job is one of two outcomes:
 
 CASE A — CONFIDENT
 If a leaf member's committed value confidently answers the original \
-QUESTION (correct entity / attribute / format; corroborated by lineage \
-or member agreement; no critical sub-step missing), return:
+QUESTION (correct entity / attribute / format; corroborated by member \
+agreement; no critical sub-step missing), return:
   {"confident": true, "answer": "<verbatim leaf committed_value>", \
 "reasoning": "<one short sentence>", "frontiers": []}
 
@@ -60,65 +60,70 @@ invent values.
 
 CASE B — NOT CONFIDENT
 If no leaf gives a usable final answer, OR a critical reasoning step \
-is missing, OR the lineage is too thin to trust, pick up to N_FRONTIERS \
-MEMBERS from the DAG (any depth — root, middle, leaf) that are MOST \
-WORTH EXTENDING in the next iteration. For each pick, name a SPECIFIC \
-member id (e.g. ``p2.h1``) and author a HINT that BUILDS ON that \
-member's resolved value (treats it as a known fact and pushes toward \
-the original QUESTION) — do NOT author a hint that replaces, \
-contradicts, or re-derives the picked member's value. Return:
+is missing, OR the evidence is too thin to trust, pick up to \
+N_FRONTIERS frontier-picks. Each pick names ONE OR MORE member ids \
+that the next iteration will start from, plus a HINT for that pick. \
+Return:
   {"confident": false, "answer": null, "reasoning": "<one short \
-sentence>", "frontiers": [{"member_id": "p<pid>.h<order>", "hint": \
-"<imperative, ≤30 words, builds on this member>", "reason": "<one \
-short sentence>"}, ...]}
+sentence>", "frontiers": [{"member_ids": ["p<pid>.h<order>", ...], \
+"hint": "<imperative, ≤30 words>", "reason": "<one short sentence>"}, \
+...]}
+
+EACH FRONTIER PICK CAN BE ONE OF TWO MODES:
+
+1. **SINGLE-ANCHOR EXTENSION** — `member_ids` has length 1.
+   The next plan extends from that one member's resolved value as a \
+KNOWN FACT. Use this when one member's value is solid and you want \
+to push the chain forward (different angle, follow-up sub-question, \
+or re-decomposition from a deeper anchor).
+
+2. **FAN-IN** — `member_ids` has length ≥ 2.
+   The next plan starts with all named members' values as KNOWN \
+FACTS in one prompt. Use this for two cases:
+   - **Reconcile competing answers**: members of the same super-node \
+disagree on the same sub-question. Author a hint like \
+``"reconcile these competing values for <sub-question>; verify which \
+is canonical, then proceed"``. The next plan should emit a RECONCILE \
+hop first, then chain on the reconciled value.
+   - **Compose**: two or more members from different sub-questions \
+both need to feed the next step (e.g. one member resolved the band, \
+another resolved the year — combine them).
 
 FRONTIER PICKING GUIDANCE:
 - Pick by MEMBER, not by node. Even when a node has multiple agreeing \
-members, name the single best one (strongest lineage, most on-topic \
-fetches). The hint will anchor on THAT member's committed_value \
-verbatim.
-- Prefer members where extending one more step would close the gap to \
-the original QUESTION.
-- Prefer members whose committed value is solid (multi-member \
-agreement at the same node, or strong lineage on this member alone) \
-but whose downstream chain is missing or weak.
+members, name the single best one for single-anchor mode.
+- Use FAN-IN sparingly. Cap K (length of `member_ids`) at 3 per pick. \
+Cheap models lose track of many facts at once.
 - A leaf member can be a frontier when it answers a sub-question but \
 not the full question — extending it means follow-up hops.
-- A middle-depth member can be a frontier when its downstream chain \
-went off-topic — extending it with a different angle re-explores from \
-there.
-- A root member can be a frontier when re-decomposing from scratch \
-with a different lens still seems most useful — but prefer extending \
-from deeper members when partial work has already been done.
-- Allocate frontier slots like a budget. You have N_FRONTIERS slots; \
-each slot becomes one parallel perturbation in the next iteration. \
-You CAN spend multiple slots on the same member when that member is \
-much more promising than the alternatives — but each slot on the same \
-member MUST carry a substantively different hint (a different angle, \
-source family, or sub-question; not a paraphrase). When several \
-members look equally promising, prefer spreading slots across them. \
-Do NOT spend two slots on the same member with near-duplicate hints.
+- A middle-depth or root member can be a frontier when its downstream \
+chain went off-topic — extending re-explores from that depth.
+- Allocate frontier-pick slots like a budget. You have N_FRONTIERS \
+slots; each slot becomes one parallel perturbation in the next \
+iteration. Spread slots across members when several look promising; \
+spend multiple slots on the same anchor only with substantively \
+different hints.
 
 OUTPUT (strict JSON, no prose, no fences):
 {"confident": <bool>, "answer": <string|null>, "reasoning": "<short>", \
-"frontiers": [{"member_id": "p<pid>.h<order>", "hint": "<short>", \
-"reason": "<short>"}]}
+"frontiers": [{"member_ids": ["p<pid>.h<order>", ...], "hint": \
+"<short>", "reason": "<short>"}]}
 """
 
 
 @dataclass(frozen=True)
 class Frontier:
-    """One member the judge picked for next-iteration extension.
+    """One frontier-pick the judge emitted for next-iteration extension.
 
-    ``member_key`` is the ``(perturbation_id, order)`` of the EXACT
-    member whose committed value the next iteration's plan will build
-    on. The agent looks the member up in the DAG to populate the
-    plan's :class:`StartingContext`. ``hint`` is the per-frontier
-    framing for the planner — written by the judge with full DAG
-    context so it can name "what to look for next, given this resolved
-    value." ``reason`` is for logs and debugging."""
+    ``member_keys`` is the tuple of ``(perturbation_id, order)`` keys
+    the next plan will anchor on. Length 1 = single-anchor extension;
+    length ≥ 2 = fan-in (the new plan combines / reconciles multiple
+    anchors in one chain). The agent looks each key up in the DAG to
+    populate the plan's tuple of :class:`StartingContext`s. ``hint``
+    is the per-frontier framing for the planner. ``reason`` is for
+    logs and debugging."""
 
-    member_key: MemberKey
+    member_keys: tuple[MemberKey, ...]
     hint: str
     reason: str
 
@@ -212,12 +217,16 @@ def judge(
             frontiers=(),
         )
 
-    # Drop frontiers whose member_key isn't in the DAG (hallucinations);
+    # Drop frontiers whose anchors aren't in the DAG (hallucinations);
     # the agent's empty-frontiers fallback handles the case where every
-    # pick gets dropped.
+    # pick gets dropped. For fan-in picks (≥2 keys), drop the pick
+    # entirely if ANY anchor is missing — partial fan-in changes the
+    # semantic of what the planner is asked to combine.
     valid_keys = _member_keys_in_dag(dag)
     valid_frontiers = tuple(
-        f for f in parsed.frontiers if f.member_key in valid_keys
+        f
+        for f in parsed.frontiers
+        if f.member_keys and all(k in valid_keys for k in f.member_keys)
     )
     judgment = Judgment(
         confident=parsed.confident,
@@ -235,7 +244,7 @@ def judge(
             "n_dropped": len(parsed.frontiers) - len(valid_frontiers),
             "frontiers": [
                 {
-                    "member_id": format_member_id(*f.member_key),
+                    "member_ids": [format_member_id(*k) for k in f.member_keys],
                     "hint": f.hint,
                     "reason": f.reason,
                 }
@@ -281,11 +290,25 @@ def _parse_judge_response(raw: str, *, n_frontiers: int) -> Judgment:
     for entry in raw_frontiers:
         if not isinstance(entry, dict):
             continue
-        member_id = entry.get("member_id")
-        if not isinstance(member_id, str) or not member_id.strip():
+        # Accept the new `member_ids` (list) or the legacy single
+        # `member_id` (string) so older judge outputs / test fixtures
+        # parse without a forced rename.
+        raw_ids = entry.get("member_ids")
+        if raw_ids is None and "member_id" in entry:
+            single = entry.get("member_id")
+            raw_ids = [single] if isinstance(single, str) else []
+        if not isinstance(raw_ids, list) or not raw_ids:
             continue
-        member_key = parse_member_id(member_id)
-        if member_key is None:
+        member_keys: list[MemberKey] = []
+        for raw_id in raw_ids:
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                continue
+            k = parse_member_id(raw_id)
+            if k is None:
+                continue
+            if k not in member_keys:  # dedupe within one pick
+                member_keys.append(k)
+        if not member_keys:
             continue
         hint = entry.get("hint")
         if not isinstance(hint, str):
@@ -295,7 +318,7 @@ def _parse_judge_response(raw: str, *, n_frontiers: int) -> Judgment:
             reason = ""
         frontiers.append(
             Frontier(
-                member_key=member_key,
+                member_keys=tuple(member_keys),
                 hint=hint.strip(),
                 reason=reason.strip(),
             )

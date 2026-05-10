@@ -324,6 +324,44 @@ def _format_evidence_step(step: dict, *, indent: str, color: bool) -> str:
     )
 
 
+def _format_leaf_sources_event(data: dict, color: bool) -> str:
+    """Render the per-leaf real-URL provenance the synth LLM also sees.
+
+    Mirrors :func:`synthesize._render_leaf_sources_block` but with ANSI
+    colors for terminal readability. One header line + one
+    indented-tree block per leaf, each leaf showing its members + its
+    deduped real-URL list."""
+    leaves = data.get("leaves") or []
+    tag = _paint("[synth-sources]", BOLD + MAGENTA, color)
+    if not leaves:
+        return f"{tag} (no leaves)"
+    lines: list[str] = [
+        f"{tag} {len(leaves)} leaf{'s' if len(leaves) != 1 else ''}"
+    ]
+    for leaf in leaves:
+        leaf_id = _short_id(leaf.get("id", ""), 10)
+        members = leaf.get("members") or []
+        members_preview = ", ".join(
+            f"{m.get('id', '?')}={(m.get('committed') or '')!r}"
+            for m in members
+        )
+        lines.append(
+            "    "
+            + _paint(f"[{leaf_id}]", BOLD + CYAN, color)
+            + " "
+            + _paint(f"members: {members_preview}", DIM, color)
+        )
+        urls = leaf.get("sources") or []
+        if not urls:
+            lines.append(
+                "      "
+                + _paint("(no real-URL sources cited)", DIM + YELLOW, color)
+            )
+        for u in urls:
+            lines.append("      " + _paint(f"→ {u}", DIM, color))
+    return "\n".join(lines)
+
+
 # Per-perturbation color rotation. Same ANSI palette dsql uses elsewhere
 # so the agent's terminal output matches the rest of the project. We
 # colorize by perturbation_id when present (the executor-driven flow);
@@ -585,6 +623,9 @@ def format_event(event: LogEvent, *, color: bool = False) -> str:
         n_leaves = int(data.get("n_leaves", 0))
         tier = data.get("tier", "expensive")
         return f"{tag} nodes={n_nodes} leaves={n_leaves} tier={tier}"
+
+    if kind == "synthesis.leaf_sources":
+        return _format_leaf_sources_event(data, color)
 
     if kind == "synthesis.end":
         tag = _paint("[synth-done]", BOLD + MAGENTA, color)
