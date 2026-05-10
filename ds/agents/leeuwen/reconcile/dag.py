@@ -80,6 +80,7 @@ def _member_from_trace(
         return None
     committed = _committed_value(commit)
     lineage, is_surrogate = compute_hop_lineage(trace, commit)
+    evidence = _commit_evidence(commit)
     return HopMember(
         perturbation_id=pid,
         order=order,
@@ -87,8 +88,29 @@ def _member_from_trace(
         committed_value=committed,
         lineage=lineage,
         is_surrogate=is_surrogate,
+        evidence=evidence,
         starting_member_key=starting_member_key,
     )
+
+
+def _commit_evidence(commit: Call) -> tuple[tuple[str, str], ...]:
+    """Pull the matched (url, excerpt) pairs the dispatcher stamped onto
+    the supported commit's ``Call.extra``. Empty tuple when missing
+    (e.g. test fixtures that script commits without the evidence
+    contract, or older traces that pre-date the field)."""
+    raw = commit.extra.get("evidence") if hasattr(commit, "extra") else None
+    if not raw:
+        return ()
+    out: list[tuple[str, str]] = []
+    for item in raw:
+        if (
+            isinstance(item, (list, tuple))
+            and len(item) == 2
+            and isinstance(item[0], str)
+            and isinstance(item[1], str)
+        ):
+            out.append((item[0], item[1]))
+    return tuple(out)
 
 
 def _find_supported_commit(trace: Trace) -> Call | None:
@@ -128,12 +150,12 @@ def _committed_value(commit: Call) -> Any:
 
 
 def _is_useless_extract(c: Call) -> bool:
-    """An extract call is useless when its result is the ``UNKNOWN``
-    sentinel — the LLM tried, the source didn't have the answer, and
-    the call contributes nothing to the eventual committed value.
-    These calls pollute lineage if kept; the operator wants to see
-    only the extracts that actually produced facts."""
-    return c.fn == "extract" and c.result is UNKNOWN
+    """An extract / fetch_extract call is useless when its result is
+    the ``UNKNOWN`` sentinel — the LLM tried, the source didn't have
+    the answer, and the call contributes nothing to the eventual
+    committed value. These calls pollute lineage if kept; the operator
+    wants to see only the extracts that actually produced facts."""
+    return c.fn in ("extract", "fetch_extract") and c.result is UNKNOWN
 
 
 def compute_hop_lineage(trace: Trace, commit: Call) -> tuple[tuple[Call, ...], bool]:
@@ -161,11 +183,11 @@ def compute_hop_lineage(trace: Trace, commit: Call) -> tuple[tuple[Call, ...], b
         c
         for c in trace.calls
         if c.id in primary_ids
-        and c.fn in ("search", "fetch", "extract")
+        and c.fn in ("search", "fetch", "extract", "fetch_extract")
         and not c.error
         and not _is_useless_extract(c)
     ]
-    if any(c.fn == "extract" for c in primary):
+    if any(c.fn in ("extract", "fetch_extract") for c in primary):
         return tuple(primary), False
 
     # Surrogate fallback — find the last failed-or-UNKNOWN extract,
@@ -177,13 +199,13 @@ def compute_hop_lineage(trace: Trace, commit: Call) -> tuple[tuple[Call, ...], b
     last_dead_end_idx = -1
     for i in range(commit_idx - 1, -1, -1):
         c = trace.calls[i]
-        if c.fn == "extract" and (c.error or _is_useless_extract(c)):
+        if c.fn in ("extract", "fetch_extract") and (c.error or _is_useless_extract(c)):
             last_dead_end_idx = i
             break
     surrogate = [
         c
         for c in trace.calls[last_dead_end_idx + 1 : commit_idx]
-        if c.fn in ("search", "fetch", "extract")
+        if c.fn in ("search", "fetch", "extract", "fetch_extract")
         and not c.error
         and not _is_useless_extract(c)
     ]

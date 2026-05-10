@@ -52,18 +52,18 @@ class HopMember:
 
     Carries the per-hop metadata the executor stamped on the job
     (``perturbation_id``, ``order``, ``goal``), the value that was
-    successfully committed, and the *filtered* lineage of primitive
-    calls that produced that value.
+    successfully committed, and the verbatim ``evidence`` (URL +
+    excerpt pairs) the agent cited at commit time.
 
-    The lineage is the search → fetch → extract chain reachable from
-    the commit's ``derived_from``. When the LLM dispatched commit with
-    a literal answer string (no ``_origin`` to chain through), the
-    lineage falls back to a SURROGATE: every successful search/fetch/
-    extract call between the commit and the most recent failed extract
-    in the same hop. Failed extracts mark dead-end exploration; calls
-    after them led to the eventual successful commit. The
-    ``is_surrogate`` flag tells the synth (and the operator reading
-    logs) that the lineage was inferred rather than derivation-proven."""
+    ``evidence`` is the operative provenance for the synth: it's what
+    the agent said justified the answer, sourced from search snippets
+    the verbatim check already validated. Empty tuple when the
+    proposer didn't pass ``evidence_excerpt`` (legacy / test fixtures).
+
+    ``lineage`` and ``is_surrogate`` remain for now as a low-signal
+    structural breadcrumb (which search calls were on the derivation
+    chain) but are NOT shown to the synth — the cited excerpts are
+    the source of truth."""
 
     perturbation_id: int
     order: int
@@ -71,6 +71,7 @@ class HopMember:
     committed_value: Any
     lineage: tuple[Call, ...]
     is_surrogate: bool
+    evidence: tuple[tuple[str, str], ...] = ()
     # Member-key anchor for re-rooted plans. When the judge picked a
     # frontier and the planner extended from it, this is the
     # (perturbation_id, order) of the EXACT member the new sub-chain

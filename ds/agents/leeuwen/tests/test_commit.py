@@ -278,6 +278,117 @@ def test_free_text_without_commit_is_pushed_back_not_accepted():
     assert "commit" in pushback["content"].lower()
 
 
+def test_build_evidence_pool_seeds_upstream_hop_synthetic_urls():
+    """A downstream hop must be able to quote an upstream hop's
+    committed answer verbatim. The pool builder seeds one entry per
+    upstream hop under a synthetic ``prior-hop-pX.hY:goal`` URL, with
+    the answer string as the only excerpt."""
+    from ds.agents.leeuwen.primitives import synthetic_hop_url
+    from ds.agents.leeuwen.proposer import _build_evidence_pool
+    from ds.agents.leeuwen.trace import Trace
+
+    pool = _build_evidence_pool(
+        Trace(),
+        upstream_hops=[
+            (0, 0, "identify the band that won X", "The Beaches"),
+            (0, 1, "find the band's drummer", "Eliza Enman-McDaniel"),
+        ],
+    )
+    band_url = synthetic_hop_url(0, 0, "identify the band that won X")
+    drummer_url = synthetic_hop_url(0, 1, "find the band's drummer")
+    assert pool[band_url] == ["The Beaches"]
+    assert pool[drummer_url] == ["Eliza Enman-McDaniel"]
+
+
+def test_resolve_synthetic_evidence_flattens_chain_to_real_sources():
+    """When a leaf member cites an upstream hop's synthetic URL, the
+    synth's resolution pass walks the registry and produces a flat
+    list of real (url, excerpt) pairs — recursively, so a chain of
+    upstream hops collapses to one provenance list."""
+    from ds.agents.leeuwen.primitives import synthetic_hop_url
+    from ds.agents.leeuwen.synthesize import _resolve_synthetic_evidence
+
+    h0 = synthetic_hop_url(0, 0, "identify band")
+    h1 = synthetic_hop_url(0, 1, "find drummer")
+    registry = {
+        h0: [("https://wiki/band", "The Beaches won X")],
+        h1: [
+            ("https://wiki/drummer", "Eliza Enman-McDaniel is the drummer"),
+            (h0, "The Beaches"),  # h1 transitively cites h0
+        ],
+    }
+    # Leaf hop's evidence: cites h1 only.
+    leaf_evidence = ((h1, "Eliza Enman-McDaniel"),)
+    resolved = _resolve_synthetic_evidence(leaf_evidence, registry)
+    # Should flatten to BOTH the drummer URL and the band URL — h1's
+    # transitive citation of h0 expands too.
+    urls = [u for u, _ in resolved]
+    assert "https://wiki/drummer" in urls
+    assert "https://wiki/band" in urls
+    # No synthetic URLs leak through.
+    assert all(not u.startswith("prior-hop-") for u in urls)
+
+
+def test_resolve_synthetic_evidence_handles_cycles():
+    """A pathological registry where two synthetic URLs cite each other
+    must not stack-overflow. The resolver drops cycle hits with an
+    explicit placeholder."""
+    from ds.agents.leeuwen.synthesize import _resolve_synthetic_evidence
+
+    a = "prior-hop-p0.h0:a"
+    b = "prior-hop-p0.h1:b"
+    registry = {a: [(b, "from b")], b: [(a, "from a")]}
+    resolved = _resolve_synthetic_evidence(((a, "start"),), registry)
+    # We get something back without crashing; the cycle is flagged.
+    assert resolved
+    assert any("cycle" in ex for _, ex in resolved)
+
+
+def test_resolve_synthetic_evidence_passes_real_urls_through():
+    """Real URLs in evidence are preserved verbatim — the resolver only
+    rewrites synthetic IDs."""
+    from ds.agents.leeuwen.synthesize import _resolve_synthetic_evidence
+
+    real_pair = ("https://wiki/x", "real excerpt")
+    resolved = _resolve_synthetic_evidence((real_pair,), {})
+    assert resolved == [real_pair]
+
+
+def test_build_evidence_pool_collects_search_snippets_and_extract_excerpts():
+    """The evidence pool the return-judge verbatim-checks against is
+    derived directly from the trace: search results contribute their
+    `snippet`, and extract calls contribute the verbatim excerpt
+    stamped onto `Call.extra` by the dispatcher. Both are keyed by URL."""
+    from ds.agents.leeuwen.proposer import _build_evidence_pool
+    from ds.agents.leeuwen.trace import trace, traced
+
+    @traced
+    def search(query):
+        return [
+            {"url": "https://a", "snippet": "snippet about A"},
+            {"url": "https://b", "snippet": "snippet about B"},
+        ]
+
+    @traced
+    def extract(prompt):
+        return "answer"
+
+    with trace() as tr:
+        search("q")
+        extract("question")
+        # Simulate what the dispatcher does post-call: stamp the
+        # verbatim excerpt + matched URL onto the just-recorded
+        # extract Call.
+        tr.calls[-1].extra["excerpt"] = "verbatim quote from B"
+        tr.calls[-1].extra["excerpt_source"] = "https://b"
+
+    pool = _build_evidence_pool(tr)
+    assert pool["https://a"] == ["snippet about A"]
+    # B picks up both the search snippet AND the extract excerpt.
+    assert "snippet about B" in pool["https://b"]
+    assert "verbatim quote from B" in pool["https://b"]
+
+
 def test_format_trace_evidence_groups_by_leaf_subgraph():
     """The commit return-judge's evidence block should group calls per
     leaf-extract pipeline (search → fetch → extract → answer) rather

@@ -129,7 +129,7 @@ class LeeuwenAgent(Agent):
     # the merged-DAG analyzer consolidates by URL identity (fetches),
     # query similarity (searches), and shared inputs + prompt
     # similarity (extracts). Bump to 6-8 for accuracy-critical runs.
-    n_perturbations: int = 4
+    n_perturbations: int = 6
     # Cap on hops per perturbation. The decomposer is told this limit
     # explicitly; it retries on overrun. Three is a sensible default —
     # most multi-hop questions in deep-search benchmarks have 2-4 hops.
@@ -342,6 +342,13 @@ class LeeuwenAgent(Agent):
         prior_plans: list[Plan] = []
         accumulated_exec = {"n_jobs": 0, "n_ok": 0, "n_failed": 0, "n_cancelled": 0}
         embed_fn = self.llm.embed if self.use_embeddings_for_merging else None
+        # Per-run registry of synthetic-hop-source URLs to the (url,
+        # excerpt) pairs the corresponding hop cited at commit time.
+        # Populated by the proposer's commit dispatcher; consumed by
+        # the synth's pre-resolution pass to flatten synthetic IDs back
+        # to real source attribution. One dict per `answer()` call so
+        # concurrent runs don't share state.
+        evidence_registry: dict[str, list[tuple[str, str]]] = {}
 
         dag: HopDAG = HopDAG(nodes={})
         # Set when the judge ends the loop with a confident answer; the
@@ -386,6 +393,7 @@ class LeeuwenAgent(Agent):
                 budget_factory=self._budget_factory,
                 tier=self.proposer_tier,
                 logger=self.logger,
+                evidence_registry=evidence_registry,
             )
             accumulated_jobs.extend(exec_result.job_results)
             iter_summary = exec_result.summary()
@@ -500,6 +508,7 @@ class LeeuwenAgent(Agent):
                 llm=self.llm,
                 tier=self.synth_tier,
                 logger=self.logger,
+                evidence_registry=evidence_registry,
             )
             answer_text = synth.answer
             meta = to_metadata(dag, synth)

@@ -385,6 +385,106 @@ def test_extract_records_matched_source_url():
     assert bound.last_excerpt_source == "https://wiki/charon"
 
 
+# ── fetch_extract (combined primitive) ──
+
+
+def test_fetch_extract_fetches_then_extracts_in_one_call():
+    """fetch_extract pulls page bodies AND runs an extract — the agent
+    sees one call instead of fetch + extract."""
+    llm = ScriptedLLM(
+        replies=['{"answer": "dwarf planet", "excerpt": "Pluto is a dwarf planet."}']
+    )
+    fetcher = FakeFetcher(body="Pluto is a dwarf planet.")
+    p = PrimitiveSet(llm=llm, search_provider=FakeSearch(), fetcher=fetcher)
+    bound = p.bind(budget=Budget())
+    out = bound.fetch_extract(
+        ["https://wiki/pluto"], "What kind of planet is Pluto?"
+    )
+    assert out == "dwarf planet"
+    assert bound.last_excerpt == "Pluto is a dwarf planet."
+    assert bound.last_excerpt_source == "https://wiki/pluto"
+    assert fetcher.calls == ["https://wiki/pluto"]
+
+
+def test_fetch_extract_caches_per_url_across_calls():
+    """A second fetch_extract on the same URL — even with a different
+    prompt — should NOT re-hit the network. The cache is keyed by URL
+    string and lives on the bound primitive."""
+    llm = ScriptedLLM(
+        replies=[
+            '{"answer": "dwarf planet", "excerpt": "Pluto is a dwarf planet in the Kuiper belt."}',
+            '{"answer": "Kuiper belt", "excerpt": "Pluto is a dwarf planet in the Kuiper belt."}',
+        ]
+    )
+    fetcher = FakeFetcher(body="Pluto is a dwarf planet in the Kuiper belt.")
+    p = PrimitiveSet(llm=llm, search_provider=FakeSearch(), fetcher=fetcher)
+    bound = p.bind(budget=Budget())
+    a = bound.fetch_extract(["https://wiki/pluto"], "What kind of planet?")
+    b = bound.fetch_extract(["https://wiki/pluto"], "Where does it live?")
+    assert a == "dwarf planet"
+    assert b == "Kuiper belt"
+    # Network was hit exactly ONCE despite two fetch_extract calls.
+    assert fetcher.calls == ["https://wiki/pluto"]
+
+
+def test_fetch_extract_does_not_cache_failed_fetches():
+    """A network error must NOT poison the cache — a retry can succeed."""
+
+    class FlakeyFetcher:
+        def __init__(self):
+            self.calls = 0
+
+        def fetch(self, url, max_chars=20000):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("transient")
+            return "Pluto is a dwarf planet."
+
+    llm = ScriptedLLM(
+        replies=[
+            # First call: error-body source — extract still calls the
+            # LLM (the SOURCE header makes doc_text non-empty), the
+            # excerpt fails verbatim, returns UNKNOWN. Reply consumed
+            # but discarded.
+            '{"answer": "x", "excerpt": "fabricated"}',
+            # Second call: cache was NOT poisoned, so the fetcher is
+            # retried; the new body satisfies the verbatim check.
+            '{"answer": "dwarf planet", "excerpt": "Pluto is a dwarf planet."}',
+        ]
+    )
+    fetcher = FlakeyFetcher()
+    p = PrimitiveSet(llm=llm, search_provider=FakeSearch(), fetcher=fetcher)
+    bound = p.bind(budget=Budget())
+    first = bound.fetch_extract(["https://wiki/pluto"], "Q?")
+    assert first is UNKNOWN
+    second = bound.fetch_extract(["https://wiki/pluto"], "Q?")
+    assert second == "dwarf planet"
+    # Fetcher was hit twice — the failed fetch wasn't cached, so the
+    # retry actually went through to the network.
+    assert fetcher.calls == 2
+
+
+def test_fetch_extract_skips_unhashable_url_items():
+    """The LLM occasionally passes urls of the wrong shape (e.g. a list-
+    of-lists, or a None). Those entries must be skipped silently rather
+    than raising TypeError on the cache lookup — UNKNOWN is the right
+    "try something else" signal, never an unhandled exception."""
+    fetcher = FakeFetcher()
+    p = PrimitiveSet(
+        llm=ScriptedLLM(replies=[]), search_provider=FakeSearch(), fetcher=fetcher
+    )
+    bound = p.bind(budget=Budget())
+    # Pass a list containing items of unexpected shapes mixed with one
+    # malformed dict (no `url` key). Result: nothing is fetchable; the
+    # LLM is never invoked; we get UNKNOWN cleanly.
+    out = bound.fetch_extract(
+        [["nested-list-bad-shape"], None, {"no_url_field": "x"}],
+        "Q?",
+    )
+    assert out is UNKNOWN
+    assert fetcher.calls == []
+
+
 # ── commit (return_judge) primitive ──
 
 
@@ -432,12 +532,56 @@ def test_commit_handles_non_json_judge_reply():
     assert out["verdict"] == "not supported"
 
 
-def test_rerank_orders_by_query_overlap():
-    p = _bundle()
+def test_commit_hard_fails_when_evidence_excerpt_empty():
+    """An empty evidence_excerpt list rejects BEFORE the LLM call —
+    no scripted reply consumed because the judge never runs."""
+    llm = ScriptedLLM(replies=[])  # no replies needed; LLM must NOT be called
+    p = _bundle(llm=llm)
     bound = p.bind(budget=Budget())
-    rs = [
-        {"title": "Mars facts", "snippet": "Mars is red."},
-        {"title": "Pluto facts", "snippet": "Pluto is a dwarf planet."},
-    ]
-    top = bound.rerank(rs, "Pluto", k=1)
-    assert top[0]["title"] == "Pluto facts"
+    out = bound.commit(
+        question="Q?",
+        answer="A",
+        evidence="(some trace)",
+        evidence_excerpts=[],
+        evidence_pool={"https://x": ["some snippet text"]},
+    )
+    assert out["verdict"] == "not supported"
+    assert "evidence_excerpt is empty" in out["reason"]
+
+
+def test_commit_hard_fails_when_excerpt_not_in_pool():
+    """A non-verbatim excerpt rejects without invoking the LLM."""
+    llm = ScriptedLLM(replies=[])
+    p = _bundle(llm=llm)
+    bound = p.bind(budget=Budget())
+    out = bound.commit(
+        question="What is Pluto?",
+        answer="dwarf planet",
+        evidence="(trace)",
+        evidence_excerpts=["fabricated quote not in any source"],
+        evidence_pool={"https://wiki/pluto": ["Pluto is a dwarf planet"]},
+    )
+    assert out["verdict"] == "not supported"
+    assert "not verbatim" in out["reason"]
+
+
+def test_commit_passes_verbatim_check_and_invokes_judge():
+    """When every excerpt matches a pool entry, the LLM judge runs and
+    its verdict is what the caller sees."""
+    llm = ScriptedLLM(
+        replies=['{"verdict": "supported", "reason": "matches"}']
+    )
+    p = _bundle(llm=llm)
+    bound = p.bind(budget=Budget())
+    out = bound.commit(
+        question="What is Pluto?",
+        answer="dwarf planet",
+        evidence="(trace)",
+        evidence_excerpts=["Pluto is a dwarf planet"],
+        evidence_pool={
+            "https://wiki/pluto": ["Pluto is a dwarf planet in the Kuiper belt."]
+        },
+    )
+    assert out["verdict"] == "supported"
+
+

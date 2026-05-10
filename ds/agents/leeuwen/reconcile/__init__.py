@@ -46,7 +46,8 @@ def _dag_dump_payload(dag: HopDAG) -> dict:
 
     Each node payload carries: id, goal, parent_ids, and one entry
     per member with (perturbation_id, order, committed_value as
-    string, lineage as list of one-line summaries, is_surrogate)."""
+    string, evidence as a list of {url, excerpt} pairs the agent
+    cited at commit time)."""
     chains: list[list[dict]] = []
     visited: set[str] = set()
     for root in sorted(dag.roots(), key=lambda n: n.id):
@@ -104,42 +105,14 @@ def _member_payload(m: HopMember) -> dict:
         "order": m.order,
         "goal": m.goal,
         "committed_value": _stringify(m.committed_value),
-        "is_surrogate": m.is_surrogate,
         "starting_member_key": (
             f"p{smk[0]}.h{smk[1]}" if smk is not None else None
         ),
-        "lineage": [_call_summary(c) for c in m.lineage],
+        "evidence": [
+            {"url": url, "excerpt": excerpt}
+            for url, excerpt in m.evidence
+        ],
     }
-
-
-def _call_summary(c) -> dict:
-    """One-line summary of a Call in a member's lineage."""
-    if c.fn == "search":
-        q = str(c.kwargs.get("query") or (c.args[0] if c.args else ""))
-        n_urls = len(c.result) if isinstance(c.result, list) else 0
-        return {"fn": "search", "query": q, "n_urls": n_urls}
-    if c.fn == "fetch":
-        from ..primitives import Sources
-
-        urls: list[str] = []
-        if isinstance(c.result, Sources):
-            for item in c.result.items:
-                u = item.get("url", "")
-                if u:
-                    urls.append(u)
-        return {"fn": "fetch", "urls": urls}
-    if c.fn == "extract":
-        prompt = str(
-            c.kwargs.get("prompt")
-            or (c.args[1] if len(c.args) > 1 else (c.args[0] if c.args else ""))
-        )
-        value = c.result
-        return {
-            "fn": "extract",
-            "prompt": prompt,
-            "value": _stringify(value),
-        }
-    return {"fn": c.fn, "summary": repr(c.result)[:80]}
 
 
 def _stringify(v: Any) -> str:

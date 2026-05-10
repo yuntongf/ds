@@ -37,6 +37,19 @@ from .primitives import PrimitiveSet
 from .proposer import react_proposer
 from .trace import Trace
 
+# Type alias: maps a synthetic hop URL (`prior-hop-pX.hY:goal`) to the
+# (url, excerpt) pairs the corresponding hop cited at commit time. Those
+# pairs may themselves contain synthetic hop URLs — the synth resolves
+# the chain recursively to surface real source provenance.
+EvidenceRegistry = dict[str, list[tuple[str, str]]]
+
+
+# Structured upstream-hop reference — what `_run_perturbation` knows
+# about each completed upstream hop in the chain. The tuple shape lets
+# callers seed downstream evidence pools with synthetic URLs without
+# needing the heavier `JobResult` import.
+UpstreamHopRef = tuple[int, int, str, str]  # (perturbation_id, order, goal, answer)
+
 
 @dataclass
 class JobResult:
@@ -109,6 +122,8 @@ def _run_job(
     budget_factory: Callable[[], Budget],
     tier: str,
     logger: Logger,
+    upstream_hops: list[UpstreamHopRef] | None = None,
+    evidence_registry: EvidenceRegistry | None = None,
 ) -> JobResult:
     """Execute a single hop. Wraps `react_proposer` with the right
     `goal`, `upstream_context`, and a fresh `Budget`. Inside
@@ -130,10 +145,15 @@ def _run_job(
                 tier=tier,
                 logger=logger,
                 proposer_id=job.perturbation_id,
+                order=job.order,
                 goal=job.goal,
                 upstream_context=upstream,
+                upstream_hops=upstream_hops or [],
+                evidence_registry=evidence_registry,
             )
         except Exception as e:  # noqa: BLE001
+            import traceback as _tb
+            tb_text = _tb.format_exc()
             logger.log(
                 "job.end",
                 {
@@ -141,6 +161,8 @@ def _run_job(
                     "n_calls": 0,
                     "answer": "",
                     "goal": job.goal,
+                    "error": repr(e),
+                    "traceback": tb_text,
                 },
                 perturbation_id=job.perturbation_id,
                 order=job.order,
@@ -163,6 +185,30 @@ def _run_job(
 # ── Per-perturbation orchestration ──────────────────────────────────────
 
 
+def _build_upstream_hops(
+    completed: list[JobResult],
+    *,
+    starting_context: StartingContext | None = None,
+) -> list[UpstreamHopRef]:
+    """Same chain `_format_upstream` renders, but as structured tuples
+    so the proposer can seed its evidence pool with synthetic-URL
+    entries (one per upstream hop's committed answer)."""
+    out: list[UpstreamHopRef] = []
+    if starting_context is not None:
+        pid, order = starting_context.member_key
+        out.append((pid, order, starting_context.goal, starting_context.value))
+    for r in completed:
+        if r.status != "ok" or r.trace is None:
+            continue
+        answer = r.trace.return_value or ""
+        if not isinstance(answer, str):
+            answer = str(answer)
+        if not answer.strip():
+            continue
+        out.append((r.job.perturbation_id, r.job.order, r.job.goal, answer))
+    return out
+
+
 def _run_perturbation(
     plan: Plan,
     *,
@@ -172,6 +218,7 @@ def _run_perturbation(
     budget_factory: Callable[[], Budget],
     tier: str,
     logger: Logger,
+    evidence_registry: EvidenceRegistry | None = None,
 ) -> list[JobResult]:
     """Run one perturbation's hops: serial across orders, parallel within."""
     if not plan.hops:
@@ -204,6 +251,9 @@ def _run_perturbation(
         upstream = _format_upstream(
             completed, starting_context=plan.starting_context
         )
+        upstream_hops = _build_upstream_hops(
+            completed, starting_context=plan.starting_context
+        )
         jobs_at_level = levels[level]
         if len(jobs_at_level) == 1:
             results = [
@@ -216,6 +266,8 @@ def _run_perturbation(
                     budget_factory=budget_factory,
                     tier=tier,
                     logger=logger,
+                    upstream_hops=upstream_hops,
+                    evidence_registry=evidence_registry,
                 )
             ]
         else:
@@ -231,6 +283,8 @@ def _run_perturbation(
                             budget_factory=budget_factory,
                             tier=tier,
                             logger=logger,
+                            upstream_hops=upstream_hops,
+                            evidence_registry=evidence_registry,
                         ),
                         jobs_at_level,
                     )
@@ -316,6 +370,7 @@ def execute_plans(
     tier: str = "cheap",
     logger: Logger | None = None,
     max_workers: int | None = None,
+    evidence_registry: EvidenceRegistry | None = None,
 ) -> ExecutionResult:
     """Run every perturbation in parallel; within each, hops run
     serially across orders + parallel within. Returns an
@@ -338,6 +393,7 @@ def execute_plans(
             budget_factory=budget_factory,
             tier=tier,
             logger=log,
+            evidence_registry=evidence_registry,
         )
 
     if len(plans) == 1:

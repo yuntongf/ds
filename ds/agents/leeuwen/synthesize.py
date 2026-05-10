@@ -21,8 +21,10 @@ from typing import Any
 
 from .llm import LLMClient, message_text
 from .logger import Logger, NullLogger
+from .primitives import is_synthetic_hop_url
 from .reconcile import HopDAG
 from .reconcile.format import collect_sources, format_dag
+from .reconcile.types import HopMember, MemberKey
 
 SYNTHESIS_SYSTEM = """\
 You receive a per-perturbation reasoning chain (a hop DAG) from a
@@ -38,29 +40,32 @@ gives a usable answer.
 
 Each hop node lists:
 - goal: the sub-question for that hop
-- members: per-perturbation commits, each with its committed_value
-  and a search → fetch → extract lineage that produced the value
+- members: per-perturbation commits, each with:
+    - committed_value: what the agent returned for this hop
+    - cited evidence: the (source URL, verbatim excerpt) pairs the
+      agent quoted at commit time. These quotes have ALREADY been
+      verbatim-checked against the snippets the agent saw.
 - parent_ids: which prior hops fed into this one
 - is_leaf: True when no downstream hop consumes this one
-- (per member) is_surrogate: True when the lineage was inferred from
-  trace recency rather than direct derived_from chaining; treat such
-  evidence as slightly weaker
 
 DECISION RULES:
 1. Your answer's VALUE must be present as some leaf hop's
    committed_value. You cannot invent a value the DAG didn't surface.
-2. Prefer leaf hops where multiple perturbations agreed on the same
-   committed_value (higher member count on the merged hop).
-3. Prefer leaves whose lineage chain reads as on-topic for the root
-   question — searches/fetches/extracts that align with the question's
-   subject matter.
-4. When two leaves give different answers, pick the one whose chain
-   has more independent sources (different fetch URLs across members).
+2. Read each leaf member's cited evidence. Prefer leaves whose cited
+   excerpts CLEARLY support the committed_value over leaves whose
+   excerpts are off-topic, ambiguous, or about a different entity /
+   year / quantity.
+3. Prefer leaf hops where multiple perturbations agreed on the same
+   committed_value (higher member count on the merged hop) AND cite
+   excerpts from independent sources (different URLs across members).
+4. When two leaves give different answers, pick the one with the
+   stronger excerpt match — the one whose quotes more directly state
+   the answer fact. A single direct quote beats many tangential ones.
 5. Answer with the leaf's committed_value verbatim — match formatting,
    capitalization, list order.
 6. Output "Insufficient evidence:" + a one-sentence reason when:
    - no leaves exist (no perturbation reached a final commit), or
-   - every leaf's lineage is structurally off-topic.
+   - every leaf's cited evidence is off-topic for the root question.
 
 OUTPUT FORMAT (mandatory JSON):
   {"answer": <value>, "reasoning": "<one short sentence>"}
@@ -76,6 +81,76 @@ class Synthesis:
     sources: list[str]
 
 
+def _resolve_synthetic_evidence(
+    evidence: tuple[tuple[str, str], ...],
+    registry: dict[str, list[tuple[str, str]]],
+    *,
+    visited: set[str] | None = None,
+) -> list[tuple[str, str]]:
+    """Walk ``evidence`` and replace every synthetic-hop URL with the
+    real (url, excerpt) pairs the upstream hop cited at commit time —
+    recursively, so chains of upstream hops collapse to a flat list of
+    real-URL sources.
+
+    A `visited` set guards against cycles introduced by re-rooted plans
+    (a hop transitively pointing back to itself); on a cycle hit we
+    drop the synthetic entry rather than recursing."""
+    if visited is None:
+        visited = set()
+    out: list[tuple[str, str]] = []
+    for url, excerpt in evidence:
+        if not is_synthetic_hop_url(url):
+            out.append((url, excerpt))
+            continue
+        if url in visited:
+            # Cycle — emit a placeholder so the operator sees the dead
+            # end rather than dropping silently.
+            out.append((url, f"<unresolved cycle: {url}>"))
+            continue
+        upstream = registry.get(url)
+        if not upstream:
+            # Synthetic url with no registry entry — keep as-is so the
+            # operator can spot the bookkeeping miss.
+            out.append((url, excerpt))
+            continue
+        visited.add(url)
+        try:
+            out.extend(
+                _resolve_synthetic_evidence(
+                    tuple(upstream), registry, visited=visited
+                )
+            )
+        finally:
+            visited.discard(url)
+    # Stable de-dup: same (url, excerpt) pair from two upstream branches
+    # collapses to one entry. Order preserves first-occurrence.
+    seen: set[tuple[str, str]] = set()
+    deduped: list[tuple[str, str]] = []
+    for pair in out:
+        if pair not in seen:
+            seen.add(pair)
+            deduped.append(pair)
+    return deduped
+
+
+def _build_resolved_evidence_map(
+    dag: HopDAG,
+    registry: dict[str, list[tuple[str, str]]],
+) -> dict[MemberKey, tuple[tuple[str, str], ...]]:
+    """Per-member resolved evidence — synthetic-hop URLs flattened to
+    real-URL (url, excerpt) pairs. Members without any synthetic
+    citations pass through unchanged. Empty registry → identity map."""
+    out: dict[MemberKey, tuple[tuple[str, str], ...]] = {}
+    for node in dag.nodes.values():
+        for m in node.members:
+            if not registry:
+                out[m.key] = m.evidence
+                continue
+            resolved = tuple(_resolve_synthetic_evidence(m.evidence, registry))
+            out[m.key] = resolved
+    return out
+
+
 def synthesize(
     question: str,
     dag: HopDAG,
@@ -83,9 +158,16 @@ def synthesize(
     llm: LLMClient,
     tier: str = "expensive",
     logger: Logger | None = None,
+    evidence_registry: dict[str, list[tuple[str, str]]] | None = None,
 ) -> Synthesis:
     """One careful pass over the hop DAG. Returns the final answer
     plus the union of fetch URLs across every member's lineage.
+
+    When ``evidence_registry`` is provided, member evidence is
+    pre-resolved: synthetic ``prior-hop-...`` URLs flatten back to the
+    real (url, excerpt) pairs the upstream hop cited. The LLM only
+    ever sees real source provenance, never the synthetic IDs the
+    proposer used to thread answers across hops.
 
     Pass-through: the synth's response is parsed (JSON `answer` field
     when present, otherwise raw text) and returned as-is. No
@@ -94,7 +176,10 @@ def synthesize(
     LLM's restating and a leaf's literal committed value (whitespace,
     quoting) shouldn't block the answer from surfacing."""
     log = logger or NullLogger()
-    sources_union = collect_sources(dag)
+    resolved_evidence = _build_resolved_evidence_map(
+        dag, evidence_registry or {}
+    )
+    sources_union = collect_sources(dag, resolved_evidence=resolved_evidence)
     leaves = dag.leaves()
 
     # Hard short-circuit: no leaves means no perturbation reached a
@@ -119,7 +204,7 @@ def synthesize(
         },
     )
 
-    user = format_dag(question, dag)
+    user = format_dag(question, dag, resolved_evidence=resolved_evidence)
     resp = llm.chat(
         [
             {"role": "system", "content": SYNTHESIS_SYSTEM},

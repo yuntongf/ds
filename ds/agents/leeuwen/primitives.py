@@ -6,7 +6,7 @@ trace records each call with arguments, result, and lineage.
 
 External I/O (search, fetch) is delegated to providers borrowed from the
 dsql agent so the two agents share the same retrieval surface and any
-shared cache. The LLM-backed primitives (``rewrite_query``, ``extract``,
+shared cache. The LLM-backed primitives (``extract``,
 ``judge``) take an :class:`LLMClient` so callers can swap models per
 tier.
 """
@@ -14,8 +14,6 @@ tier.
 from __future__ import annotations
 
 import json
-import re
-from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -183,32 +181,63 @@ def _default_fetcher() -> Fetcher:
     return HttpFetcher()
 
 
-# ── BM25-ish rerank (no LLM) ──────────────────────────────────────────────
+SYNTHETIC_HOP_URL_PREFIX = "prior-hop-"
 
 
-_TOKEN = re.compile(r"\w+")
+def synthetic_hop_url(perturbation_id: int, order: int, goal: str) -> str:
+    """Stable, human-readable synthetic source URL for a completed hop.
+
+    Format: ``prior-hop-p<pid>.h<order>:<short-goal>``. Used to seed a
+    downstream hop's evidence pool with the upstream hop's committed
+    answer string — the agent can then quote the answer verbatim and
+    pass commit's verbatim check, with the synthetic URL as the cited
+    "source". Resolution to the real underlying sources happens at
+    synth time via the global registry of synthetic-url → (url, excerpt)
+    pairs.
+
+    The goal text is whitespace-collapsed and capped so the synth's
+    eventual sources list is readable rather than a wall of prose."""
+    short = " ".join((goal or "").split())[:60]
+    return f"{SYNTHETIC_HOP_URL_PREFIX}p{perturbation_id}.h{order}:{short}"
 
 
-def _tokenize(text: str) -> list[str]:
-    return [t.lower() for t in _TOKEN.findall(text or "")]
+def is_synthetic_hop_url(url: str) -> bool:
+    return isinstance(url, str) and url.startswith(SYNTHETIC_HOP_URL_PREFIX)
 
 
-def _bm25_score(doc_tokens: list[str], q_tokens: list[str]) -> float:
-    """A tiny BM25-ish score. Good enough for reordering 10-30 search hits;
-    avoids dragging in rank-bm25 just for the rerank primitive."""
-    if not doc_tokens or not q_tokens:
-        return 0.0
-    counts = Counter(doc_tokens)
-    dl = len(doc_tokens)
-    score = 0.0
-    k1, b, avgdl = 1.5, 0.75, 100.0
-    for q in q_tokens:
-        f = counts.get(q, 0)
-        if f == 0:
+def _classify_excerpts(
+    excerpts: list[str], pool: dict[str, list[str]]
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Split ``excerpts`` into ``(matched, unmatched)`` against the pool.
+
+    ``matched`` is a list of ``(url, excerpt)`` pairs preserving caller
+    order — the URL records WHICH source the excerpt came from so the
+    return-judge and the synth/DAG surface can attribute the quote.
+    ``unmatched`` is the verbatim-check failure list (used by the
+    dispatcher's hard-fail path).
+
+    Reuses :func:`is_excerpt_match` so commit's check stays in lockstep
+    with extract's excerpt verification — one source of truth for "this
+    string came from a real source"."""
+    matched: list[tuple[str, str]] = []
+    unmatched: list[str] = []
+    for ex in excerpts:
+        if not isinstance(ex, str) or not ex.strip():
+            unmatched.append(ex if isinstance(ex, str) else str(ex))
             continue
-        denom = f + k1 * (1 - b + b * dl / avgdl)
-        score += (f * (k1 + 1)) / denom
-    return score
+        hit_url: str | None = None
+        for url, snippets in pool.items():
+            for s in snippets:
+                if s and is_excerpt_match(ex, s):
+                    hit_url = url
+                    break
+            if hit_url is not None:
+                break
+        if hit_url is None:
+            unmatched.append(ex)
+        else:
+            matched.append((hit_url, ex))
+    return matched, unmatched
 
 
 # ── Bound-primitive factory ───────────────────────────────────────────────
@@ -262,11 +291,20 @@ class BoundPrimitives:
         # — a class-level decorator would share the trace ID across all
         # bound primitives in the process.
         self.search = _named(traced(self._search), "search")
-        self.rerank = _named(traced(self._rerank), "rerank")
-        self.rewrite_query = _named(traced(self._rewrite_query), "rewrite_query")
         self.fetch = _named(traced(self._fetch), "fetch")
         self.extract = _named(traced(self._extract), "extract")
+        self.fetch_extract = _named(
+            traced(self._fetch_extract), "fetch_extract"
+        )
         self.commit = _named(traced(self._commit), "commit")
+        # Per-URL fetch cache. `fetch_extract` consults this before
+        # hitting the network so re-extracting a different fact from
+        # the same URL across hops/calls doesn't pay the fetch cost
+        # twice. Failed fetches (network errors) are NOT cached so a
+        # transient blip can be retried. Lives for the lifetime of the
+        # bound primitive (one proposer's hop) — short enough that
+        # cache invalidation isn't an issue.
+        self._fetch_cache: dict[str, dict] = {}
         # Last-extract diagnostics — overwritten on every `_extract` call.
         # Read by the proposer's tool-log to render the verbatim verdict
         # next to the answer summary, and by `_commit` to surface excerpts
@@ -296,44 +334,6 @@ class BoundPrimitives:
         # `dict(r, ...)` so we don't mutate the provider's return values
         # in case some provider memoizes or shares them.
         return [dict(r, search_query=query) for r in results]
-
-    def _rerank(self, results: list[dict], query: str, k: int = 3) -> list[dict]:
-        """BM25-style reorder. NOT an LLM call — cheap by design."""
-        if not results:
-            return []
-        q_tokens = _tokenize(query)
-        scored = [
-            (
-                _bm25_score(
-                    _tokenize(f"{r.get('title', '')} {r.get('snippet', '')}"),
-                    q_tokens,
-                ),
-                r,
-            )
-            for r in results
-        ]
-        scored.sort(key=lambda p: p[0], reverse=True)
-        return [r for _, r in scored[:k]]
-
-    def _rewrite_query(self, question: str, n: int = 3) -> list[str]:
-        """Small LLM call: returns up to n search-optimized phrasings."""
-        prompt = (
-            "Rewrite the following question into "
-            f"{n} short search-engine queries that would surface "
-            "authoritative sources. Return one query per line, no "
-            "numbering, no commentary.\n\n"
-            f"QUESTION: {question}"
-        )
-        resp = self.llm.chat(
-            [{"role": "user", "content": prompt}],
-            tier="cheap",
-            temperature=0.3,
-            max_tokens=256,
-            caller="rewrite_query",
-        )
-        text = message_text(resp.choices[0].message)
-        out = [line.strip(" -*\t") for line in text.splitlines() if line.strip()]
-        return out[:n] or [question]
 
     # ── Content ─────────────────────────────────────────────────────
 
@@ -388,6 +388,62 @@ class BoundPrimitives:
                 source_item["search_snippet"] = search_snippet
             out.append(source_item)
         return Sources(items=out)
+
+    def _fetch_extract(
+        self,
+        urls: list[dict | str] | dict | str,
+        prompt: str,
+        schema: dict | None = None,
+        tier: str = "cheap",
+    ) -> Any:
+        """Combined fetch + extract: pull bodies for ``urls`` (consulting
+        a per-URL cache first) and run extract against the joined
+        ``Sources``. One LLM-visible primitive instead of fetch-then-
+        extract, eliminating the "fetched but never extracted" failure
+        mode.
+
+        Cache semantics: keyed by URL string, value is the source-item
+        dict produced by ``_fetch``. Hits skip the network AND the
+        ``fetches_used`` budget counter — re-extracting different facts
+        from the same page is free across calls within one bound
+        primitive's lifetime. Misses fetch via ``_fetch`` (budget-
+        accounted) and populate the cache; transient errors are NOT
+        cached so a retry can succeed.
+
+        Returns the extract's answer (or :data:`UNKNOWN`). Excerpt /
+        excerpt_source are stamped onto ``self.last_*`` exactly as
+        ``_extract`` does, so the dispatcher can record them on the
+        ``fetch_extract`` Call's ``extra``."""
+        if isinstance(urls, (str, dict)):
+            urls = [urls]
+        fetched: list[dict] = []
+        for item in urls or []:
+            if isinstance(item, dict):
+                url_key = item.get("url", "") or ""
+            elif isinstance(item, str):
+                url_key = item
+            else:
+                # Unexpected shape — skip rather than poison the cache
+                # lookup with an unhashable key.
+                continue
+            if not url_key:
+                continue
+            cached = self._fetch_cache.get(url_key)
+            if cached is not None:
+                fetched.append(cached)
+                continue
+            # Cache miss: fetch ONE URL via the existing path so budget
+            # accounting + search-metadata propagation stay consistent.
+            single = self._fetch([item])
+            if not single.items:
+                continue
+            source_item = single.items[0]
+            if not source_item.get("error"):
+                self._fetch_cache[url_key] = source_item
+            fetched.append(source_item)
+        return self._extract(
+            Sources(items=fetched), prompt, schema=schema, tier=tier
+        )
 
     # ── LLM-backed extraction & judgment ────────────────────────────
 
@@ -587,72 +643,128 @@ class BoundPrimitives:
         question: str,
         answer: Any,
         evidence: str = "",
+        evidence_excerpts: list[str] | None = None,
+        evidence_pool: dict[str, list[str]] | None = None,
         tier: str = "mid",
     ) -> dict:
-        """Return-judge: decide whether ``answer`` satisfies ``question``
-        given the supporting ``evidence``.
+        """Return-judge: decide whether ``answer`` is justified by the
+        cited excerpts AND well-shaped for ``question``.
 
-        Same shape as dsql's ``return_judge``: a structured verdict that
-        either accepts or rejects, with an actionable one-sentence reason
-        when it rejects. The proposer calls this when it's ready to
-        return — if the verdict is ``not supported``, the proposer keeps
-        going with the rejection reason in its context.
+        Two-phase contract:
+
+        1. **Hard verbatim gate** (when ``evidence_excerpts`` is
+           provided): each cited excerpt must verbatim-match at least
+           one entry in ``evidence_pool`` (the search-snippet +
+           extract-excerpt corpus collected during the hop). Mismatches
+           hard-fail BEFORE the LLM call — same anti-hallucination
+           contract extract enforces. The matched pairs are returned in
+           ``_matched_evidence`` for the dispatcher to stamp on the
+           commit Call.
+
+        2. **LLM judgment**: the judge sees the question, the answer,
+           the cited excerpts (with source URLs), and the trace summary.
+           It rejects on excerpt-doesn't-back-the-answer, direct
+           contradiction, placeholder non-answer, type mismatch, or
+           common-sense nonsense. Default verdict is ``supported`` —
+           the agent has done real work; the judge only blocks clear
+           mismatches.
 
         Returns a dict ``{"verdict": "supported"|"not supported",
         "reason": "<one sentence>", "answer": <answer>}``. The answer is
         echoed back so callers can chain ``commit`` directly into the
         trace's return value when supported."""
+        matched_pairs: list[tuple[str, str]] = []
+        if evidence_excerpts is not None:
+            if not evidence_excerpts:
+                return {
+                    "verdict": "not supported",
+                    "reason": (
+                        "evidence_excerpt is empty — quote at least one "
+                        "verbatim snippet from a search snippet that "
+                        "supports the answer."
+                    ),
+                    "answer": answer,
+                }
+            matched_pairs, unmatched = _classify_excerpts(
+                evidence_excerpts, evidence_pool or {}
+            )
+            if unmatched:
+                preview = "; ".join(f"{s[:80]!r}" for s in unmatched[:3])
+                return {
+                    "verdict": "not supported",
+                    "reason": (
+                        f"evidence_excerpt not verbatim in collected "
+                        f"sources: {preview}. Only quote text that "
+                        f"appears in a search snippet you've already seen."
+                    ),
+                    "answer": answer,
+                }
         sys = (
             "You are a LENIENT return-judge deciding whether the ANSWER "
-            "satisfies the QUESTION given the EVIDENCE. The EVIDENCE is "
-            "the trace of tool calls the research agent made — search "
-            "queries, fetched URLs, and extracted facts (each with a "
-            "verbatim excerpt from a source).\n\n"
-            "DEFAULT VERDICT IS `supported`. The agent has done real "
-            "work to get here; reject only when there's a clear, "
-            "specific reason — one of these:\n"
-            "  - **PLACEHOLDER ANSWER**: the answer is literally "
-            "`UNKNOWN`, `I don't know`, `insufficient evidence`, "
-            "`couldn't find it`, `N/A`, `none`, an empty string, or "
-            "any obvious non-answer that punts on the question. The "
-            "agent must keep iterating instead of committing a "
-            "placeholder — the harness handles budget exhaustion. "
-            "This applies to paraphrases too (e.g. `the source does "
-            "not specify`, `unable to determine`).\n"
-            "  - **TYPE MISMATCH**: the question asks for one kind of "
-            "thing (a person, number, date, list of N items) and the "
-            "answer is a clearly different kind (e.g. asks for a city, "
-            "answer is a country). Borderline shapes (number-with-units "
-            "vs number, slightly-off list length) are NOT type "
-            "mismatches — accept them.\n"
-            "  - **WRONG ENTITY / OFF-TARGET TRACE**: the evidence "
-            "trace is plainly about a different subject than the "
-            "question (the agent searched for / extracted from "
-            "something unrelated).\n"
-            "  - **DIRECT CONTRADICTION**: the evidence directly "
-            "contradicts the answer.\n\n"
+            "is justified by the verbatim EXCERPTS the agent cited. The "
+            "excerpts have already passed an upstream verbatim check (so "
+            "they really came from sources); your job is to decide "
+            "whether they actually back the answer AND whether the "
+            "answer's shape is reasonable.\n\n"
+            "DEFAULT VERDICT IS `supported`. Reject only on a clear, "
+            "specific mismatch — one of these:\n"
+            "  - **EXCERPTS DON'T SUPPORT THE ANSWER**: the cited "
+            "excerpts don't contain the fact the answer claims, or "
+            "they're plainly about a different entity / time / place / "
+            "quantity. The agent picked a quote that's verbatim from a "
+            "real source but doesn't justify what they wrote.\n"
+            "  - **DIRECT CONTRADICTION**: the cited excerpts state "
+            "something incompatible with the answer.\n"
+            "  - **PLACEHOLDER / NON-ANSWER**: the answer is `UNKNOWN`, "
+            "`I don't know`, `insufficient evidence`, `couldn't find "
+            "it`, `N/A`, `none`, an empty string, or any paraphrase "
+            "that punts on the question (e.g. `the source does not "
+            "specify`).\n"
+            "  - **TYPE MISMATCH**: question asks for one kind of thing "
+            "(person / number / date / list of N items) and the answer "
+            "is a clearly different kind. Borderline shapes (number "
+            "with units, slightly-off list length) are NOT mismatches — "
+            "accept them.\n"
+            "  - **NONSENSICAL VALUE**: the answer is obviously wrong "
+            "on common-sense grounds (negative population, future date "
+            "for a historical event, anachronism).\n\n"
             "ACCEPT (`supported`) when:\n"
-            "  - The evidence trace is on-topic and the answer is "
-            "consistent with what was extracted, even if some details "
-            "aren't fully verified.\n"
-            "  - The agent had to make a reasonable inference to "
-            "compose the answer from multiple extracts — that's the "
-            "agent's job, not a reason to reject.\n"
-            "  - Some hops returned UNKNOWN but enough useful evidence "
-            "remains to support the answer.\n"
-            "  - You're uncertain. Default to `supported` when in doubt.\n\n"
+            "  - The cited excerpts contain the fact, or the answer is "
+            "a reasonable inference / aggregation across multiple "
+            "excerpts (counting, picking the latest date, composing a "
+            "name from a title — that's the agent's job).\n"
+            "  - The excerpts are on-topic and the answer is consistent "
+            "with what they say, even if some details aren't directly "
+            "quoted.\n"
+            "  - You're uncertain whether the inference fully justifies "
+            "the answer but the excerpts are clearly relevant. Default "
+            "to `supported` when in doubt.\n\n"
             "Reply as STRICT JSON in this shape:\n"
             '  {"verdict": "supported" | "not supported", '
             '"reason": "<one short sentence>"}\n\n'
-            "When you DO reject, make the reason ACTIONABLE: name what "
-            "is wrong (e.g. `the search targeted X but the answer is "
-            "about Y`, `the year doesn't match`) so the agent can "
-            "pivot. Don't reject just because the evidence is thin — "
-            "reject only when it's clearly wrong."
+            "When you DO reject, make the reason ACTIONABLE — name what "
+            "the excerpts say vs. what the answer claims (e.g. "
+            "`excerpts mention 2014 but the answer says 2016`, `the "
+            "quote is about Charon, not Pluto`, `question asks for a "
+            "year, answer is a person's name`) so the agent can pivot."
         )
         evidence_block = evidence.strip() or "(no evidence trace provided)"
+        if matched_pairs:
+            excerpts_block = "\n".join(
+                f"  [{i+1}] from {url or '(unknown source)'}: {ex!r}"
+                for i, (url, ex) in enumerate(matched_pairs)
+            )
+        elif evidence_excerpts:
+            excerpts_block = "\n".join(
+                f"  [{i+1}] {ex!r}" for i, ex in enumerate(evidence_excerpts)
+            )
+        else:
+            excerpts_block = "(no excerpts cited)"
         user = (
-            f"QUESTION:\n{question}\n\nANSWER:\n{answer}\n\nEVIDENCE:\n{evidence_block}"
+            f"QUESTION:\n{question}\n\n"
+            f"ANSWER:\n{answer}\n\n"
+            f"CITED EXCERPTS (verbatim, with source URL):\n{excerpts_block}\n\n"
+            f"EVIDENCE TRACE (for context):\n{evidence_block}"
         )
         resp = self.llm.chat(
             [
@@ -666,6 +778,7 @@ class BoundPrimitives:
             caller="commit",
         )
         text = message_text(resp.choices[0].message).strip()
+        verdict: dict[str, Any]
         try:
             verdict = json.loads(text)
         except json.JSONDecodeError:
@@ -674,8 +787,18 @@ class BoundPrimitives:
                 "reason": f"return_judge returned non-JSON: {text[:160]!r}",
             }
         if not isinstance(verdict, dict) or "verdict" not in verdict:
-            verdict = {"verdict": "not supported", "reason": "missing verdict field"}
+            verdict = {
+                "verdict": "not supported",
+                "reason": "missing verdict field",
+            }
         verdict.setdefault("reason", "")
         verdict["answer"] = answer
+        # Side-channel for the dispatcher: the matched (url, excerpt)
+        # pairs the LLM cited, so it can be stamped onto the commit
+        # Call's `extra` for the DAG/synth surface. The leading
+        # underscore signals "internal — pop before serializing for
+        # the LLM tool result."
+        if matched_pairs:
+            verdict["_matched_evidence"] = list(matched_pairs)  # type: ignore[assignment]
         return verdict
 

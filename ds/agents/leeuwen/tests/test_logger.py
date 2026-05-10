@@ -409,7 +409,7 @@ def test_format_llm_call_matches_dsql_layout():
 def test_format_dag_dump_renders_hop_dag():
     """The dag.dump event renders one ASCII tree per chain. Each hop
     node shows id, goal, leaf marker, parent links, and per-member
-    committed values + lineage."""
+    committed values + cited (url, excerpt) evidence."""
     s = format_event(
         LogEvent(
             "dag.dump",
@@ -432,11 +432,11 @@ def test_format_dag_dump_renders_hop_dag():
                                     "order": 0,
                                     "goal": "find the band that won X",
                                     "committed_value": "The Beaches",
-                                    "is_surrogate": False,
-                                    "lineage": [
-                                        {"fn": "search", "query": "phoenix new times", "n_urls": 5},
-                                        {"fn": "fetch", "urls": ["https://wiki/band"]},
-                                        {"fn": "extract", "prompt": "name", "value": "The Beaches"},
+                                    "evidence": [
+                                        {
+                                            "url": "https://wiki/band",
+                                            "excerpt": "The Beaches won the Phoenix New Times prize",
+                                        }
                                     ],
                                 }
                             ],
@@ -454,10 +454,7 @@ def test_format_dag_dump_renders_hop_dag():
                                     "order": 1,
                                     "goal": "find the drummer",
                                     "committed_value": "Eliza Enman-McDaniel",
-                                    "is_surrogate": True,
-                                    "lineage": [
-                                        {"fn": "search", "query": "the beaches drummer", "n_urls": 3},
-                                    ],
+                                    "evidence": [],  # no cited evidence
                                 }
                             ],
                         },
@@ -476,11 +473,11 @@ def test_format_dag_dump_renders_hop_dag():
     assert "[p0.h0]" in s and "[p0.h1]" in s
     # Committed values surfaced.
     assert "The Beaches" in s and "Eliza Enman-McDaniel" in s
-    # Surrogate-lineage flag rendered for the second member.
-    assert "surrogate" in s.lower()
-    # Lineage steps rendered.
-    assert "search" in s and "fetch" in s and "extract" in s
+    # Cited-evidence rendered for the first member; URL + excerpt visible.
     assert "https://wiki/band" in s
+    assert "The Beaches won the Phoenix New Times prize" in s
+    # The empty-evidence member surfaces a "no cited evidence" marker.
+    assert "no cited evidence" in s.lower()
     # Parent-link line on the child node.
     assert "parents:" in s
 

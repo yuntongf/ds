@@ -258,7 +258,7 @@ def _format_dag_dump(data: dict, color: bool) -> str:
 
 def _format_hop_node(entry: dict, *, color: bool) -> list[str]:
     """One hop node = a header line (id, goal, leaf marker, parents)
-    plus one block per member (committed value + lineage)."""
+    plus one block per member (committed value + cited evidence)."""
     depth = int(entry.get("depth", 0))
     is_leaf = bool(entry.get("is_leaf"))
     parents = entry.get("parent_ids") or []
@@ -294,43 +294,34 @@ def _format_hop_node(entry: dict, *, color: bool) -> list[str]:
             f"[p{pid}.h{order}]", BOLD + MAGENTA, color
         )
         committed = _shorten(m.get("committed_value", ""), 140)
-        surrogate = (
-            _paint("  [surrogate lineage]", DIM + YELLOW, color)
-            if m.get("is_surrogate")
-            else ""
-        )
         lines.append(
-            f"{member_indent}{scope_tag} committed={committed!r}{surrogate}"
+            f"{member_indent}{scope_tag} committed={committed!r}"
         )
-        for step in m.get("lineage") or []:
-            lines.append(_format_lineage_step(step, indent=member_indent + "      ", color=color))
+        evidence = m.get("evidence") or []
+        if not evidence:
+            lines.append(
+                _paint(
+                    f"{member_indent}      (no cited evidence)",
+                    DIM + YELLOW,
+                    color,
+                )
+            )
+        for ev in evidence:
+            lines.append(
+                _format_evidence_step(
+                    ev, indent=member_indent + "      ", color=color
+                )
+            )
     return lines
 
 
-def _format_lineage_step(step: dict, *, indent: str, color: bool) -> str:
-    fn = step.get("fn", "?")
-    if fn == "search":
-        q = _shorten(step.get("query", ""), 70)
-        n_urls = int(step.get("n_urls", 0))
-        return _paint(
-            f"{indent}→ search  q={q!r} ({n_urls} urls)", DIM, color
-        )
-    if fn == "fetch":
-        urls = step.get("urls") or []
-        if not urls:
-            return _paint(f"{indent}→ fetch   (no urls)", DIM, color)
-        first = _shorten(urls[0], 90)
-        more = f" +{len(urls) - 1} more" if len(urls) > 1 else ""
-        return _paint(
-            f"{indent}→ fetch   {first}{more}", DIM, color
-        )
-    if fn == "extract":
-        prompt = _shorten(step.get("prompt", ""), 60)
-        value = _shorten(step.get("value", ""), 80)
-        return _paint(
-            f"{indent}→ extract q={prompt!r} → {value!r}", DIM, color
-        )
-    return _paint(f"{indent}→ {fn}", DIM, color)
+def _format_evidence_step(step: dict, *, indent: str, color: bool) -> str:
+    """Render one cited (url, excerpt) pair from a member's evidence list."""
+    url = step.get("url") or "(unknown source)"
+    excerpt = _shorten(step.get("excerpt", ""), 200)
+    return _paint(
+        f"{indent}→ {url}\n{indent}  {excerpt!r}", DIM, color
+    )
 
 
 # Per-perturbation color rotation. Same ANSI palette dsql uses elsewhere

@@ -20,7 +20,13 @@ from typing import Any
 from .budget import Budget
 from .llm import LLMClient, message_to_dict, parse_tool_args
 from .logger import Logger, NullLogger, proposer_scope
-from .primitives import UNKNOWN, BoundPrimitives, PrimitiveSet, Sources
+from .primitives import (
+    UNKNOWN,
+    BoundPrimitives,
+    PrimitiveSet,
+    Sources,
+    synthetic_hop_url,
+)
 from .trace import Trace, trace
 
 # Per-thread reference to the active proposer's `Budget`. The agent's
@@ -48,20 +54,41 @@ def current_budget() -> Budget | None:
 
 
 PROPOSER_SYSTEM = """\
-You are a research agent. Plan, gather evidence with tools, then answer.
+You are a research agent. Plan, gather evidence, then answer.
+
+== TOOLS ==
+Two evidence-gathering tools, plus `commit` to finish:
+  - `search(query)` — returns title/url/snippet for each hit.
+  - `fetch_extract(urls=[...], prompt="...")` — fetches the page
+    bodies AND runs an extract in one call. Returns
+    {answer, excerpt, excerpt_source} where the excerpt is verbatim-
+    verified against the page bodies. Use when search snippets are
+    on-topic but don't carry the fact you need.
+
+There is NO bare `fetch` or `extract`, NO `rerank`, NO `rewrite_query`.
+Pages fetched by `fetch_extract` are CACHED per-URL within this hop,
+so re-extracting a different fact from the same URL is free.
+
+WORKFLOW:
+1. `search` — read snippets.
+2. If a snippet answers the hop, commit with the snippet quote.
+3. Else, `fetch_extract([url1, url2], "<focused question>")` to read
+   the underlying pages.
+4. Commit using either the snippet OR the extract excerpt as the
+   verbatim quote in `evidence_excerpt`.
 
 == DECOMPOSE FIRST (always) ==
 Multi-hop questions chain constraints A → B → C. Before any tool call:
 1. List each hop on its own line.
-2. Allocate budget: roughly TOTAL/H calls per hop, where H = number of hops.
+2. Allocate budget: roughly TOTAL/H searches per hop, where H = number of hops.
 3. State the starting hop.
 Example: "songs by drummer of band X that won Y"
-  HOP 1: identify band X (budget: 2 calls)
-  HOP 2: find its drummer 2016-2021 (budget: 2 calls)
-  HOP 3: find that person's TikTok songs (budget: 2 calls)
+  HOP 1: identify band X (budget: 2 searches)
+  HOP 2: find its drummer 2016-2021 (budget: 2 searches)
+  HOP 3: find that person's TikTok songs (budget: 2 searches)
 
 DO NOT spend your whole budget on hop 1. If hop 1 isn't locked after
-its allocated calls, move to hop 2 with your best hypothesis and let
+its allocated searches, move to hop 2 with your best hypothesis and let
 hop 2's success implicitly confirm hop 1.
 
 == SEARCH ==
@@ -77,54 +104,51 @@ Avoid:
     name as a plain keyword instead. Skip `site:` entirely unless one
     plain-keyword search has already failed.
 
-After 2 searches with no usable hits, call `rewrite_query` for fresh
-angles — don't keep re-phrasing.
+After 2 searches with no usable hits, try a clearly different angle
+(different entities, broader keywords, an alternate phrasing) — don't
+keep re-running near-identical queries.
 After 3 searches without forward progress on a hop, MOVE ON:
 state your best hypothesis and start the next hop.
 
-== USE SNIPPETS AS EVIDENCE ==
-If a search snippet already contains the answer to your hop, that's
-your evidence — record it and move to the next hop. Do not fetch
-just to confirm what the snippet already shows.
-Fetch only when you need details the snippet doesn't have.
+== EVIDENCE ==
+A snippet that already contains the fact IS your evidence — copy the
+phrase verbatim and commit. Don't fetch what you don't need.
 
-== FETCH ==
-Batch URLs: `fetch([url1, url2, url3])` — one call, multiple sources.
-Choose URLs that look like *content pages* (specific article, deep
-slug), not index pages (year landing pages, category roots).
-Prefer the source the question names, official sites, primary
-publishers.
+When snippets are tantalizing but the actual fact is on the page
+(e.g. a date, a list, a specific name buried in the body), call
+`fetch_extract([url1, url2, ...], "<focused question>")`. Pick 1-3
+URLs that look most likely to contain the fact (specific article
+pages, not index/category pages). The excerpt that comes back has
+been verbatim-checked against the fetched body — quote it as-is in
+your eventual commit.
 
-== EXTRACT ==
-Always pass `schema` for structured answers (numbers, lists, dates).
-One logical fact per extract.
-`extract` REQUIRES the model to quote a verbatim excerpt from the
-source backing the answer; the system verifies the quote is literally
-present in the sources. Failures return UNKNOWN with a reason — most
-common one:
-  - "excerpt not verbatim in sources" — the model paraphrased.
-    Pivot: rewrite the extract prompt sharper, or fetch a different source.
-There is NO semantic check on the excerpt — the verbatim guarantee is
-purely anti-hallucination. Whether the excerpt actually answers the
-question is your call; pick a quote that does.
-DO NOT GUESS, DO NOT USE PRIOR KNOWLEDGE. Failed extracts are a signal
-to keep searching, not to give up. There is NO "I don't know" exit —
-keep iterating until `commit` is supported or the budget runs out.
-Use `from_call=<id>` to reference a prior fetch.
+DO NOT GUESS, DO NOT USE PRIOR KNOWLEDGE. There is NO "I don't know"
+exit — keep iterating (search → fetch_extract as needed) until
+`commit` is supported or the budget runs out (the harness handles
+budget exhaustion).
 
 == COMMIT (the only way to finish) ==
-The ONLY way to terminate is `commit(answer=<final>)` with a verdict of
-`supported` from the return-judge. There is NO bail-out: do not commit
-"insufficient evidence" or "I don't know" or "couldn't find it" —
-those will be rejected and you'll keep iterating until the budget runs
-out (which is fine; the harness handles budget exhaustion). A rejected
-commit returns the judge's reason; pivot accordingly (the reason names
-the gap — wrong filter, missing year-match, off-target search). DON'T
-just re-commit the same answer.
+The ONLY way to terminate is `commit(answer=<final>, evidence_excerpt=
+[<verbatim quotes>])` with a verdict of `supported` from the return-
+judge. `evidence_excerpt` is REQUIRED: a list of one or more strings
+copied VERBATIM from a search snippet OR a fetch_extract excerpt
+you've already seen. The judge runs a verbatim check FIRST — any
+string that doesn't appear word-for-word (whitespace/punctuation
+normalized) in the evidence you've collected hard-fails before the
+LLM even reads the question. Do NOT paraphrase, summarize, or quote
+from memory; paste from text you've actually seen.
+
+There is NO bail-out: do not commit "insufficient evidence" / "I don't
+know" / "couldn't find it" — those will be rejected and you'll keep
+iterating until the budget runs out. A rejected commit returns the
+judge's reason; pivot accordingly (the reason names the gap — wrong
+filter, missing year-match, off-target search, non-verbatim excerpt).
+DON'T just re-commit the same answer.
 
 == ANSWER FORMAT ==
 Answer only. No "Based on…", no methodology, no caveats.
-Every fact must trace to a tool result. Inventing = task failure.
+Every fact must trace to a snippet or fetch_extract excerpt.
+Inventing = task failure.
 """
 
 
@@ -133,11 +157,29 @@ You are a research agent executing ONE hop of a larger plan. Planning \
 already decomposed the question — your job is to answer YOUR HOP only, \
 not the root question. Do NOT re-decompose; answer the hop directly.
 
+== TOOLS ==
+Two evidence-gathering tools, plus `commit` to finish:
+  - `search(query)` — returns title/url/snippet for each hit.
+  - `fetch_extract(urls=[...], prompt="...")` — fetches page bodies \
+AND extracts in one call. Returns {answer, excerpt, excerpt_source} \
+where the excerpt is verbatim-verified against the body. Use when \
+snippets don't carry the fact.
+
+No bare `fetch`/`extract`, no `rerank`, no `rewrite_query`. Pages \
+are CACHED per-URL within this hop, so a second `fetch_extract` on \
+the same URL with a different prompt is free.
+
 == UPSTREAM HOPS ==
 The user message includes a `## Prior hops in this plan:` block (when \
 non-empty) with the answers from upstream hops. Use those answers as \
 GIVEN — they were already validated by their own return-judge. Don't \
 re-derive them; build on them.
+
+You MAY quote a prior hop's answer string verbatim in your final \
+`commit(evidence_excerpt=[...])` — it counts as a source. The system \
+auto-attributes upstream-hop quotes to the originating hop and \
+resolves them to real source URLs at synthesis time, so you don't \
+need to re-search for facts an upstream hop already established.
 
 == SEARCH ==
 Queries: 2-4 keywords. Names, dates, distinctive terms. No question \
@@ -149,47 +191,45 @@ Avoid:
   - `site:` with deep paths — usually returns 0-1 hits. Use the site \
     name as a plain keyword instead.
 
-After 2 searches with no usable hits, call `rewrite_query` for fresh \
-angles — don't keep re-phrasing.
+After 2 searches with no usable hits, try a clearly different angle \
+(different entities, broader keywords, an alternate phrasing) — \
+don't keep re-running near-identical queries.
 
-== USE SNIPPETS AS EVIDENCE ==
-If a search snippet already contains the answer to your hop, that's \
-your evidence — record it and commit. Do not fetch just to confirm \
-what the snippet already shows.
+== EVIDENCE ==
+A snippet that contains the hop's fact IS your evidence — copy the \
+phrase verbatim and commit. Don't fetch what you don't need.
 
-== FETCH ==
-Batch URLs: `fetch([url1, url2, url3])` — one call, multiple sources.
+When snippets are on-topic but the actual fact lives on the page \
+(specific date, list, name buried in the body), call \
+`fetch_extract([url1, url2], "<focused question>")`. Pick 1-3 URLs \
+that look most likely to contain the fact. The excerpt that comes \
+back is verbatim-checked against the body — quote it as-is in your \
+eventual commit.
 
-== EXTRACT ==
-Always pass `schema` for structured answers (numbers, lists, dates).
-`extract` REQUIRES the model to quote a verbatim excerpt from the \
-source backing the answer; the system verifies the quote is literally \
-present in the sources. Failures return UNKNOWN with a reason — most \
-common ones:
-  - "excerpt not verbatim in sources" — re-extract with a sharper \
-    question, or point at a different source.
-  - bare UNKNOWN — the source doesn't have it; fetch a different \
-    source. This is a per-source signal, NOT a signal to give up on \
-    the hop.
-There is NO semantic check on the excerpt — verbatim is purely \
-anti-hallucination. Whether the excerpt actually answers the \
-question is your call; pick a quote that does.
 DO NOT GUESS, DO NOT USE PRIOR KNOWLEDGE. There is NO "I don't know" \
-exit at the hop level — keep iterating until `commit` is supported \
-or the budget runs out (the harness handles budget exhaustion).
+exit at the hop level — keep iterating (search → fetch_extract as \
+needed) until `commit` is supported or the budget runs out.
 
 == COMMIT (the only way to finish) ==
-The ONLY way to terminate is `commit(answer=<final>)` with a verdict \
-of `supported` from the return-judge (judged against your HOP'S goal, \
-not the root). There is NO bail-out: do not commit "insufficient \
-evidence" / "I don't know" / "couldn't find it" — those will be \
-rejected and you'll keep iterating. A rejected commit returns the \
-judge's reason; pivot accordingly. DON'T just re-commit the same \
-answer.
+The ONLY way to terminate is `commit(answer=<final>, evidence_excerpt=\
+[<verbatim quotes>])` with a verdict of `supported` from the return-\
+judge (judged against your HOP'S goal, not the root). `evidence_excerpt` \
+is REQUIRED: a list of one or more strings copied VERBATIM from a \
+search snippet OR a fetch_extract excerpt you've already seen. The \
+judge runs a verbatim check FIRST — any string that doesn't appear \
+word-for-word (whitespace/punctuation normalized) in the evidence \
+you've collected hard-fails before the LLM even reads the question. \
+Do NOT paraphrase or quote from memory; paste from text you saw.
+
+There is NO bail-out: do not commit "insufficient evidence" / "I \
+don't know" / "couldn't find it" — those will be rejected and you'll \
+keep iterating. A rejected commit returns the judge's reason; pivot \
+accordingly (the reason names the gap — wrong filter, off-target \
+search, non-verbatim excerpt). DON'T just re-commit the same answer.
 
 == ANSWER FORMAT ==
-Answer only. Every fact must trace to a tool result. Inventing = \
-task failure.
+Answer only. Every fact must trace to a snippet or fetch_extract \
+excerpt. Inventing = task failure.
 """
 
 
@@ -232,25 +272,18 @@ def _tool_schemas() -> list[dict]:
         {
             "type": "function",
             "function": {
-                "name": "rewrite_query",
-                "description": "Rewrite a question into N search-engine "
-                "queries. Use when your initial searches return junk.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "question": {"type": "string"},
-                        "n": {"type": "integer", "default": 3},
-                    },
-                    "required": ["question"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "fetch",
-                "description": "Fetch one or more URLs. Returns Sources "
-                "(joined for cross-source extraction). PREFER batching.",
+                "name": "fetch_extract",
+                "description": "Fetch one or more URLs and EXTRACT a "
+                "specific fact from their bodies in a single call. Use "
+                "when search snippets don't contain the fact you need "
+                "and you want to read the underlying page(s). Returns "
+                "{answer, excerpt, excerpt_source} — the answer is the "
+                "extracted fact, excerpt is a verbatim quote from one "
+                "of the fetched pages that supports it. Returns "
+                "{unknown: true, ...} when the pages don't contain the "
+                "fact (try different URLs or sharper prompt). Fetches "
+                "are cached per-URL across calls, so re-extracting "
+                "different facts from the same page is free.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -258,51 +291,23 @@ def _tool_schemas() -> list[dict]:
                             "anyOf": [
                                 {"type": "string"},
                                 {"type": "array", "items": {"type": "string"}},
-                            ]
+                            ],
+                            "description": "URL or list of URLs to fetch.",
                         },
-                    },
-                    "required": ["urls"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "extract",
-                "description": "Extract a fact (or structured object) "
-                "from previously-fetched Sources. Schema is optional but "
-                "recommended for structured output.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "from_call": {
+                        "prompt": {
                             "type": "string",
-                            "description": "id of a prior fetch call to extract from",
+                            "description": "What to extract — phrase as "
+                            "a focused question (e.g. \"Who founded "
+                            "Acme Corp?\").",
                         },
-                        "prompt": {"type": "string"},
-                        "schema": {"type": "object"},
-                    },
-                    "required": ["from_call", "prompt"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "rerank",
-                "description": "BM25 rerank a list of search results by "
-                "a query. Cheap (no LLM).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "from_call": {
-                            "type": "string",
-                            "description": "id of a prior search call",
+                        "schema": {
+                            "type": "object",
+                            "description": "Optional JSON schema "
+                            "constraining the answer shape (numbers, "
+                            "lists, dates).",
                         },
-                        "query": {"type": "string"},
-                        "k": {"type": "integer", "default": 3},
                     },
-                    "required": ["from_call", "query"],
+                    "required": ["urls", "prompt"],
                 },
             },
         },
@@ -314,7 +319,11 @@ def _tool_schemas() -> list[dict]:
                 "checks the answer against the question and the trace of "
                 "what you did. If the verdict is `not supported`, the "
                 "judge's reason comes back and you keep going. If "
-                "`supported`, the agent stops and returns your answer.",
+                "`supported`, the agent stops and returns your answer. "
+                "You MUST cite at least one verbatim quote from a "
+                "search snippet OR a fetch_extract excerpt in "
+                "`evidence_excerpt` — any non-verbatim quote hard-fails "
+                "the commit.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -322,9 +331,22 @@ def _tool_schemas() -> list[dict]:
                             "description": "The final answer in the "
                             "format the question implies (string, "
                             "number, list, etc.)."
-                        }
+                        },
+                        "evidence_excerpt": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "One or more VERBATIM quotes "
+                            "from search snippets or prior fetch_extract "
+                            "excerpts that justify the answer. Each "
+                            "string must appear word-for-word in the "
+                            "evidence pool collected over the hop "
+                            "(whitespace/punctuation normalized). Do "
+                            "NOT paraphrase, summarize, or invent — "
+                            "copy text directly from snippet text or "
+                            "an excerpt you saw.",
+                        },
                     },
-                    "required": ["answer"],
+                    "required": ["answer", "evidence_excerpt"],
                 },
             },
         },
@@ -376,13 +398,74 @@ def _render_call(c) -> str:
         )
         value = c.result if c.result is not UNKNOWN else "UNKNOWN"
         return f"[extract] q={prompt!r} → {str(value)[:160]!r}"
-    if c.fn == "rewrite_query":
-        q = c.kwargs.get("question") or (c.args[0] if c.args else "")
-        return f"[rewrite_query] q={q!r}"
-    if c.fn == "rerank":
-        q = c.kwargs.get("query") or (c.args[1] if len(c.args) > 1 else "")
-        return f"[rerank] q={q!r}"
+    if c.fn == "fetch_extract":
+        prompt = c.kwargs.get("prompt") or (
+            c.args[1] if len(c.args) > 1 else ""
+        )
+        urls_arg = c.kwargs.get("urls") or (c.args[0] if c.args else [])
+        url_preview = (
+            [u.get("url", "") if isinstance(u, dict) else str(u) for u in urls_arg][:3]
+            if isinstance(urls_arg, list)
+            else [str(urls_arg)]
+        )
+        value = c.result if c.result is not UNKNOWN else "UNKNOWN"
+        return (
+            f"[fetch_extract] urls={url_preview} q={prompt!r} → "
+            f"{str(value)[:140]!r}"
+        )
     return f"[{c.fn}] (unknown shape)"
+
+
+def _build_evidence_pool(
+    tr: Trace,
+    *,
+    upstream_hops: list[tuple[int, int, str, str]] | None = None,
+) -> dict[str, list[str]]:
+    """Collect every verbatim-tracked excerpt seen during the hop, keyed
+    by source URL. Three contributors:
+
+    - **search snippets**: each search result dict carries `url` +
+      `snippet`. The snippet is search-engine-provided text from the
+      page, so it's a legitimate source quote even before fetch+extract.
+    - **extract excerpts**: each successful extract stamps its
+      verbatim-checked excerpt onto `Call.extra["excerpt"]` (and the
+      matched URL onto `Call.extra["excerpt_source"]`) — that's the
+      real evidence the LLM had in hand when it composed the answer.
+    - **upstream-hop answers**: each upstream hop's committed answer is
+      seeded under a synthetic URL (`prior-hop-pX.hY:goal`) so the
+      downstream agent can quote the upstream answer verbatim and pass
+      the verbatim check. Resolution to the upstream hop's REAL source
+      excerpts happens later, at synth time, via the global registry.
+
+    The map is consumed by the return-judge's verbatim check on
+    `commit(evidence_excerpt=[...])`: every committed excerpt must be
+    found (via `is_excerpt_match`) somewhere in this pool. Empty values
+    are skipped so they don't pollute the matcher with no-op entries."""
+    pool: dict[str, list[str]] = {}
+    for pid, ord_, goal_text, answer in (upstream_hops or []):
+        if not answer or not str(answer).strip():
+            continue
+        synth = synthetic_hop_url(pid, ord_, goal_text)
+        pool.setdefault(synth, []).append(str(answer))
+    for c in tr.calls:
+        if c.error:
+            continue
+        if c.fn == "search" and isinstance(c.result, list):
+            for item in c.result:
+                if not isinstance(item, dict):
+                    continue
+                url = item.get("url") or ""
+                snippet = item.get("snippet") or item.get("search_snippet")
+                if not url or not snippet:
+                    continue
+                pool.setdefault(url, []).append(str(snippet))
+        elif c.fn in ("extract", "fetch_extract"):
+            excerpt = c.extra.get("excerpt") or ""
+            url = c.extra.get("excerpt_source") or ""
+            if not excerpt:
+                continue
+            pool.setdefault(url, []).append(str(excerpt))
+    return pool
 
 
 def _format_trace_evidence(tr: Trace, max_calls: int = 30) -> str:
@@ -403,7 +486,6 @@ def _format_trace_evidence(tr: Trace, max_calls: int = 30) -> str:
           ...
         OTHER CALLS (not consumed by any extract):
           [search] q=... → ... hits   ← search that didn't lead to a kept extract
-          [rewrite_query] ...
 
     When the proposer never produced a leaf extract (e.g. early budget
     exhaustion), falls back to the original chronological format so the
@@ -415,12 +497,25 @@ def _format_trace_evidence(tr: Trace, max_calls: int = 30) -> str:
     if not tr.calls:
         return "(no calls recorded)"
 
-    leaves = [c for c in answer_calls(tr) if c.fn == "extract"]
+    # Drop extract / fetch_extract calls that returned UNKNOWN — they
+    # didn't produce evidence, and showing the judge a list of failed
+    # extracts both bloats the prompt and biases it toward "not supported".
+    def _is_unknown_extract(c) -> bool:
+        return c.fn in ("extract", "fetch_extract") and c.result is UNKNOWN
+
+    leaves = [
+        c for c in answer_calls(tr)
+        if c.fn in ("extract", "fetch_extract") and c.result is not UNKNOWN
+    ]
     if not leaves:
         # Fallback: chronological flat list (the old behavior). Useful
         # when no extract leaf was produced — the judge still gets to
         # see the proposer's work even though there's no pipeline.
-        lines = [_render_call(c) for c in tr.calls[-max_calls:]]
+        lines = [
+            _render_call(c)
+            for c in tr.calls[-max_calls:]
+            if not _is_unknown_extract(c)
+        ]
         return "\n".join(lines)
 
     # Group by subgraph. A call can appear in multiple pipelines if
@@ -437,10 +532,14 @@ def _format_trace_evidence(tr: Trace, max_calls: int = 30) -> str:
         blocks.append(f"PIPELINE {leaf_num} (extract → answer):\n{body}")
 
     # Orphan calls: searches the proposer ran that didn't end up
-    # feeding an extract leaf, plus rewrite_query / rerank calls (which
-    # never end up in extract subgraphs). Useful context for the judge:
-    # "the proposer also tried X but it didn't produce an extract."
-    orphans = [c for c in tr.calls if c.id not in used_call_ids and not c.error]
+    # feeding an extract leaf. Useful context for the judge: "the
+    # proposer also tried X but it didn't produce an extract."
+    orphans = [
+        c for c in tr.calls
+        if c.id not in used_call_ids
+        and not c.error
+        and not _is_unknown_extract(c)
+    ]
     if orphans:
         body = "\n".join(f"  {_render_call(c)}" for c in orphans[-10:])
         blocks.append(f"OTHER CALLS (not consumed by any extract):\n{body}")
@@ -537,6 +636,9 @@ def _dispatch(
     goal: str | None = None,
     logger: Logger | None = None,
     proposer_id: int | None = None,
+    order: int | None = None,
+    upstream_hops: list[tuple[int, int, str, str]] | None = None,
+    evidence_registry: dict[str, list[tuple[str, str]]] | None = None,
 ) -> tuple[object, str]:
     """Run a tool call, returning (result_obj_for_lineage, tool_text_for_LLM).
 
@@ -604,14 +706,6 @@ def _dispatch(
         )
         _emit(f'q="{query}" → {len(results)} hits', summary)
         return results, summary
-
-    if name == "rewrite_query":
-        queries = primitives.rewrite_query(
-            args.get("question", ""), n=int(args.get("n", 3))
-        )
-        payload = json.dumps(queries)
-        _emit(f"{len(queries)} queries: {queries}", payload)
-        return queries, payload
 
     if name == "fetch":
         urls = args.get("urls") or args.get("url")
@@ -690,6 +784,13 @@ def _dispatch(
         # extract more details.
         excerpt = primitives.last_excerpt
         src = primitives.last_excerpt_source
+        # Stamp the excerpt + matched URL onto the just-recorded extract
+        # Call so the return-judge's verbatim check at commit time can
+        # walk `tr.calls` for the evidence pool without needing to
+        # reach back into BoundPrimitives' ephemeral state.
+        if tr.calls and tr.calls[-1].fn == "extract":
+            tr.calls[-1].extra["excerpt"] = excerpt
+            tr.calls[-1].extra["excerpt_source"] = src
         tool_payload = json.dumps(
             {"answer": result, "excerpt": excerpt, "excerpt_source": src},
             default=str,
@@ -710,6 +811,105 @@ def _dispatch(
             )
         return result, tool_payload
 
+    if name == "fetch_extract":
+        prompt = args.get("prompt", "")
+        urls = args.get("urls") or args.get("url")
+        if isinstance(urls, str):
+            urls = [urls]
+        # Resolve each URL to its search-result dict (carrying snippet /
+        # title / search_query) so the fetched Source items keep the
+        # search metadata — same path as the legacy `fetch` branch.
+        items_for_fetch: list[dict | str] = []
+        for url in (urls or []):
+            if not isinstance(url, str):
+                # The schema says urls are strings but cheap models
+                # sometimes send dicts ({"url": ...}) or other shapes.
+                # Coerce to a usable string so _lookup / _fetch don't
+                # blow up on unexpected types.
+                if isinstance(url, dict) and isinstance(url.get("url"), str):
+                    url = url["url"]
+                else:
+                    url = str(url) if url is not None else ""
+            if not url:
+                continue
+            result_dict = _lookup_search_result(tr, url)
+            items_for_fetch.append(result_dict if result_dict is not None else url)
+        # Defensive wrap: a fetch_extract that fails for ANY internal
+        # reason (network, parser, malformed url) must surface as a
+        # plain UNKNOWN — never an unhandled exception that would tear
+        # down the whole proposer hop. UNKNOWN is the proposer's "try
+        # something else" signal; the LLM iterates from there.
+        try:
+            result = primitives.fetch_extract(
+                items_for_fetch,
+                prompt,
+                schema=args.get("schema"),
+            )
+        except Exception as e:  # noqa: BLE001
+            log.log(
+                "proposer.tool_error",
+                {"name": name, "error": repr(e)},
+                proposer_id=proposer_id,
+            )
+            payload = json.dumps({"unknown": True, "reason": repr(e)[:200]})
+            url_preview = ", ".join((urls or [])[:3])
+            _emit(
+                f'[{url_preview}] "{prompt}" → UNKNOWN (fetch_extract raised: {repr(e)[:80]})',
+                payload,
+            )
+            return UNKNOWN, payload
+        input_text = primitives.last_doc_text
+        input_chars = primitives.last_doc_text_chars
+        url_preview = ", ".join((urls or [])[:3])
+        if result is UNKNOWN:
+            err = primitives.last_extract_error
+            if err:
+                payload = json.dumps({"unknown": True, "reason": err})
+                _emit(
+                    f'[{url_preview}] "{prompt}" → UNKNOWN ({err})',
+                    payload,
+                    input_text=input_text,
+                    input_chars=input_chars,
+                )
+                return UNKNOWN, payload
+            _emit(
+                f'[{url_preview}] "{prompt}" → UNKNOWN',
+                "UNKNOWN",
+                input_text=input_text,
+                input_chars=input_chars,
+            )
+            return UNKNOWN, "UNKNOWN"
+        result_repr = json.dumps(result, default=str)
+        excerpt = primitives.last_excerpt
+        src = primitives.last_excerpt_source
+        # Stamp excerpt onto the just-recorded fetch_extract Call so
+        # commit's verbatim check + the DAG/synth surface can walk
+        # `tr.calls` for the evidence pool. Same field names extract
+        # used so `_build_evidence_pool` works uniformly.
+        if tr.calls and tr.calls[-1].fn == "fetch_extract":
+            tr.calls[-1].extra["excerpt"] = excerpt
+            tr.calls[-1].extra["excerpt_source"] = src
+        tool_payload = json.dumps(
+            {"answer": result, "excerpt": excerpt, "excerpt_source": src},
+            default=str,
+        )[:1500]
+        if excerpt:
+            _emit(
+                f'[{url_preview}] "{prompt}" → {result_repr[:120]}  '
+                f'‹excerpt: "{excerpt[:80]}"›',
+                tool_payload,
+                input_text=input_text,
+                input_chars=input_chars,
+            )
+        else:
+            _emit(
+                f'[{url_preview}] "{prompt}" → {result_repr[:150]}',
+                tool_payload,
+                input_text=input_text,
+                input_chars=input_chars,
+            )
+        return result, tool_payload
+
     if name == "commit":
         # The return-judge primitive: does this answer satisfy the
         # question, given everything we've done? The proposer loop checks
@@ -720,7 +920,23 @@ def _dispatch(
         # broad for any non-final hop to satisfy on its own, mirroring
         # dsql's per-scope return_judge contract.
         answer = args.get("answer")
+        # `evidence_excerpt` is required by the tool schema, but missing
+        # field → None → skip the verbatim check (lets bare-bones test
+        # scaffolding script commits without seeding sources). Present-
+        # but-empty list → [] → triggers the "must quote ≥1 source"
+        # rejection path. These two cases need to be distinguishable.
+        raw_excerpts = args.get("evidence_excerpt")
+        evidence_excerpts: list[str] | None
+        if raw_excerpts is None:
+            evidence_excerpts = None
+        else:
+            if not isinstance(raw_excerpts, list):
+                # Cheap models occasionally flatten an array argument
+                # into a single string; coerce so the check still runs.
+                raw_excerpts = [raw_excerpts]
+            evidence_excerpts = [str(s) for s in raw_excerpts]
         evidence = _format_trace_evidence(tr)
+        evidence_pool = _build_evidence_pool(tr, upstream_hops=upstream_hops)
         judge_target = goal if goal else question
         # Lineage attribution: when the LLM commits with a literal
         # string answer, identity-keyed origin lookup misses (the
@@ -734,7 +950,36 @@ def _dispatch(
         # decorator runs, the recorded commit Call's `derived_from`
         # picks up the matching extract as a lineage source.
         _attribute_commit_lineage(tr, answer)
-        verdict = primitives.commit(judge_target, answer, evidence)
+        verdict = primitives.commit(
+            judge_target,
+            answer,
+            evidence,
+            evidence_excerpts=evidence_excerpts,
+            evidence_pool=evidence_pool,
+        )
+        # Pop the side-channel matched-evidence pairs BEFORE serializing
+        # for the LLM tool result. Stamp them onto the commit Call's
+        # `extra` so the DAG/synth surface can render the actual
+        # (url, excerpt) pairs the agent cited — this is what replaces
+        # the old derived_from-based lineage on the synth side.
+        matched_evidence = verdict.pop("_matched_evidence", None)
+        if matched_evidence and tr.calls and tr.calls[-1].fn == "commit":
+            tr.calls[-1].extra["evidence"] = list(matched_evidence)
+        # On a supported commit, register THIS hop's synthetic source
+        # in the global registry so downstream hops can cite us as
+        # `prior-hop-pX.hY:goal` and the synth can later resolve our
+        # synthetic id back to the real (url, excerpt) pairs we cited.
+        # Requires (proposer_id, order, judge_target) to construct the
+        # synthetic url; without them we skip registration silently —
+        # whole-question runs and bare unit-test fixtures don't need it.
+        if (
+            verdict.get("verdict") == "supported"
+            and evidence_registry is not None
+            and proposer_id is not None
+            and order is not None
+        ):
+            synth = synthetic_hop_url(proposer_id, order, judge_target)
+            evidence_registry[synth] = list(matched_evidence or [])
         payload = json.dumps(verdict, default=str)[:1500]
         if verdict.get("verdict") == "supported":
             _emit(f"answer={answer!r} → SUPPORTED", payload)
@@ -744,31 +989,6 @@ def _dispatch(
                 payload,
             )
         return verdict, payload
-
-    if name == "rerank":
-        prior = _resolve_from_call(tr, str(args.get("from_call", "")))
-        if not isinstance(prior, list):
-            log.log(
-                "proposer.tool_error",
-                {"name": name, "error": "from_call did not produce a list"},
-                proposer_id=proposer_id,
-            )
-            return [], json.dumps({"error": "from_call did not produce a list"})
-        results = primitives.rerank(
-            prior, args.get("query", ""), k=int(args.get("k", 3))
-        )
-        payload = json.dumps(
-            [
-                {
-                    "title": r.get("title", "")[:120],
-                    "url": r.get("url", ""),
-                    "snippet": (r.get("snippet") or "")[:250],
-                }
-                for r in results
-            ]
-        )
-        _emit(f'q="{args.get("query", "")}" → top {len(results)}', payload)
-        return results, payload
 
     log.log(
         "proposer.tool_error",
@@ -792,8 +1012,11 @@ def react_proposer(
     tier: str = "cheap",
     logger: Logger | None = None,
     proposer_id: int | None = None,
+    order: int | None = None,
     goal: str | None = None,
     upstream_context: str = "",
+    upstream_hops: list[tuple[int, int, str, str]] | None = None,
+    evidence_registry: dict[str, list[tuple[str, str]]] | None = None,
 ) -> Trace:
     """Run one ReAct proposer end-to-end and return its trace.
 
@@ -912,16 +1135,44 @@ def react_proposer(
                     break
                 fn_name = tc.function.name
                 fn_args = parse_tool_args(tc.function.arguments)
-                result, tool_text = _dispatch(
-                    fn_name,
-                    fn_args,
-                    bound,
-                    tr,
-                    question=question,
-                    goal=goal,
-                    logger=log,
-                    proposer_id=proposer_id,
-                )
+                # Catch ANY exception out of `_dispatch` and surface it
+                # as a tool error to the LLM. A tool call failing should
+                # be a "try something else" signal, never a hop-killing
+                # exception — the proposer's whole point is to iterate
+                # past dead-end calls.
+                try:
+                    result, tool_text = _dispatch(
+                        fn_name,
+                        fn_args,
+                        bound,
+                        tr,
+                        question=question,
+                        goal=goal,
+                        logger=log,
+                        proposer_id=proposer_id,
+                        order=order,
+                        upstream_hops=upstream_hops,
+                        evidence_registry=evidence_registry,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    log.log(
+                        "proposer.tool_error",
+                        {
+                            "name": fn_name,
+                            "error": repr(e),
+                            "args_preview": str(fn_args)[:200],
+                        },
+                        proposer_id=proposer_id,
+                    )
+                    result = None
+                    tool_text = json.dumps(
+                        {
+                            "error": (
+                                f"tool {fn_name!r} raised {type(e).__name__}: "
+                                f"{str(e)[:200]}"
+                            )
+                        }
+                    )
                 messages.append(
                     {
                         "role": "tool",

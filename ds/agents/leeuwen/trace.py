@@ -33,6 +33,12 @@ class Call:
     derived_from: list[str]  # call_ids whose results flowed in
     elapsed_ms: float
     error: str | None = None
+    # Side-channel for primitive-specific metadata that doesn't fit args /
+    # result. Currently used by extract to record the verbatim excerpt
+    # and matched source URL, so the return-judge can verify commit
+    # `evidence_excerpt` strings against the pool of search snippets +
+    # extract excerpts collected over the hop.
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -312,7 +318,9 @@ def answer_calls(trace: Trace) -> list[Call]:
     leaves = [
         c
         for c in trace.calls
-        if c.id not in consumed and c.fn == "extract" and c.error is None
+        if c.id not in consumed
+        and c.fn in ("extract", "fetch_extract")
+        and c.error is None
     ]
     if leaves:
         return leaves
