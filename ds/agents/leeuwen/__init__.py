@@ -10,7 +10,7 @@ Per question:
    in that perturbation only. Each hop sees the prior hops' answers
    as upstream context.
 3. **Reconcile** — per-hop ``JobResult``s accumulate into a single
-   merged hop DAG (via ``derived_from`` lineage extraction + goal-
+   merged hop DAG (cited-evidence extraction from each commit + goal-
    similarity merging across perturbations).
 4. **Judge** — the judge reads the DAG. Confident → return its
    answer and terminate. Not confident → it picks up to N frontier

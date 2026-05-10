@@ -9,10 +9,9 @@ The flow is intentionally short and per-hop:
     ├─ extract_hop_members(job_results)
     │    └─ for each successful job:
     │       ├─ find the supported commit call
-    │       ├─ compute_hop_lineage(trace, commit) — derived_from
-    │       │    closure filtered to {search, fetch, extract}, with
-    │       │    a surrogate fallback when commit's lineage is broken
-    │       └─ HopMember(perturbation_id, order, goal, value, lineage, ...)
+    │       ├─ pull the cited (url, excerpt) evidence from the commit's
+    │       │    `Call.extra` — the agent's self-reported provenance
+    │       └─ HopMember(perturbation_id, order, goal, value, evidence, ...)
     ├─ merge_by_goal(members, embed_fn) — semantic clustering
     └─ wire_parents — hop N's parent is hop N-1 in the same perturbation
 """
@@ -25,8 +24,7 @@ import uuid
 from collections import Counter
 from typing import Any, Callable
 
-from ..primitives import UNKNOWN
-from ..trace import Call, Trace, subgraph_for
+from ..trace import Call, Trace
 from .types import HopDAG, HopMember, HopNode, MemberKey
 
 GOAL_SIMILARITY_THRESHOLD = 0.75
@@ -79,15 +77,12 @@ def _member_from_trace(
     if commit is None:
         return None
     committed = _committed_value(commit)
-    lineage, is_surrogate = compute_hop_lineage(trace, commit)
     evidence = _commit_evidence(commit)
     return HopMember(
         perturbation_id=pid,
         order=order,
         goal=goal,
         committed_value=committed,
-        lineage=lineage,
-        is_surrogate=is_surrogate,
         evidence=evidence,
         starting_member_key=starting_member_key,
     )
@@ -147,69 +142,6 @@ def _committed_value(commit: Call) -> Any:
     if commit.args and commit.args[0] not in (None, ""):
         return commit.args[0]
     return None
-
-
-def _is_useless_extract(c: Call) -> bool:
-    """An extract / fetch_extract call is useless when its result is
-    the ``UNKNOWN`` sentinel — the LLM tried, the source didn't have
-    the answer, and the call contributes nothing to the eventual
-    committed value. These calls pollute lineage if kept; the operator
-    wants to see only the extracts that actually produced facts."""
-    return c.fn in ("extract", "fetch_extract") and c.result is UNKNOWN
-
-
-def compute_hop_lineage(trace: Trace, commit: Call) -> tuple[tuple[Call, ...], bool]:
-    """Return ``(lineage, is_surrogate)``. The lineage is the ordered
-    sequence of search/fetch/extract calls that produced the committed
-    value.
-
-    **Primary path**: walk ``derived_from`` transitively from the
-    commit and keep successful search/fetch/extract calls. This works
-    when the LLM passed extract results into commit (lineage was
-    inferred via the @traced ``_origin`` map). Extracts whose result
-    is :data:`UNKNOWN` are dropped — the LLM tried that source, didn't
-    find the answer, and kept iterating; those calls don't belong in
-    the lineage that produced the committed value.
-
-    **Surrogate path**: when the primary chain has no useful extract,
-    collect every successful, non-UNKNOWN search/fetch/extract call
-    between the most recent failed-or-UNKNOWN extract and the commit.
-    Failed and UNKNOWN extracts both mark dead-end exploration; calls
-    after the most recent dead end are part of the eventual successful
-    path. ``is_surrogate=True`` so the operator can tell which path
-    produced this lineage."""
-    primary_ids = {c.id for c in subgraph_for(trace, commit.id)}
-    primary = [
-        c
-        for c in trace.calls
-        if c.id in primary_ids
-        and c.fn in ("search", "fetch", "extract", "fetch_extract")
-        and not c.error
-        and not _is_useless_extract(c)
-    ]
-    if any(c.fn in ("extract", "fetch_extract") for c in primary):
-        return tuple(primary), False
-
-    # Surrogate fallback — find the last failed-or-UNKNOWN extract,
-    # return all successful, non-UNKNOWN search/fetch/extract calls
-    # after it (and before the commit).
-    commit_idx = next((i for i, c in enumerate(trace.calls) if c.id == commit.id), -1)
-    if commit_idx < 0:
-        return (), True
-    last_dead_end_idx = -1
-    for i in range(commit_idx - 1, -1, -1):
-        c = trace.calls[i]
-        if c.fn in ("extract", "fetch_extract") and (c.error or _is_useless_extract(c)):
-            last_dead_end_idx = i
-            break
-    surrogate = [
-        c
-        for c in trace.calls[last_dead_end_idx + 1 : commit_idx]
-        if c.fn in ("search", "fetch", "extract", "fetch_extract")
-        and not c.error
-        and not _is_useless_extract(c)
-    ]
-    return tuple(surrogate), True
 
 
 # ── Goal-similarity merging ───────────────────────────────────────────
@@ -483,7 +415,6 @@ def build_hop_dag(
 __all__ = [
     "build_hop_dag",
     "extract_hop_members",
-    "compute_hop_lineage",
     "merge_by_goal",
     "GOAL_SIMILARITY_THRESHOLD",
 ]

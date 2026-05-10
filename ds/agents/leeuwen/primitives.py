@@ -748,7 +748,7 @@ class BoundPrimitives:
             "quote is about Charon, not Pluto`, `question asks for a "
             "year, answer is a person's name`) so the agent can pivot."
         )
-        evidence_block = evidence.strip() or "(no evidence trace provided)"
+        del evidence  # accepted for backwards compat; no longer surfaced.
         if matched_pairs:
             excerpts_block = "\n".join(
                 f"  [{i+1}] from {url or '(unknown source)'}: {ex!r}"
@@ -763,8 +763,7 @@ class BoundPrimitives:
         user = (
             f"QUESTION:\n{question}\n\n"
             f"ANSWER:\n{answer}\n\n"
-            f"CITED EXCERPTS (verbatim, with source URL):\n{excerpts_block}\n\n"
-            f"EVIDENCE TRACE (for context):\n{evidence_block}"
+            f"CITED EXCERPTS (verbatim, with source URL):\n{excerpts_block}"
         )
         resp = self.llm.chat(
             [

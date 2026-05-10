@@ -156,8 +156,7 @@ def test_extract_event_includes_cropped_input_preview():
     # Pre-populate a fetch result so extract can resolve from_call.
     src = Sources(items=[{"url": "https://wiki/pluto", "body": "Pluto is a dwarf planet."}])
     tr.calls.append(
-        Call(id="f1", fn="fetch", args=(), kwargs={}, result=src,
-             derived_from=[], elapsed_ms=0)
+        Call(id="f1", fn="fetch", args=(), kwargs={}, result=src, elapsed_ms=0)
     )
     _dispatch(
         "extract",

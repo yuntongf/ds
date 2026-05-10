@@ -1,7 +1,8 @@
 """Public API for the hop-centric reconciler.
 
 End-to-end: take per-hop ``JobResult``s from the executor, build one
-``HopMember`` per successful commit (with its filtered lineage), merge
+``HopMember`` per successful commit (with its cited evidence — the
+(url, excerpt) pairs the agent self-reported at commit time), merge
 members across perturbations by goal similarity into ``HopNode``s,
 return the resulting ``HopDAG``. The synthesizer consumes the DAG
 directly — no analyzer step.
@@ -15,7 +16,7 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from ..logger import Logger, NullLogger
-from .dag import build_hop_dag, compute_hop_lineage, extract_hop_members, merge_by_goal
+from .dag import build_hop_dag, extract_hop_members, merge_by_goal
 from .types import HopDAG, HopMember, HopNode
 
 
@@ -132,7 +133,6 @@ __all__ = [
     "reconcile_traces",
     "build_hop_dag",
     "extract_hop_members",
-    "compute_hop_lineage",
     "merge_by_goal",
     "HopDAG",
     "HopNode",

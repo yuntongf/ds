@@ -16,7 +16,6 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from ..trace import Call
 
 # A member key uniquely identifies one ``HopMember`` across the entire
 # run by its (perturbation_id, order) pair. These keys are stable across
@@ -55,22 +54,16 @@ class HopMember:
     successfully committed, and the verbatim ``evidence`` (URL +
     excerpt pairs) the agent cited at commit time.
 
-    ``evidence`` is the operative provenance for the synth: it's what
-    the agent said justified the answer, sourced from search snippets
-    the verbatim check already validated. Empty tuple when the
-    proposer didn't pass ``evidence_excerpt`` (legacy / test fixtures).
-
-    ``lineage`` and ``is_surrogate`` remain for now as a low-signal
-    structural breadcrumb (which search calls were on the derivation
-    chain) but are NOT shown to the synth — the cited excerpts are
-    the source of truth."""
+    ``evidence`` is the sole provenance signal: it's what the agent
+    said justified the answer, sourced from search snippets / extract
+    excerpts the verbatim check already validated upstream. Empty
+    tuple when the proposer didn't pass ``evidence_excerpt`` (legacy
+    or test fixtures)."""
 
     perturbation_id: int
     order: int
     goal: str
     committed_value: Any
-    lineage: tuple[Call, ...]
-    is_surrogate: bool
     evidence: tuple[tuple[str, str], ...] = ()
     # Member-key anchor for re-rooted plans. When the judge picked a
     # frontier and the planner extended from it, this is the
