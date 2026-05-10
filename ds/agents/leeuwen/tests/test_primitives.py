@@ -485,6 +485,99 @@ def test_fetch_extract_skips_unhashable_url_items():
     assert fetcher.calls == []
 
 
+# ── python (safe-eval) primitive ──
+
+
+def test_python_arithmetic():
+    p = _bundle()
+    bound = p.bind(budget=Budget())
+    assert bound.python("3 + 5 * 2") == 13
+    assert bound.python("(2023 - 2021) * 100") == 200
+    assert bound.python("round(3.14159, 2)") == 3.14
+
+
+def test_python_aggregates_over_lists():
+    p = _bundle()
+    bound = p.bind(budget=Budget())
+    assert bound.python("sum([3, 5, 7, 11])") == 26
+    assert bound.python("max([2014, 2016, 2018, 2012])") == 2018
+    assert bound.python("min([2014, 2016, 2018, 2012])") == 2012
+    assert bound.python("len(['a', 'b', 'c'])") == 3
+    assert bound.python(
+        "sorted(['Iceland', 'Sweden', 'Ireland'])"
+    ) == ["Iceland", "Ireland", "Sweden"]
+
+
+def test_python_math_and_statistics_modules_available():
+    p = _bundle()
+    bound = p.bind(budget=Budget())
+    assert bound.python("math.sqrt(16)") == 4.0
+    assert bound.python("statistics.median([10, 20, 30, 40, 50])") == 30
+
+
+def test_python_comprehensions_allowed():
+    """List / set / dict comprehensions are pure expressions and
+    routinely useful for filtering committed values."""
+    p = _bundle()
+    bound = p.bind(budget=Budget())
+    out = bound.python(
+        "[x for x in [3, -1, 7, -2, 4] if x > 0]"
+    )
+    assert out == [3, 7, 4]
+
+
+def test_python_rejects_statements():
+    p = _bundle()
+    bound = p.bind(budget=Budget())
+    # `import` and assignment are statements, not expressions — caught
+    # at the ast.parse(mode="eval") layer.
+    import pytest
+    with pytest.raises(ValueError, match="not a valid expression"):
+        bound.python("import os")
+    with pytest.raises(ValueError, match="not a valid expression"):
+        bound.python("x = 5")
+
+
+def test_python_rejects_dunder_attribute_access():
+    """Block the classic `().__class__.__base__.__subclasses__()`
+    escape route through restricted builtins."""
+    p = _bundle()
+    bound = p.bind(budget=Budget())
+    import pytest
+    with pytest.raises(ValueError, match="dunder"):
+        bound.python("().__class__")
+
+
+def test_python_rejects_calls_to_unsafe_builtins():
+    """`open`, `exec`, `eval`, etc. are not in the whitelist — calling
+    them raises NameError inside the restricted globals, which our
+    wrapper surfaces as a ValueError runtime error."""
+    p = _bundle()
+    bound = p.bind(budget=Budget())
+    import pytest
+    with pytest.raises(ValueError, match="runtime error"):
+        bound.python("open('/etc/passwd')")
+
+
+def test_python_caps_expression_complexity():
+    """A pathologically nested expression is rejected pre-eval."""
+    p = _bundle()
+    bound = p.bind(budget=Budget())
+    # 300+ nodes — way over the 200 cap.
+    expr = "+".join(["1"] * 300)
+    import pytest
+    with pytest.raises(ValueError, match="too complex"):
+        bound.python(expr)
+
+
+def test_python_empty_expression_errors():
+    p = _bundle()
+    bound = p.bind(budget=Budget())
+    import pytest
+    with pytest.raises(ValueError, match="empty"):
+        bound.python("")
+
+
 # ── commit (return_judge) primitive ──
 
 

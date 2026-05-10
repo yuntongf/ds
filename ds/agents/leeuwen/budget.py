@@ -14,10 +14,10 @@ from dataclasses import dataclass, field
 
 @dataclass
 class Budget:
-    max_steps: int = 30
+    max_steps: int = 50
     max_searches: int = 30
-    max_fetches: int = 20
-    max_tokens: int = 500_000
+    max_fetches: int = 30
+    max_tokens: int = 800_000
     max_seconds: float = 120.0
 
     steps_used: int = field(default=0)

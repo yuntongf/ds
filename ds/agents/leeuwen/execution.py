@@ -32,7 +32,7 @@ from typing import Callable
 from .budget import Budget
 from .llm import LLMClient
 from .logger import Logger, NullLogger, perturbation_scope
-from .planning import Job, Plan, StartingContext
+from .planning import Job, Plan, StartingContext, UpstreamHopRef
 from .primitives import PrimitiveSet
 from .proposer import react_proposer
 from .trace import Trace
@@ -42,13 +42,6 @@ from .trace import Trace
 # pairs may themselves contain synthetic hop URLs — the synth resolves
 # the chain recursively to surface real source provenance.
 EvidenceRegistry = dict[str, list[tuple[str, str]]]
-
-
-# Structured upstream-hop reference — what `_run_perturbation` knows
-# about each completed upstream hop in the chain. The tuple shape lets
-# callers seed downstream evidence pools with synthetic URLs without
-# needing the heavier `JobResult` import.
-UpstreamHopRef = tuple[int, int, str, str]  # (perturbation_id, order, goal, answer)
 
 
 @dataclass
@@ -76,35 +69,43 @@ def _format_upstream(
     *,
     starting_contexts: tuple[StartingContext, ...] = (),
 ) -> str:
-    """Render completed-job answers as a value-bearing block for the
-    next hop's proposer prompt.
+    """Render every previously-resolved sub-answer as a single flat list
+    of ``### <goal>\\nAnswer: <value>`` blocks for the next hop's proposer
+    prompt.
 
-    Style cribbed from ``dsql/interpreter.py:1262-1281``'s parent-history
-    pattern, but value-bearing (the next hop needs the actual prior
-    answers to chain on). Skips cancelled and failed jobs — the failure
-    cascade means a cancelled job's downstream peers won't run anyway,
-    and a failed job has no answer to share.
+    Two source kinds funnel through here, BOTH rendered identically so
+    the downstream proposer can't (and shouldn't) tell them apart —
+    they're all "previously-resolved sub-questions you should treat as
+    given":
 
-    When ``starting_contexts`` is non-empty (the plan was re-rooted at
-    one or more DAG nodes the judge picked — single-anchor extension or
-    fan-in), prepend each anchor as a "known fact" block. Multiple
-    anchors render as a numbered FACT list so the agent (and the
-    planner's RECONCILE prompt) can refer to each unambiguously. The
-    blocks are always emitted first; subsequent in-perturbation answers
-    stack on top as additional hops."""
+    1. ``starting_contexts`` — frontier anchors from a previous iteration
+       (single-anchor extension or fan-in). Emitted first.
+    2. ``completed`` — in-plan hops at lower orders within this same
+       perturbation. Emitted next, in chronological order.
+
+    Skips cancelled and failed jobs — the failure cascade means a
+    cancelled job's downstream peers won't run anyway, and a failed job
+    has no answer to share."""
+    def _render_block(
+        goal: str,
+        answer: str,
+        evidence: tuple[tuple[str, str], ...],
+    ) -> str:
+        lines = [f"### {goal}", f"Answer: {answer}"]
+        if evidence:
+            lines.append("Sources (cited at commit time; quotable verbatim):")
+            for url, excerpt in evidence:
+                src = url or "(unknown source)"
+                # Truncate long excerpts so the upstream block stays
+                # readable — the full text is still in the verbatim
+                # pool so the agent can quote any of it.
+                snip = excerpt if len(excerpt) <= 240 else excerpt[:240] + "…"
+                lines.append(f"  - {src}: {snip!r}")
+        return "\n".join(lines)
+
     blocks: list[str] = []
-    if len(starting_contexts) == 1:
-        sc = starting_contexts[0]
-        blocks.append(
-            f"### Known fact (from prior research; goal: {sc.goal})\n"
-            f"Answer: {sc.value}"
-        )
-    elif len(starting_contexts) > 1:
-        lines = ["### Known facts (from prior research)"]
-        for i, sc in enumerate(starting_contexts, start=1):
-            lines.append(f"FACT {i} (goal: {sc.goal}):")
-            lines.append(f"  Answer: {sc.value}")
-        blocks.append("\n".join(lines))
+    for sc in starting_contexts:
+        blocks.append(_render_block(sc.goal, sc.value, sc.evidence))
     for r in completed:
         if r.status != "ok" or r.trace is None:
             continue
@@ -112,8 +113,7 @@ def _format_upstream(
         if not isinstance(answer, str):
             answer = str(answer)
         blocks.append(
-            f"### Hop {r.job.order} (goal: {r.job.goal})\n"
-            f"Answer: {answer}"
+            _render_block(r.job.goal, answer, _evidence_from_trace(r.trace))
         )
     return "\n\n".join(blocks)
 
@@ -194,20 +194,64 @@ def _run_job(
 # ── Per-perturbation orchestration ──────────────────────────────────────
 
 
+def _evidence_from_trace(trace: Trace) -> tuple[tuple[str, str], ...]:
+    """Pull the cited (url, excerpt) pairs the supported commit stamped
+    onto ``Call.extra["evidence"]`` during dispatch. Empty tuple when
+    no supported commit exists or the dispatcher didn't stamp anything."""
+    for c in trace.calls:
+        if c.fn != "commit" or c.error:
+            continue
+        if not (
+            isinstance(c.result, dict)
+            and c.result.get("verdict") == "supported"
+        ):
+            continue
+        raw = c.extra.get("evidence") if hasattr(c, "extra") else None
+        if not raw:
+            return ()
+        out: list[tuple[str, str]] = []
+        for item in raw:
+            if (
+                isinstance(item, (list, tuple))
+                and len(item) == 2
+                and isinstance(item[0], str)
+                and isinstance(item[1], str)
+            ):
+                out.append((item[0], item[1]))
+        return tuple(out)
+    return ()
+
+
 def _build_upstream_hops(
     completed: list[JobResult],
     *,
     starting_contexts: tuple[StartingContext, ...] = (),
 ) -> list[UpstreamHopRef]:
-    """Same chain `_format_upstream` renders, but as structured tuples
-    so the proposer can seed its evidence pool with synthetic-URL
-    entries (one per upstream hop's committed answer). Every anchor in
-    ``starting_contexts`` becomes its own seed entry, so the downstream
-    agent can quote any of them verbatim."""
+    """Structured upstream-hop refs covering both frontier anchors
+    (``starting_contexts``) and in-plan completed hops. Each entry
+    carries the answer string AND the cited (url, excerpt) evidence
+    pairs the hop self-reported at commit time. The proposer uses
+    these for two things:
+
+    1. Render them into the user-message `## Established sub-answers`
+       block so the downstream agent can read both the resolved value
+       AND the source quotes the upstream hop relied on.
+    2. Seed the verbatim-check pool with the answer (under a synthetic
+       hop URL) AND the cited excerpts (under their real source URLs)
+       so the downstream agent can quote either in its own commit
+       ``evidence_excerpt``."""
     out: list[UpstreamHopRef] = []
     for sc in starting_contexts:
         pid, order = sc.member_key
-        out.append((pid, order, sc.goal, sc.value))
+        out.append(
+            UpstreamHopRef(
+                perturbation_id=pid,
+                order=order,
+                goal=sc.goal,
+                answer=sc.value,
+                evidence=sc.evidence,
+            )
+        )
     for r in completed:
         if r.status != "ok" or r.trace is None:
             continue
@@ -216,7 +260,15 @@ def _build_upstream_hops(
             answer = str(answer)
         if not answer.strip():
             continue
-        out.append((r.job.perturbation_id, r.job.order, r.job.goal, answer))
+        out.append(
+            UpstreamHopRef(
+                perturbation_id=r.job.perturbation_id,
+                order=r.job.order,
+                goal=r.job.goal,
+                answer=answer,
+                evidence=_evidence_from_trace(r.trace),
+            )
+        )
     return out
 
 

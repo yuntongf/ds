@@ -61,9 +61,13 @@ invent values.
 CASE B — NOT CONFIDENT
 If no leaf gives a usable final answer, OR a critical reasoning step \
 is missing, OR the evidence is too thin to trust, pick up to \
-N_FRONTIERS frontier-picks. Each pick names ONE OR MORE member ids \
-that the next iteration will start from, plus a HINT for that pick. \
-Return:
+N_FRONTIERS frontier-picks. N_FRONTIERS is the exact perturbation \
+budget for the NEXT iteration — each pick becomes one parallel \
+research thread. The schedule decreases by one each iteration (with \
+a floor of 2), so this number gets tighter as iterations progress; \
+spend the slots on what's most likely to close the gap. Each pick \
+names ONE OR MORE member ids that the next iteration will start \
+from, plus a HINT for that pick. Return:
   {"confident": false, "answer": null, "reasoning": "<one short \
 sentence>", "frontiers": [{"member_ids": ["p<pid>.h<order>", ...], \
 "hint": "<imperative, ≤30 words>", "reason": "<one short sentence>"}, \
@@ -98,9 +102,10 @@ Cheap models lose track of many facts at once.
 not the full question — extending it means follow-up hops.
 - A middle-depth or root member can be a frontier when its downstream \
 chain went off-topic — extending re-explores from that depth.
-- Allocate frontier-pick slots like a budget. You have N_FRONTIERS \
-slots; each slot becomes one parallel perturbation in the next \
-iteration. Spread slots across members when several look promising; \
+- Allocate frontier-pick slots like a budget. You have EXACTLY \
+N_FRONTIERS slots for the next iteration (decreasing each round, \
+floor of 2); each slot becomes one parallel perturbation. Spread \
+slots across members when several look promising; \
 spend multiple slots on the same anchor only with substantively \
 different hints.
 

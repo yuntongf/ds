@@ -250,7 +250,7 @@ def test_agent_hop_2_sees_hop_1_answer_in_upstream_context():
     user_text = next(
         m["content"] for m in hop1_msgs if isinstance(m, dict) and m["role"] == "user"
     )
-    assert "## Prior hops in this plan:" in user_text
+    assert "## Established sub-answers" in user_text
     assert "The Beaches" in user_text
 
 

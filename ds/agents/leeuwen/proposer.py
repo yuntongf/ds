@@ -20,6 +20,7 @@ from typing import Any
 from .budget import Budget
 from .llm import LLMClient, message_to_dict, parse_tool_args
 from .logger import Logger, NullLogger, proposer_scope
+from .planning import UpstreamHopRef
 from .primitives import (
     UNKNOWN,
     BoundPrimitives,
@@ -57,13 +58,20 @@ PROPOSER_SYSTEM = """\
 You are a research agent. Plan, gather evidence, then answer.
 
 == TOOLS ==
-Two evidence-gathering tools, plus `commit` to finish:
+Three tools, plus `commit` to finish:
   - `search(query)` — returns title/url/snippet for each hit.
   - `fetch_extract(urls=[...], prompt="...")` — fetches the page
     bodies AND runs an extract in one call. Returns
     {answer, excerpt, excerpt_source} where the excerpt is verbatim-
     verified against the page bodies. Use when search snippets are
     on-topic but don't carry the fact you need.
+  - `python(code="<expression>")` — evaluate a single Python
+    expression. Use for arithmetic, aggregation, ranking, and list
+    composition over facts you've already gathered (e.g. `sum([...])`,
+    `max([...])`, `sorted([...])`, `len([...])`,
+    `statistics.median([...])`, `round(x * y, 2)`). Cheap models
+    consistently botch math in their head; Python is deterministic.
+    Safe surface only — no imports, no I/O, no statements.
 
 There is NO bare `fetch` or `extract`, NO `rerank`, NO `rewrite_query`.
 Pages fetched by `fetch_extract` are CACHED per-URL within this hop,
@@ -158,28 +166,40 @@ already decomposed the question — your job is to answer YOUR HOP only, \
 not the root question. Do NOT re-decompose; answer the hop directly.
 
 == TOOLS ==
-Two evidence-gathering tools, plus `commit` to finish:
+Three tools, plus `commit` to finish:
   - `search(query)` — returns title/url/snippet for each hit.
   - `fetch_extract(urls=[...], prompt="...")` — fetches page bodies \
 AND extracts in one call. Returns {answer, excerpt, excerpt_source} \
 where the excerpt is verbatim-verified against the body. Use when \
 snippets don't carry the fact.
+  - `python(code="<expression>")` — evaluate a single Python \
+expression for arithmetic, aggregation, ranking, list composition \
+(e.g. `sum([...])`, `max([...])`, `sorted([...])`, `len([...])`, \
+`statistics.median([...])`, `round(x * y, 2)`). Use this instead of \
+doing math in your head. Safe surface only — no imports, no I/O, \
+no statements. `math` and `statistics` modules available by name.
 
 No bare `fetch`/`extract`, no `rerank`, no `rewrite_query`. Pages \
 are CACHED per-URL within this hop, so a second `fetch_extract` on \
 the same URL with a different prompt is free.
 
-== UPSTREAM HOPS ==
-The user message includes a `## Prior hops in this plan:` block (when \
-non-empty) with the answers from upstream hops. Use those answers as \
-GIVEN — they were already validated by their own return-judge. Don't \
-re-derive them; build on them.
+== ESTABLISHED SUB-ANSWERS ==
+The user message includes an `## Established sub-answers:` block (when \
+non-empty) with previously-resolved sub-questions, their committed \
+values, AND the (source URL, verbatim excerpt) pairs each upstream \
+hop cited at commit time. Use those answers as GIVEN — they were \
+already validated by their own return-judge. Don't re-derive them; \
+build on them.
 
-You MAY quote a prior hop's answer string verbatim in your final \
-`commit(evidence_excerpt=[...])` — it counts as a source. The system \
-auto-attributes upstream-hop quotes to the originating hop and \
-resolves them to real source URLs at synthesis time, so you don't \
-need to re-search for facts an upstream hop already established.
+You MAY quote any established sub-answer's VALUE verbatim in your \
+final `commit(evidence_excerpt=[...])` — it counts as a source. You \
+may ALSO quote any of the `Sources` excerpts listed under an upstream \
+sub-answer (those are the real source quotes the upstream hop cited; \
+they live in the verbatim pool under their real URLs and resolve to \
+real provenance at synthesis time). This is especially useful for \
+RECONCILE hops that want to re-verify an upstream value against its \
+original source, or any hop that wants to cite the same evidence an \
+upstream hop already established without re-searching.
 
 == SEARCH ==
 Queries: 2-4 keywords. Names, dates, distinctive terms. No question \
@@ -314,6 +334,38 @@ def _tool_schemas() -> list[dict]:
         {
             "type": "function",
             "function": {
+                "name": "python",
+                "description": "Evaluate a single Python EXPRESSION for "
+                "arithmetic, aggregation, or list composition over "
+                "facts you've already gathered. Use this instead of "
+                "doing math in your head — cheap models are unreliable "
+                "with counting / averaging / ranking, and Python is "
+                "deterministic. Examples: `sum([3, 5, 7, 11])`, "
+                "`max([2014, 2016, 2018])`, `sorted(['Iceland', "
+                "'Sweden', 'Ireland'])`, `len(['a','b','c'])`, "
+                "`statistics.median([10, 20, 30, 40])`, "
+                "`round(1.303 * 10**22, 2)`. SAFE SURFACE ONLY: no "
+                "imports, no I/O, no statements, no attribute access "
+                "on dunders. `math` and `statistics` modules are "
+                "available by name. Returns the evaluated value; "
+                "errors come back as a tool error and you keep going.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "code": {
+                            "type": "string",
+                            "description": "A single Python expression "
+                            "to evaluate. Not a statement or script — "
+                            "just an expression that produces a value.",
+                        },
+                    },
+                    "required": ["code"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "commit",
                 "description": "Deliver the FINAL answer. A return-judge "
                 "checks the answer against the question and the trace of "
@@ -383,10 +435,10 @@ def _lookup_search_result(tr: Trace, url: str) -> dict | None:
 def _build_evidence_pool(
     tr: Trace,
     *,
-    upstream_hops: list[tuple[int, int, str, str]] | None = None,
+    upstream_hops: list[UpstreamHopRef] | None = None,
 ) -> dict[str, list[str]]:
     """Collect every verbatim-tracked excerpt seen during the hop, keyed
-    by source URL. Three contributors:
+    by source URL. Four contributors:
 
     - **search snippets**: each search result dict carries `url` +
       `snippet`. The snippet is search-engine-provided text from the
@@ -395,22 +447,37 @@ def _build_evidence_pool(
       verbatim-checked excerpt onto `Call.extra["excerpt"]` (and the
       matched URL onto `Call.extra["excerpt_source"]`) — that's the
       real evidence the LLM had in hand when it composed the answer.
-    - **upstream-hop answers**: each upstream hop's committed answer is
-      seeded under a synthetic URL (`prior-hop-pX.hY:goal`) so the
-      downstream agent can quote the upstream answer verbatim and pass
-      the verbatim check. Resolution to the upstream hop's REAL source
-      excerpts happens later, at synth time, via the global registry.
+    - **upstream-hop answers**: each upstream entry's committed value
+      is seeded under a synthetic URL (`prior-hop-pX.hY:goal`) so the
+      downstream agent can quote the upstream answer verbatim. The
+      synthetic URL gets resolved to real source URLs at synth time
+      via the global registry.
+    - **upstream-hop cited excerpts**: each upstream entry also carries
+      the (real_url, excerpt) pairs it cited at commit time. Those
+      pairs are seeded under their REAL URLs, so the downstream agent
+      can quote the upstream's actual source quotes directly — useful
+      for RECONCILE hops and any hop that wants to re-verify an
+      upstream value against its original source.
 
     The map is consumed by the return-judge's verbatim check on
     `commit(evidence_excerpt=[...])`: every committed excerpt must be
     found (via `is_excerpt_match`) somewhere in this pool. Empty values
     are skipped so they don't pollute the matcher with no-op entries."""
     pool: dict[str, list[str]] = {}
-    for pid, ord_, goal_text, answer in (upstream_hops or []):
-        if not answer or not str(answer).strip():
-            continue
-        synth = synthetic_hop_url(pid, ord_, goal_text)
-        pool.setdefault(synth, []).append(str(answer))
+    for ref in (upstream_hops or []):
+        if ref.answer and str(ref.answer).strip():
+            synth = synthetic_hop_url(
+                ref.perturbation_id, ref.order, ref.goal
+            )
+            pool.setdefault(synth, []).append(str(ref.answer))
+        # The upstream hop's cited evidence joins the pool under its
+        # REAL source URLs — same shape as search snippets / extract
+        # excerpts contributed below. Downstream hops can quote any of
+        # these verbatim and the verbatim check finds the real URL.
+        for url, excerpt in ref.evidence:
+            if not excerpt or not str(excerpt).strip():
+                continue
+            pool.setdefault(url or "", []).append(str(excerpt))
     for c in tr.calls:
         if c.error:
             continue
@@ -443,7 +510,7 @@ def _dispatch(
     logger: Logger | None = None,
     proposer_id: int | None = None,
     order: int | None = None,
-    upstream_hops: list[tuple[int, int, str, str]] | None = None,
+    upstream_hops: list[UpstreamHopRef] | None = None,
     evidence_registry: dict[str, list[tuple[str, str]]] | None = None,
 ) -> tuple[object, str]:
     """Run a tool call, returning (result_obj_for_lineage, tool_text_for_LLM).
@@ -716,6 +783,30 @@ def _dispatch(
             )
         return result, tool_payload
 
+    if name == "python":
+        code = args.get("code") or ""
+        if not isinstance(code, str):
+            code = str(code)
+        try:
+            value = primitives.python(code)
+        except ValueError as e:
+            # Whitelist / syntax / runtime failure inside the safe-eval
+            # helper. Surface as a tool error so the agent can fix and
+            # retry; never kill the hop.
+            payload = json.dumps({"error": str(e)})
+            _emit(f"code={code[:120]!r} → ERROR ({str(e)[:120]})", payload)
+            return None, payload
+        # Stringify the value for the LLM. JSON when serializable; fall
+        # back to `repr` for exotic types so the agent always sees
+        # something usable.
+        try:
+            payload_value: Any = value
+            payload = json.dumps({"value": payload_value}, default=str)
+        except Exception:  # noqa: BLE001
+            payload = json.dumps({"value": repr(value)})
+        _emit(f"code={code[:120]!r} → {str(value)[:160]!r}", payload[:1500])
+        return value, payload[:1500]
+
     if name == "commit":
         # The return-judge primitive: does this answer satisfy the
         # question, given everything we've done? The proposer loop checks
@@ -806,7 +897,7 @@ def react_proposer(
     order: int | None = None,
     goal: str | None = None,
     upstream_context: str = "",
-    upstream_hops: list[tuple[int, int, str, str]] | None = None,
+    upstream_hops: list[UpstreamHopRef] | None = None,
     evidence_registry: dict[str, list[tuple[str, str]]] | None = None,
 ) -> Trace:
     """Run one ReAct proposer end-to-end and return its trace.
@@ -832,7 +923,10 @@ def react_proposer(
     sys = sys_base if not system_hint else f"{sys_base}\n\n{system_hint}"
     user_parts: list[str] = []
     if upstream_context:
-        user_parts.append("## Prior hops in this plan:\n" + upstream_context)
+        user_parts.append(
+            "## Established sub-answers (treat as resolved; do NOT "
+            "re-derive):\n" + upstream_context
+        )
     if goal is not None:
         # Root-question is context only; the hop goal is the target.
         user_parts.append(f"## Root question (context only):\n{question}")

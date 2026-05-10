@@ -283,6 +283,7 @@ def test_build_evidence_pool_seeds_upstream_hop_synthetic_urls():
     committed answer verbatim. The pool builder seeds one entry per
     upstream hop under a synthetic ``prior-hop-pX.hY:goal`` URL, with
     the answer string as the only excerpt."""
+    from ds.agents.leeuwen.planning import UpstreamHopRef
     from ds.agents.leeuwen.primitives import synthetic_hop_url
     from ds.agents.leeuwen.proposer import _build_evidence_pool
     from ds.agents.leeuwen.trace import Trace
@@ -290,14 +291,43 @@ def test_build_evidence_pool_seeds_upstream_hop_synthetic_urls():
     pool = _build_evidence_pool(
         Trace(),
         upstream_hops=[
-            (0, 0, "identify the band that won X", "The Beaches"),
-            (0, 1, "find the band's drummer", "Eliza Enman-McDaniel"),
+            UpstreamHopRef(0, 0, "identify the band that won X", "The Beaches"),
+            UpstreamHopRef(0, 1, "find the band's drummer", "Eliza Enman-McDaniel"),
         ],
     )
     band_url = synthetic_hop_url(0, 0, "identify the band that won X")
     drummer_url = synthetic_hop_url(0, 1, "find the band's drummer")
     assert pool[band_url] == ["The Beaches"]
     assert pool[drummer_url] == ["Eliza Enman-McDaniel"]
+
+
+def test_build_evidence_pool_seeds_upstream_cited_excerpts_under_real_urls():
+    """The upstream hop's cited (url, excerpt) pairs flow into the
+    pool under their REAL URLs — so the downstream agent can quote
+    them directly in its own commit, getting real-source attribution
+    without going through the synthetic-hop indirection."""
+    from ds.agents.leeuwen.planning import UpstreamHopRef
+    from ds.agents.leeuwen.proposer import _build_evidence_pool
+    from ds.agents.leeuwen.trace import Trace
+
+    pool = _build_evidence_pool(
+        Trace(),
+        upstream_hops=[
+            UpstreamHopRef(
+                perturbation_id=0,
+                order=0,
+                goal="identify the band",
+                answer="The Beaches",
+                evidence=(
+                    ("https://wiki/band", "The Beaches won X"),
+                    ("https://news/award", "winner of 2006 award"),
+                ),
+            ),
+        ],
+    )
+    # Real URLs land in the pool with their cited excerpts.
+    assert "The Beaches won X" in pool["https://wiki/band"]
+    assert "winner of 2006 award" in pool["https://news/award"]
 
 
 def test_resolve_synthetic_evidence_flattens_chain_to_real_sources():

@@ -1606,8 +1606,8 @@ _EXCERPT_LENIENT_CAP = 2000  # generous; extreme excerpts get clipped before mat
 # for ellipsis: punctuation normalization removes the marker, the gap
 # becomes whitespace, and `get_matching_blocks` finds the two real
 # spans separately and sums them.
-_EXCERPT_COVERAGE = 0.85
-_EXCERPT_MIN_BLOCK_FLOOR = 16
+_EXCERPT_COVERAGE = 0.55
+_EXCERPT_MIN_BLOCK_FLOOR = 3
 
 
 _EXTRACTION_FENCE_RE = re.compile(

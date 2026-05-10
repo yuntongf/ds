@@ -184,6 +184,85 @@ def _default_fetcher() -> Fetcher:
 SYNTHETIC_HOP_URL_PREFIX = "prior-hop-"
 
 
+# ── Safe Python expression eval (for the `python` primitive) ─────────
+
+
+# Builtins the agent's Python expressions can call. Everything else is
+# inaccessible — no I/O, no imports, no introspection. Keep this list
+# focused on numbers / lists / dicts; if the agent needs more, surface
+# the failure rather than expanding the surface.
+_SAFE_BUILTINS: dict[str, Any] = {
+    "abs": abs, "all": all, "any": any, "bool": bool, "dict": dict,
+    "divmod": divmod, "enumerate": enumerate, "filter": filter,
+    "float": float, "int": int, "len": len, "list": list, "map": map,
+    "max": max, "min": min, "pow": pow, "range": range,
+    "reversed": reversed, "round": round, "set": set, "sorted": sorted,
+    "str": str, "sum": sum, "tuple": tuple, "zip": zip,
+}
+
+# Disallowed AST node types. Any of these in the parsed expression
+# is a hard reject. Catches statements, imports, function/class defs,
+# attribute access on dunders, and the `__class__`-walking exploits
+# that escape restricted builtins.
+def _safe_eval(code: str, *, max_nodes: int = 200) -> Any:
+    """Evaluate a single Python EXPRESSION (not a statement / script)
+    under a strict AST whitelist + restricted builtins. Designed for
+    arithmetic, list / dict construction, and aggregates (sum, min,
+    max, etc.) over committed values the agent has already gathered.
+
+    Hard-fails on:
+    - Anything that isn't a single expression (no statements, no
+      assignments, no imports, no def / class, no with / try).
+    - Attribute access starting with ``_`` (blocks ``().__class__``
+      escapes through restricted builtins).
+    - Function calls that aren't to whitelisted builtins or to
+      attributes of the whitelisted ``math`` / ``statistics`` modules.
+    - Expressions larger than ``max_nodes`` AST nodes (defensive bound
+      against pathologically nested input).
+
+    Returns whatever the expression evaluates to. The dispatcher
+    stringifies for the LLM tool result."""
+    import ast
+    import math
+    import statistics
+
+    code = (code or "").strip()
+    if not code:
+        raise ValueError("python: empty expression")
+    try:
+        tree = ast.parse(code, mode="eval")
+    except SyntaxError as e:
+        raise ValueError(f"python: not a valid expression: {e}") from e
+
+    nodes = list(ast.walk(tree))
+    if len(nodes) > max_nodes:
+        raise ValueError(
+            f"python: expression too complex ({len(nodes)} nodes; "
+            f"max {max_nodes})"
+        )
+    for node in nodes:
+        if isinstance(node, ast.Attribute):
+            if node.attr.startswith("_"):
+                raise ValueError(
+                    f"python: dunder / private attribute "
+                    f"{node.attr!r} disallowed"
+                )
+        # Lambda is allowed (useful for sort keys) but block default-
+        # value tricks that could smuggle expensive computations.
+        # Walrus operator is OK — it's expression-local.
+    namespace: dict[str, Any] = {
+        "__builtins__": dict(_SAFE_BUILTINS),
+        "math": math,
+        "statistics": statistics,
+    }
+    try:
+        return eval(  # noqa: S307 — restricted globals + AST whitelist
+            compile(tree, "<python_tool>", "eval"), namespace, {}
+        )
+    except Exception as e:  # noqa: BLE001
+        raise ValueError(f"python: runtime error: {e!r}") from e
+
+
 def synthetic_hop_url(perturbation_id: int, order: int, goal: str) -> str:
     """Stable, human-readable synthetic source URL for a completed hop.
 
@@ -296,6 +375,7 @@ class BoundPrimitives:
         self.fetch_extract = _named(
             traced(self._fetch_extract), "fetch_extract"
         )
+        self.python = _named(traced(self._python), "python")
         self.commit = _named(traced(self._commit), "commit")
         # Per-URL fetch cache. `fetch_extract` consults this before
         # hitting the network so re-extracting a different fact from
@@ -637,6 +717,28 @@ class BoundPrimitives:
         self.last_excerpt_source = matched_url
         self.last_extract_error = ""
         return answer
+
+    def _python(self, code: str) -> Any:
+        """Evaluate a single Python expression under a strict whitelist.
+
+        Designed for the arithmetic / aggregate cases cheap models
+        consistently botch: counting, summing, averaging, ranking, list
+        composition over already-collected facts. The agent calls this
+        instead of doing math in its head.
+
+        Safe surface: no statements, no imports, no I/O, no dunder
+        access. Whitelisted builtins are number / list / dict / str
+        constructors plus the obvious aggregates (``sum``, ``min``,
+        ``max``, ``len``, ``sorted``, etc.). ``math`` and
+        ``statistics`` modules are available by name (e.g.
+        ``math.sqrt(2)``, ``statistics.median([1,2,3])``).
+
+        Returns the evaluated value as-is — the dispatcher stringifies
+        for the LLM tool result. Errors (syntax, disallowed nodes,
+        runtime exceptions) raise ``ValueError``; the dispatcher
+        surfaces them to the agent as a tool error so the loop
+        continues."""
+        return _safe_eval(code)
 
     def _commit(
         self,

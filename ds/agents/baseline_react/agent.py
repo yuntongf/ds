@@ -1,10 +1,18 @@
 """BaselineReActAgent — single-proposer ReAct baseline for leeuwen.
 
 A deliberately minimal control loop: one LLM-driven ReAct loop per
-question, the same tool surface leeuwen exposes (search, fetch,
-extract, commit, rerank, rewrite_query), no planner, no judge, no
-synthesizer, no DAG, no perturbations. Used as the "no orchestration"
-control in eval comparisons against leeuwen.
+question, the same tool surface leeuwen's proposer exposes — currently
+``search``, ``fetch_extract``, ``python``, plus ``commit`` to finish —
+no planner, no judge, no synthesizer, no DAG, no perturbations. Used as
+the "no orchestration" control in eval comparisons against leeuwen.
+
+The tool surface is inherited automatically from
+:func:`ds.agents.leeuwen.proposer._tool_schemas` since this agent calls
+``react_proposer`` directly: any tool added / removed there shows up
+here without code changes. The verbatim hard-gate on ``commit``'s
+``evidence_excerpt`` still applies — search snippets are seeded into
+the evidence pool, so a single-loop agent can quote them just like a
+leeuwen hop would.
 
 The proposer is invoked with ``goal=None`` so it runs in whole-question
 mode (``PROPOSER_SYSTEM`` in ``proposer.py``) — the same single-loop

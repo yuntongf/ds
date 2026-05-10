@@ -32,7 +32,7 @@ import json
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, ClassVar
 
 from ds.agent import Agent, AgentResult
 from ds.agents.dsql.cost import CostTracker
@@ -113,6 +113,7 @@ def _starting_contexts_from_frontier(
                 member_key=member.key,
                 goal=member.goal,
                 value=_stringify_committed(member.committed_value),
+                evidence=member.evidence,
             )
         )
     if not contexts:
@@ -138,7 +139,7 @@ class LeeuwenAgent(Agent):
     # the merged-DAG analyzer consolidates by URL identity (fetches),
     # query similarity (searches), and shared inputs + prompt
     # similarity (extracts). Bump to 6-8 for accuracy-critical runs.
-    n_perturbations: int = 6
+    n_perturbations: int = 3
     # Cap on hops per perturbation. The decomposer is told this limit
     # explicitly; it retries on overrun. Three is a sensible default —
     # most multi-hop questions in deep-search benchmarks have 2-4 hops.
@@ -158,7 +159,7 @@ class LeeuwenAgent(Agent):
     # frontier nodes that next iteration's re-rooted plans extend
     # from. `max_iterations` is the hard budget cap; the judge's
     # confidence is the canonical termination signal.
-    max_iterations: int = 4
+    max_iterations: int = 10
 
     proposer_tier: str = "cheap"
     judge_tier: str = "mid"
@@ -296,6 +297,34 @@ class LeeuwenAgent(Agent):
         if self.on_event is not None:
             self.on_event("llm_call", info)
 
+    # Floor on the per-iteration perturbation count when the
+    # decreasing schedule kicks in. With a floor of 2, the agent keeps
+    # at least one perturbation pair to cross-reference each iteration
+    # — a singleton iteration loses the multi-perturbation signal
+    # entirely.
+    _PERTURBATION_FLOOR: ClassVar[int] = 2
+
+    def _n_perturbations_for_iteration(self, iteration: int) -> int:
+        """Decrease the perturbation count by one each iteration after
+        the first, floored. Iteration 1 uses the configured
+        ``n_perturbations``; iteration K uses
+        ``max(floor, n_perturbations - (K - 1))``.
+
+        The floor is ``min(n_perturbations, _PERTURBATION_FLOOR)`` —
+        usually 2, but capped at the configured count so a user who
+        explicitly asked for fewer (e.g. ``n_perturbations=1``) gets
+        what they asked for instead of being clamped up.
+
+        Rationale: early iterations need wide exploration (many
+        perturbations × diverse hints) to surface candidate facts. Once
+        the judge has something concrete to extend from, fewer parallel
+        branches are needed — each subsequent iteration is more
+        targeted. The floor of 2 preserves cross-reference; single-
+        member iterations defeat the multi-perturbation contract."""
+        floor = min(self.n_perturbations, self._PERTURBATION_FLOOR)
+        target = self.n_perturbations - (iteration - 1)
+        return max(floor, target)
+
     def _budget_factory(self) -> Budget:
         b = self.proposer_budget
         return Budget(
@@ -359,6 +388,12 @@ class LeeuwenAgent(Agent):
         # concurrent runs don't share state.
         evidence_registry: dict[str, list[tuple[str, str]]] = {}
 
+        # Running count of perturbations consumed so far. Used as the
+        # `perturbation_id_offset` for each iteration's plans so ids
+        # never collide across iterations even when the per-iteration
+        # count decreases.
+        perturbations_consumed = 0
+
         dag: HopDAG = HopDAG(nodes={})
         # Set when the judge ends the loop with a confident answer; the
         # agent returns this directly without calling the leaf-pick
@@ -367,11 +402,15 @@ class LeeuwenAgent(Agent):
         # The plans queued to run NEXT iteration. iter 1 always uses
         # root-mode adaptive-hint plans; subsequent iterations may
         # switch to frontier-anchored plans depending on the judge.
+        n_pert_iter1 = self._n_perturbations_for_iteration(1)
         next_plans: list[Plan] = self._plan_root_iteration(
             question,
             iteration=1,
+            n_perturbations=n_pert_iter1,
+            perturbation_id_offset=perturbations_consumed,
             prior_plans=prior_plans,
         )
+        perturbations_consumed += n_pert_iter1
 
         iteration = 0
         for iteration in range(1, self.max_iterations + 1):
@@ -452,6 +491,12 @@ class LeeuwenAgent(Agent):
             if iteration >= self.max_iterations:
                 break
 
+            # The judge picks frontiers for the NEXT iteration. Cap its
+            # frontier budget at the next iteration's perturbation count
+            # (decreasing schedule with a floor). This is also the
+            # number the planner uses to build plans below.
+            next_iter = iteration + 1
+            n_pert_next = self._n_perturbations_for_iteration(next_iter)
             # Judge the DAG. Confident → terminate with the judge's
             # answer. Not confident → use the picked frontiers to build
             # next iteration's plans. Empty DAG / empty frontiers →
@@ -459,7 +504,7 @@ class LeeuwenAgent(Agent):
             judgment = judge(
                 question,
                 dag,
-                n_frontiers=self.n_perturbations,
+                n_frontiers=n_pert_next,
                 llm=self.llm,
                 tier=self.judge_tier,
                 logger=self.logger,
@@ -471,16 +516,20 @@ class LeeuwenAgent(Agent):
             if judgment.frontiers:
                 next_plans = self._plan_frontier_iteration(
                     question,
-                    iteration=iteration + 1,
+                    iteration=next_iter,
                     frontiers=list(judgment.frontiers),
                     dag=dag,
+                    perturbation_id_offset=perturbations_consumed,
                 )
             else:
                 next_plans = self._plan_root_iteration(
                     question,
-                    iteration=iteration + 1,
+                    iteration=next_iter,
+                    n_perturbations=n_pert_next,
+                    perturbation_id_offset=perturbations_consumed,
                     prior_plans=prior_plans,
                 )
+            perturbations_consumed += len(next_plans)
 
         terminated_iteration = iteration
 
@@ -587,17 +636,25 @@ class LeeuwenAgent(Agent):
         question: str,
         *,
         iteration: int,
+        n_perturbations: int,
+        perturbation_id_offset: int,
         prior_plans: list[Plan],
     ) -> list[Plan]:
-        """Build one root-mode plan per perturbation: adaptive (or
+        """Build ``n_perturbations`` root-mode plans: adaptive (or
         static) hints feeding the standard decomposer. Used for
         iteration 1 and as the fallback when the judge has nothing
-        useful to extend (empty DAG, no valid frontiers)."""
+        useful to extend (empty DAG, no valid frontiers).
+
+        ``n_perturbations`` decreases each iteration per
+        :meth:`_n_perturbations_for_iteration`'s schedule.
+        ``perturbation_id_offset`` is a running cumulative count
+        (variable per-iter sizes mean a fixed-stride offset would
+        collide)."""
         assert self.llm is not None and self.logger is not None
         if self.use_adaptive_hints:
             iteration_hints = generate_hints(
                 question,
-                n_hints=self.n_perturbations,
+                n_hints=n_perturbations,
                 llm=self.llm,
                 fallback=self.decomposition_hints,
                 tier=self.hint_tier,
@@ -609,14 +666,14 @@ class LeeuwenAgent(Agent):
         return build_plans(
             question,
             hints=iteration_hints,
-            n_perturbations=self.n_perturbations,
+            n_perturbations=n_perturbations,
             max_hops=self.max_hops_per_perturbation,
             llm=self.llm,
             tier=self.planner_tier,
             max_retries=self.decomposer_max_retries,
             logger=self.logger,
             prior_plans=prior_plans,
-            perturbation_id_offset=(iteration - 1) * self.n_perturbations,
+            perturbation_id_offset=perturbation_id_offset,
         )
 
     def _plan_frontier_iteration(
@@ -626,6 +683,7 @@ class LeeuwenAgent(Agent):
         iteration: int,
         frontiers: list[Frontier],
         dag: HopDAG,
+        perturbation_id_offset: int,
     ) -> list[Plan]:
         """Build one re-rooted plan per frontier-pick the judge
         emitted. Each pick may be single-anchor (one member) or fan-in
@@ -650,7 +708,7 @@ class LeeuwenAgent(Agent):
             tier=self.planner_tier,
             max_retries=self.decomposer_max_retries,
             logger=self.logger,
-            perturbation_id_offset=(iteration - 1) * self.n_perturbations,
+            perturbation_id_offset=perturbation_id_offset,
         )
 
     def teardown(self) -> None:

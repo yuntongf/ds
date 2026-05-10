@@ -4,7 +4,7 @@ Covers the four touch-points where length>1 ``starting_contexts`` /
 ``starting_member_keys`` change behavior:
 - judge prompt parsing (``member_ids`` list, with legacy fallback)
 - judge anchor-validity filter (drops picks if ANY anchor is missing)
-- executor upstream rendering (numbered FACTs vs single Known fact)
+- executor upstream rendering (unified `### <goal>` blocks per anchor)
 - reconciler parent wiring (one edge per anchor super-node)
 """
 from __future__ import annotations
@@ -82,36 +82,86 @@ def _commit_call(answer: str = "ans") -> Call:
     )
 
 
-def test_format_upstream_single_anchor_renders_known_fact_block():
+def test_format_upstream_single_anchor_renders_unified_block():
+    """Single-anchor frontier extension renders as the same flat
+    `### <goal>\\nAnswer: <value>` shape as any other upstream entry —
+    no special 'Known fact' / 'Hop N' label."""
     sc = StartingContext(member_key=(0, 0), goal="find band", value="Beaches")
     out = _format_upstream([], starting_contexts=(sc,))
-    # Single anchor → "Known fact" block (singular).
-    assert "Known fact" in out
-    assert "find band" in out
-    assert "Beaches" in out
+    assert "### find band" in out
+    assert "Answer: Beaches" in out
+    # No legacy labels.
+    assert "Known fact" not in out
+    assert "Hop " not in out
 
 
-def test_format_upstream_fanin_renders_numbered_facts():
+def test_format_upstream_renders_cited_sources_after_answer():
+    """When an upstream entry carries cited (url, excerpt) evidence,
+    the rendered block includes a `Sources:` sub-section listing each
+    pair — so the downstream agent can read both the resolved value
+    AND the source quotes it can re-cite verbatim."""
+    sc = StartingContext(
+        member_key=(0, 0),
+        goal="find band",
+        value="Beaches",
+        evidence=(
+            ("https://wiki/band", "The Beaches won X"),
+            ("https://news/award", "winner of 2006 award"),
+        ),
+    )
+    out = _format_upstream([], starting_contexts=(sc,))
+    assert "### find band" in out
+    assert "Answer: Beaches" in out
+    assert "Sources" in out
+    assert "https://wiki/band" in out
+    assert "The Beaches won X" in out
+    assert "https://news/award" in out
+    assert "winner of 2006 award" in out
+
+
+def test_format_upstream_fanin_renders_one_block_per_anchor():
+    """Fan-in (multi-anchor) renders ONE flat block per anchor — same
+    shape as a single-anchor block, just repeated. The agent can't
+    tell single-anchor from fan-in by inspecting upstream context
+    (semantically they're equivalent: a set of resolved sub-answers)."""
     sc1 = StartingContext(member_key=(0, 0), goal="find band", value="Beaches")
     sc2 = StartingContext(
-        member_key=(1, 0), goal="find band", value="The Beaches Band"
+        member_key=(1, 0), goal="find drummer", value="Eliza"
     )
     out = _format_upstream([], starting_contexts=(sc1, sc2))
-    # Multi-anchor → "Known facts" plural + numbered FACT 1 / FACT 2.
-    assert "Known facts" in out
-    assert "FACT 1" in out and "FACT 2" in out
-    assert "Beaches" in out
-    assert "The Beaches Band" in out
+    # Two `### <goal>` blocks, one per anchor.
+    assert out.count("### ") == 2
+    assert "### find band" in out
+    assert "Answer: Beaches" in out
+    assert "### find drummer" in out
+    assert "Answer: Eliza" in out
+    # No legacy FACT 1 / FACT 2 numbering.
+    assert "FACT 1" not in out
 
 
 def test_build_upstream_hops_seeds_every_anchor_for_synthetic_pool():
-    """Each anchor produces its own synthetic-URL seed so the agent
-    can quote any of them verbatim in commit."""
+    """Each anchor produces its own UpstreamHopRef so the proposer can
+    seed the synthetic pool with that anchor's answer."""
     sc1 = StartingContext(member_key=(0, 0), goal="g0", value="v0")
     sc2 = StartingContext(member_key=(1, 0), goal="g1", value="v1")
-    seeds = _build_upstream_hops([], starting_contexts=(sc1, sc2))
-    assert (0, 0, "g0", "v0") in seeds
-    assert (1, 0, "g1", "v1") in seeds
+    refs = _build_upstream_hops([], starting_contexts=(sc1, sc2))
+    by_pid = {r.perturbation_id: r for r in refs}
+    assert by_pid[0].goal == "g0" and by_pid[0].answer == "v0"
+    assert by_pid[1].goal == "g1" and by_pid[1].answer == "v1"
+
+
+def test_build_upstream_hops_carries_frontier_anchor_evidence():
+    """StartingContext.evidence flows through onto the UpstreamHopRef
+    so the downstream proposer pool gets the upstream's real-URL
+    excerpts seeded under their original URLs."""
+    sc = StartingContext(
+        member_key=(0, 0),
+        goal="find band",
+        value="Beaches",
+        evidence=(("https://wiki/band", "The Beaches won X"),),
+    )
+    refs = _build_upstream_hops([], starting_contexts=(sc,))
+    assert refs[0].evidence == (("https://wiki/band", "The Beaches won X"),)
 
 
 # ── Reconciler parent wiring ────────────────────────────────────────
@@ -282,6 +332,86 @@ def test_format_leaf_sources_empty_string_when_no_leaves():
 
     rendered = _format_leaf_sources(HopDAG(nodes={}), {})
     assert rendered == ""
+
+
+def test_n_perturbations_decreases_each_iteration_with_floor():
+    """The per-iteration perturbation count decreases by 1 each
+    iteration after the first, floored at 2 when the configured count
+    is ≥ 2. Iteration 1 keeps the configured count; subsequent
+    iterations subtract one until the floor."""
+    from ds.agents.leeuwen.agent import LeeuwenAgent
+
+    a = LeeuwenAgent(n_perturbations=5, llm=None, primitives=None)
+    schedule = [a._n_perturbations_for_iteration(i) for i in range(1, 8)]
+    assert schedule == [5, 4, 3, 2, 2, 2, 2]
+
+
+def test_n_perturbations_respects_low_user_config():
+    """When the user explicitly asks for fewer than the default floor
+    (e.g. ``n_perturbations=1``), the schedule keeps that value rather
+    than clamping up to 2."""
+    from ds.agents.leeuwen.agent import LeeuwenAgent
+
+    a = LeeuwenAgent(n_perturbations=1, llm=None, primitives=None)
+    schedule = [a._n_perturbations_for_iteration(i) for i in range(1, 5)]
+    # n=1 is below the default floor; the schedule clamps the floor to
+    # the configured count and stays at 1 forever.
+    assert schedule == [1, 1, 1, 1]
+
+
+def test_n_perturbations_two_already_at_floor():
+    """When the configured count equals the floor, every iteration
+    returns that count — no decrease, no increase."""
+    from ds.agents.leeuwen.agent import LeeuwenAgent
+
+    a = LeeuwenAgent(n_perturbations=2, llm=None, primitives=None)
+    schedule = [a._n_perturbations_for_iteration(i) for i in range(1, 5)]
+    assert schedule == [2, 2, 2, 2]
+
+
+def test_synthesize_emits_leaf_sources_log_event():
+    """End-to-end: ``synthesize()`` must emit a ``synthesis.leaf_sources``
+    event whenever the DAG has at least one leaf, so the operator's
+    terminal log shows the per-leaf real-URL provenance the synth LLM
+    is also reading."""
+    from ds.agents.leeuwen.logger import LogEvent, Logger
+    from ds.agents.leeuwen.synthesize import synthesize
+    from ds.agents.leeuwen.tests.test_primitives import ScriptedLLM
+
+    class RecordingLogger(Logger):
+        def __init__(self) -> None:
+            self.events: list[LogEvent] = []
+
+        def emit(self, event: LogEvent) -> None:
+            self.events.append(event)
+
+    # Minimal DAG: one leaf with one member citing a real source.
+    leaf = JobResult(
+        job=Job(perturbation_id=0, order=0, goal="find band", hint=""),
+        trace=_trace_with_commit("Beaches"),
+        status="ok",
+    )
+    # Manually stamp evidence on the commit Call so the leaf has cited
+    # sources to surface.
+    leaf.trace.calls[-1].extra["evidence"] = [
+        ("https://wiki/beaches", "Beaches won X"),
+    ]
+    dag = build_hop_dag([leaf], threshold=0.5)
+
+    # Scripted LLM that emits a valid synth response.
+    llm = ScriptedLLM(replies=['{"answer": "Beaches", "reasoning": "ok"}'])
+    rec = RecordingLogger()
+    synthesize(question="who?", dag=dag, llm=llm, logger=rec)
+
+    kinds = [e.kind for e in rec.events]
+    assert "synthesis.leaf_sources" in kinds, (
+        f"expected synthesis.leaf_sources in {kinds}"
+    )
+    # The payload carries the structured per-leaf list with the real URL.
+    payload = next(e.data for e in rec.events if e.kind == "synthesis.leaf_sources")
+    leaves = payload["leaves"]
+    assert len(leaves) == 1
+    assert "https://wiki/beaches" in leaves[0]["sources"]
 
 
 def test_synthesis_leaf_sources_log_event_renders_per_leaf_urls():

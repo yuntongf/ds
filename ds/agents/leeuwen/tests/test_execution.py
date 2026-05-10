@@ -105,17 +105,19 @@ def _patch_react(monkeypatch, stub: _ProposerStub) -> None:
 def test_format_upstream_renders_completed_jobs_only():
     from ds.agents.leeuwen.execution import JobResult
 
-    j0 = Job(perturbation_id=0, order=0, goal="hop 0", hint="h")
-    j1 = Job(perturbation_id=0, order=1, goal="hop 1", hint="h")
+    j0 = Job(perturbation_id=0, order=0, goal="find the band", hint="h")
+    j1 = Job(perturbation_id=0, order=1, goal="find the drummer", hint="h")
     tr0 = Trace()
-    tr0.return_value = "answer-0"
+    tr0.return_value = "Beaches"
     completed = [
         JobResult(job=j0, trace=tr0, status="ok"),
         JobResult(job=j1, trace=None, status="cancelled"),
     ]
     text = _format_upstream(completed)
-    assert "Hop 0" in text and "answer-0" in text
-    assert "hop 1" not in text  # cancelled job is skipped
+    # Unified format: `### <goal>\nAnswer: <value>` — no Hop N prefix.
+    assert "### find the band" in text
+    assert "Answer: Beaches" in text
+    assert "find the drummer" not in text  # cancelled job is skipped
 
 
 def test_format_upstream_empty_when_no_completed():
@@ -295,8 +297,8 @@ def test_cancelled_jobs_have_no_trace_in_returned_traces(monkeypatch):
 
 
 def test_upstream_context_includes_prior_hop_answers(monkeypatch):
-    """Hop at order=1 must receive a `## Prior hops in this plan:` block
-    containing hop-0's answer."""
+    """Hop at order=1 must receive the unified `### <goal>` upstream
+    block containing hop-0's resolved value."""
     stub = _ProposerStub(answers={"a": "answer-A", "b": "answer-B"})
     _patch_react(monkeypatch, stub)
     plans = [_plan(0, (0, "a"), (1, "b"))]
@@ -309,7 +311,9 @@ def test_upstream_context_includes_prior_hop_answers(monkeypatch):
         logger=RecordingLogger(),
     )
     capture_b = next(c for c in stub.captured if c["goal"] == "b")
-    assert "Hop 0" in capture_b["upstream_context"]
+    # Unified block: hop-0's goal text appears as a `### <goal>` header,
+    # not as a `Hop N` label.
+    assert "### a" in capture_b["upstream_context"]
     assert "answer-A" in capture_b["upstream_context"]
 
 

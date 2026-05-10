@@ -31,25 +31,56 @@ class Hop:
 
 
 @dataclass(frozen=True)
+class UpstreamHopRef:
+    """Per-hop reference passed into the downstream proposer to seed
+    its evidence pool AND render the `## Established sub-answers` block.
+
+    Covers both frontier anchors (snapshotted from a prior iteration's
+    DAG member) and in-plan completed hops (lifted from the executor's
+    JobResults). Identical shape for both so the proposer doesn't need
+    to distinguish them.
+
+    ``evidence`` is the (url, excerpt) tuple the hop self-reported at
+    commit time — those pairs flow into the verbatim-check pool under
+    their REAL URLs, so the downstream proposer can quote any of them
+    directly in its own commit's ``evidence_excerpt``. The ``answer``
+    string also gets seeded under a synthetic ``prior-hop-pX.hY:goal``
+    URL, so the agent can quote the prior hop's value verbatim too."""
+
+    perturbation_id: int
+    order: int
+    goal: str
+    answer: str
+    evidence: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
 class StartingContext:
     """Snapshot of a specific DAG member taken at plan-build time.
 
     Used when the judge picks a frontier and the planner re-roots a new
     plan at it. The snapshot freezes the anchor's member key (stable
-    across reconcile passes), its goal, and its committed value — so
-    the executor can render the value as synthetic upstream context for
-    the new plan's first hop, and the reconciler can wire the first
-    hop's parent edge to the anchor's super-node via member-key lookup.
+    across reconcile passes), its goal, its committed value, and the
+    cited (url, excerpt) evidence the anchor self-reported — so the
+    executor can render the value PLUS the original sources as the
+    new plan's upstream context, and downstream hops can quote those
+    real-URL excerpts directly in their own commit's evidence_excerpt.
 
     ``member_key`` is the ``(perturbation_id, order)`` of the EXACT
     member the judge picked. Even when a super-node has multiple
     members that agreed, the judge names the single best one — so the
-    KNOWN FACT block is unambiguous and we don't need value
-    reconciliation across members."""
+    rendered block is unambiguous and we don't need value
+    reconciliation across members.
+
+    ``evidence`` mirrors :attr:`HopMember.evidence` — the (url,
+    excerpt) pairs the anchor cited at commit time. Empty tuple when
+    the anchor predates the cited-evidence contract or when the
+    snapshot was built without evidence access."""
 
     member_key: MemberKey
     goal: str
     value: str  # already-stringified committed_value of the anchor
+    evidence: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
