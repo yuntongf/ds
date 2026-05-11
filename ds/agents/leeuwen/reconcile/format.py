@@ -30,7 +30,9 @@ def _format_evidence(
     for url, excerpt in pairs:
         src = url or "(unknown source)"
         lines.append(f"{indent}  → {src}")
-        lines.append(f"{indent}    {excerpt[:280]!r}")
+        # Full excerpt — no truncation. The judge / synth see the
+        # complete cited quote.
+        lines.append(f"{indent}    {excerpt!r}")
     return "\n".join(lines)
 
 
@@ -50,7 +52,8 @@ def _format_node(
     )
     out: list[str] = [
         f"{indent}NODE [{node.id[:12]}]{leaf_marker}{parent_str}",
-        f"{indent}  goal: {node.goal[:140]!r}",
+        # Full goal text — no truncation.
+        f"{indent}  goal: {node.goal!r}",
     ]
     for m in node.members:
         # Provenance: when a member came from a re-rooted plan, surface
@@ -68,9 +71,10 @@ def _format_node(
             if not isinstance(m.committed_value, str)
             else m.committed_value
         )
+        # Full committed value per member — no truncation.
         out.append(
             f"{indent}  member p{m.perturbation_id}.h{m.order}: "
-            f"committed={cv[:160]!r}{origin}"
+            f"committed={cv!r}{origin}"
         )
         member_resolved = (
             resolved_evidence.get(m.key) if resolved_evidence else None
@@ -134,8 +138,9 @@ def format_dag(
                 if not isinstance(m.committed_value, str)
                 else m.committed_value
             )
+            # Full committed value in LEAF NODES trailer — no truncation.
             blocks.append(
-                f"  [{leaf.id[:12]}] p{m.perturbation_id}.h{m.order} → {cv[:200]!r}"
+                f"  [{leaf.id[:12]}] p{m.perturbation_id}.h{m.order} → {cv!r}"
             )
     return "\n".join(blocks)
 

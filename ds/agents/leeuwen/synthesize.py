@@ -176,10 +176,12 @@ def _build_leaf_sources(
                     cv = json.dumps(cv, default=str)
                 except Exception:  # noqa: BLE001
                     cv = str(cv)
+            # Full committed value preview in LEAF SOURCES header —
+            # no truncation.
             members.append(
                 {
                     "id": f"p{m.perturbation_id}.h{m.order}",
-                    "committed": cv[:80],
+                    "committed": cv,
                 }
             )
         out.append({"id": leaf.id, "members": members, "sources": urls})

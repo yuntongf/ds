@@ -139,7 +139,7 @@ class LeeuwenAgent(Agent):
     # the merged-DAG analyzer consolidates by URL identity (fetches),
     # query similarity (searches), and shared inputs + prompt
     # similarity (extracts). Bump to 6-8 for accuracy-critical runs.
-    n_perturbations: int = 3
+    n_perturbations: int = 8
     # Cap on hops per perturbation. The decomposer is told this limit
     # explicitly; it retries on overrun. Three is a sensible default —
     # most multi-hop questions in deep-search benchmarks have 2-4 hops.
@@ -159,7 +159,7 @@ class LeeuwenAgent(Agent):
     # frontier nodes that next iteration's re-rooted plans extend
     # from. `max_iterations` is the hard budget cap; the judge's
     # confidence is the canonical termination signal.
-    max_iterations: int = 10
+    max_iterations: int = 5
 
     proposer_tier: str = "cheap"
     judge_tier: str = "mid"
