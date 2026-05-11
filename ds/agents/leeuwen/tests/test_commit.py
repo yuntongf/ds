@@ -81,6 +81,58 @@ class ScriptedAgentLLM(LLMClient):
 # ── Tests ──
 
 
+def test_simple_commit_skips_judge_and_terminates_immediately():
+    """When ``simple_commit=True`` is passed to ``react_proposer``,
+    the commit branch bypasses the LLM return-judge entirely: any
+    commit terminates the loop with the agent's answer, no verbatim
+    check, no rejection-and-retry. Used by the baseline-react agent
+    as the "no orchestration" control."""
+    proposer_turns = [
+        _proposer_msg(
+            _ToolCall(
+                "c1", _ToolCallFn("commit", json.dumps({"answer": "Pluto"}))
+            )
+        ),
+        # Should not be reached — simple_commit terminates on the first
+        # commit regardless of verdict.
+        _proposer_msg(
+            _ToolCall("c2", _ToolCallFn("commit", json.dumps({"answer": "??"})))
+        ),
+    ]
+    # Note: commit_replies is empty. If the judge LLM were called the
+    # test would fail with an IndexError when popping from the empty
+    # queue — proving the judge was NOT invoked.
+    llm = ScriptedAgentLLM(proposer_turns, commit_replies=[])
+
+    tr = react_proposer(
+        "What is Pluto?",
+        llm=llm,
+        primitives=PrimitiveSet(llm=llm),
+        budget=Budget(max_steps=5, max_seconds=60.0),
+        simple_commit=True,
+    )
+    assert tr.return_value == "Pluto"
+    # Only one proposer turn happened.
+    assert sum(1 for c, _ in llm.calls if c == "proposer") == 1
+    # No `commit` (judge) LLM call was issued.
+    assert sum(1 for c, _ in llm.calls if c == "commit") == 0
+
+
+def test_simple_commit_schema_makes_evidence_excerpt_optional():
+    """The `simple` commit schema drops ``evidence_excerpt`` from
+    ``required`` so the agent doesn't need to cite anything."""
+    from ds.agents.leeuwen.proposer import _commit_schema
+
+    strict = _commit_schema(simple=False)
+    simple = _commit_schema(simple=True)
+    assert strict["function"]["parameters"]["required"] == [
+        "answer",
+        "evidence_excerpt",
+    ]
+    assert simple["function"]["parameters"]["required"] == ["answer"]
+    assert "evidence_excerpt" not in simple["function"]["parameters"]["properties"]
+
+
 def test_supported_commit_terminates_proposer():
     """Proposer calls `commit("Pluto")` and the judge returns supported.
     The proposer should set tr.return_value and stop after that turn."""

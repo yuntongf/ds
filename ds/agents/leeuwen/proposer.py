@@ -270,8 +270,15 @@ DECOMPOSITION_HINTS: list[str] = [
 # ── Tool schema synthesis ────────────────────────────────────────────────
 
 
-def _tool_schemas() -> list[dict]:
-    """OpenAI-format tool schemas the proposer exposes to the LLM."""
+def _tool_schemas(*, simple_commit: bool = False) -> list[dict]:
+    """OpenAI-format tool schemas the proposer exposes to the LLM.
+
+    When ``simple_commit=True`` the ``commit`` tool drops the verbatim-
+    evidence contract: ``evidence_excerpt`` becomes optional and the
+    description doesn't mention the verbatim hard-gate. Used by the
+    baseline-react agent so it can commit any answer immediately,
+    matching the "no orchestration" control's intent."""
+    commit_schema = _commit_schema(simple=simple_commit)
     return [
         {
             "type": "function",
@@ -363,19 +370,23 @@ def _tool_schemas() -> list[dict]:
                 },
             },
         },
-        {
+        commit_schema,
+    ]
+
+
+def _commit_schema(*, simple: bool) -> dict:
+    """Build the `commit` tool schema. With ``simple=False`` (default),
+    evidence_excerpt is required and the description spells out the
+    verbatim-evidence contract. With ``simple=True``, evidence_excerpt
+    is optional and the description is minimal — used by control-flow
+    baselines that want "commit any answer, immediately."""
+    if simple:
+        return {
             "type": "function",
             "function": {
                 "name": "commit",
-                "description": "Deliver the FINAL answer. A return-judge "
-                "checks the answer against the question and the trace of "
-                "what you did. If the verdict is `not supported`, the "
-                "judge's reason comes back and you keep going. If "
-                "`supported`, the agent stops and returns your answer. "
-                "You MUST cite at least one verbatim quote from a "
-                "search snippet OR a fetch_extract excerpt in "
-                "`evidence_excerpt` — any non-verbatim quote hard-fails "
-                "the commit.",
+                "description": "Deliver the FINAL answer. Calling commit "
+                "terminates the loop and returns the answer.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -384,25 +395,50 @@ def _tool_schemas() -> list[dict]:
                             "format the question implies (string, "
                             "number, list, etc.)."
                         },
-                        "evidence_excerpt": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": "One or more VERBATIM quotes "
-                            "from search snippets or prior fetch_extract "
-                            "excerpts that justify the answer. Each "
-                            "string must appear word-for-word in the "
-                            "evidence pool collected over the hop "
-                            "(whitespace/punctuation normalized). Do "
-                            "NOT paraphrase, summarize, or invent — "
-                            "copy text directly from snippet text or "
-                            "an excerpt you saw.",
-                        },
                     },
-                    "required": ["answer", "evidence_excerpt"],
+                    "required": ["answer"],
                 },
             },
+        }
+    return {
+        "type": "function",
+        "function": {
+            "name": "commit",
+            "description": "Deliver the FINAL answer. A return-judge "
+            "checks the answer against the question and the trace of "
+            "what you did. If the verdict is `not supported`, the "
+            "judge's reason comes back and you keep going. If "
+            "`supported`, the agent stops and returns your answer. "
+            "You MUST cite at least one verbatim quote from a "
+            "search snippet OR a fetch_extract excerpt in "
+            "`evidence_excerpt` — any non-verbatim quote hard-fails "
+            "the commit.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "answer": {
+                        "description": "The final answer in the "
+                        "format the question implies (string, "
+                        "number, list, etc.)."
+                    },
+                    "evidence_excerpt": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "One or more VERBATIM quotes "
+                        "from search snippets or prior fetch_extract "
+                        "excerpts that justify the answer. Each "
+                        "string must appear word-for-word in the "
+                        "evidence pool collected over the hop "
+                        "(whitespace/punctuation normalized). Do "
+                        "NOT paraphrase, summarize, or invent — "
+                        "copy text directly from snippet text or "
+                        "an excerpt you saw.",
+                    },
+                },
+                "required": ["answer", "evidence_excerpt"],
+            },
         },
-    ]
+    }
 
 
 # ── Tool dispatch ────────────────────────────────────────────────────────
@@ -512,6 +548,7 @@ def _dispatch(
     order: int | None = None,
     upstream_hops: list[UpstreamHopRef] | None = None,
     evidence_registry: dict[str, list[tuple[str, str]]] | None = None,
+    simple_commit: bool = False,
 ) -> tuple[object, str]:
     """Run a tool call, returning (result_obj_for_lineage, tool_text_for_LLM).
 
@@ -817,6 +854,18 @@ def _dispatch(
         # broad for any non-final hop to satisfy on its own, mirroring
         # dsql's per-scope return_judge contract.
         answer = args.get("answer")
+        if simple_commit:
+            # "No orchestration" baseline mode: accept the agent's
+            # answer immediately, no verbatim check, no LLM judge.
+            # Whatever the agent decides to commit terminates the loop.
+            verdict_simple: dict[str, Any] = {
+                "verdict": "supported",
+                "reason": "simple_commit: accepted without judge",
+                "answer": answer,
+            }
+            payload_simple = json.dumps(verdict_simple, default=str)[:1500]
+            _emit(f"answer={answer!r} → SUPPORTED (simple)", payload_simple)
+            return verdict_simple, payload_simple
         # `evidence_excerpt` is required by the tool schema, but missing
         # field → None → skip the verbatim check (lets bare-bones test
         # scaffolding script commits without seeding sources). Present-
@@ -899,6 +948,7 @@ def react_proposer(
     upstream_context: str = "",
     upstream_hops: list[UpstreamHopRef] | None = None,
     evidence_registry: dict[str, list[tuple[str, str]]] | None = None,
+    simple_commit: bool = False,
 ) -> Trace:
     """Run one ReAct proposer end-to-end and return its trace.
 
@@ -918,7 +968,7 @@ def react_proposer(
     answers from runs that each hit a wall."""
     log = logger or NullLogger()
     bound = primitives.bind(budget=budget)
-    schemas = _tool_schemas()
+    schemas = _tool_schemas(simple_commit=simple_commit)
     sys_base = HOP_SYSTEM if goal is not None else PROPOSER_SYSTEM
     sys = sys_base if not system_hint else f"{sys_base}\n\n{system_hint}"
     user_parts: list[str] = []
@@ -1038,6 +1088,7 @@ def react_proposer(
                         order=order,
                         upstream_hops=upstream_hops,
                         evidence_registry=evidence_registry,
+                        simple_commit=simple_commit,
                     )
                 except Exception as e:  # noqa: BLE001
                     log.log(

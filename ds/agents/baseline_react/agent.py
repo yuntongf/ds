@@ -9,17 +9,26 @@ the "no orchestration" control in eval comparisons against leeuwen.
 The tool surface is inherited automatically from
 :func:`ds.agents.leeuwen.proposer._tool_schemas` since this agent calls
 ``react_proposer`` directly: any tool added / removed there shows up
-here without code changes. The verbatim hard-gate on ``commit``'s
-``evidence_excerpt`` still applies — search snippets are seeded into
-the evidence pool, so a single-loop agent can quote them just like a
-leeuwen hop would.
+here without code changes.
 
-The proposer is invoked with ``goal=None`` so it runs in whole-question
-mode (``PROPOSER_SYSTEM`` in ``proposer.py``) — the same single-loop
-behavior the LLM would have if leeuwen's planning + iteration layers
-didn't exist. The cheap tier (``LEEUWEN_CHEAP_MODEL``) is the only one
-used; mid / expensive aren't relevant here since there's no planner /
-judge / synth call.
+Baseline deltas vs. leeuwen's proposer:
+
+- **No budget cap.** All ``Budget`` knobs (``max_steps``,
+  ``max_searches``, ``max_fetches``, ``max_tokens``, ``max_seconds``)
+  are set to effectively-unbounded values. The agent terminates only
+  when it calls ``commit``.
+- **No LLM return-judge.** ``commit`` is wired in ``simple_commit``
+  mode: whatever the agent passes as ``answer`` terminates the loop.
+  No verdict checking, no rejection-and-retry, no token spend on a
+  judge call.
+- **No verbatim-evidence requirement.** ``evidence_excerpt`` is
+  optional in the commit tool schema (and ignored when present). The
+  baseline agent can answer "I think it's X" without quoting sources.
+
+This makes the baseline a clean "pure ReAct over the same tools"
+control: any quality delta vs. leeuwen is attributable to the planner /
+judge / synth / multi-perturbation orchestration, not to differences
+in the proposer's tool surface.
 
 Cost accounting and log-file wiring mirror leeuwen so the runner's
 ``--log-dir`` flag produces a comparable ``events.jsonl`` for the
@@ -57,8 +66,19 @@ class BaselineReActAgent(Agent):
 
     name: str = "baseline-react"
 
-    # Per-question budget. Each `answer()` call gets a fresh copy.
-    proposer_budget: Budget = field(default_factory=Budget)
+    # Per-question budget. By default the baseline runs UNBOUNDED — no
+    # budget cap is the point of this control. Each ``answer()`` call
+    # gets a fresh copy via ``_budget_factory``. Override if you want a
+    # different shape (e.g. cap wall-clock at 5 minutes for sanity).
+    proposer_budget: Budget = field(
+        default_factory=lambda: Budget(
+            max_steps=10**9,
+            max_searches=10**9,
+            max_fetches=10**9,
+            max_tokens=10**12,
+            max_seconds=10**9,
+        )
+    )
     proposer_tier: str = "cheap"
 
     # Wiring slots — leave any None and a sensible default is built.
@@ -166,8 +186,12 @@ class BaselineReActAgent(Agent):
             self.on_event("question.start", {"question": question})
 
         # Single ReAct loop: whole-question mode (no goal), cheap tier.
-        # The proposer's @PROPOSER_SYSTEM tells the LLM to decompose
-        # mentally and chain through search/fetch/extract/commit.
+        # `simple_commit=True` swaps the commit tool for the no-judge,
+        # no-evidence-required variant so the agent terminates on
+        # whatever it commits — matching the "pure ReAct" intent.
+        # Budget is effectively unbounded (see `proposer_budget`
+        # default); the only stop condition is the agent calling
+        # `commit`.
         trace = react_proposer(
             question,
             llm=self.llm,
@@ -176,6 +200,7 @@ class BaselineReActAgent(Agent):
             tier=self.proposer_tier,
             logger=self.logger,
             goal=None,
+            simple_commit=True,
         )
 
         answer_text = trace.return_value or ""
