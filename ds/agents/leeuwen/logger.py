@@ -324,15 +324,19 @@ def _format_evidence_step(step: dict, *, indent: str, color: bool) -> str:
     )
 
 
-def _format_leaf_sources_event(data: dict, color: bool) -> str:
-    """Render the per-leaf real-URL provenance the synth LLM also sees.
+def _format_leaf_sources_event(
+    data: dict, color: bool, *, tag_label: str = "synth-sources"
+) -> str:
+    """Render the per-leaf real-URL provenance the synth (and now the
+    judge) sees.
 
     Mirrors :func:`synthesize._render_leaf_sources_block` but with ANSI
     colors for terminal readability. One header line + one
     indented-tree block per leaf, each leaf showing its members + its
-    deduped real-URL list."""
+    deduped real-URL list. ``tag_label`` lets callers distinguish synth
+    vs. judge in the terminal output without duplicating the renderer."""
     leaves = data.get("leaves") or []
-    tag = _paint("[synth-sources]", BOLD + MAGENTA, color)
+    tag = _paint(f"[{tag_label}]", BOLD + MAGENTA, color)
     if not leaves:
         return f"{tag} (no leaves)"
     lines: list[str] = [
@@ -626,6 +630,14 @@ def format_event(event: LogEvent, *, color: bool = False) -> str:
 
     if kind == "synthesis.leaf_sources":
         return _format_leaf_sources_event(data, color)
+
+    if kind == "judge.leaf_sources":
+        # Same renderer — the structured payload is identical, so the
+        # operator's terminal output for the judge view mirrors what
+        # the synth shows at the end.
+        return _format_leaf_sources_event(
+            data, color, tag_label="judge-sources"
+        )
 
     if kind == "synthesis.end":
         tag = _paint("[synth-done]", BOLD + MAGENTA, color)

@@ -749,8 +749,8 @@ class BoundPrimitives:
         evidence_pool: dict[str, list[str]] | None = None,
         tier: str = "mid",
     ) -> dict:
-        """Return-judge: decide whether ``answer`` is justified by the
-        cited excerpts AND well-shaped for ``question``.
+        """Return-judge: sanity-check whether ``answer`` is well-shaped
+        and plausible for ``question``.
 
         Two-phase contract:
 
@@ -763,13 +763,15 @@ class BoundPrimitives:
            ``_matched_evidence`` for the dispatcher to stamp on the
            commit Call.
 
-        2. **LLM judgment**: the judge sees the question, the answer,
-           the cited excerpts (with source URLs), and the trace summary.
-           It rejects on excerpt-doesn't-back-the-answer, direct
-           contradiction, placeholder non-answer, type mismatch, or
-           common-sense nonsense. Default verdict is ``supported`` —
-           the agent has done real work; the judge only blocks clear
-           mismatches.
+        2. **LLM sanity check**: the judge sees ONLY the question and
+           the answer. It does NOT see the cited excerpts and does NOT
+           verify that they back the answer — source-grounding is the
+           verbatim gate's job, not the judge's. Its sole role is a
+           type / common-sense check: placeholder non-answer, type
+           mismatch, or value that's nonsensical on common-sense
+           grounds. Default verdict is ``supported`` — the agent did
+           real work; the judge only blocks clear-cut malformed
+           answers.
 
         Returns a dict ``{"verdict": "supported"|"not supported",
         "reason": "<one sentence>", "answer": <answer>}``. The answer is
@@ -802,71 +804,50 @@ class BoundPrimitives:
                     "answer": answer,
                 }
         sys = (
-            "You are a LENIENT return-judge deciding whether the ANSWER "
-            "is justified by the verbatim EXCERPTS the agent cited. The "
-            "excerpts have already passed an upstream verbatim check (so "
-            "they really came from sources); your job is to decide "
-            "whether they actually back the answer AND whether the "
-            "answer's shape is reasonable.\n\n"
-            "DEFAULT VERDICT IS `supported`. Reject only on a clear, "
-            "specific mismatch — one of these:\n"
-            "  - **EXCERPTS DON'T SUPPORT THE ANSWER**: the cited "
-            "excerpts don't contain the fact the answer claims, or "
-            "they're plainly about a different entity / time / place / "
-            "quantity. The agent picked a quote that's verbatim from a "
-            "real source but doesn't justify what they wrote.\n"
-            "  - **DIRECT CONTRADICTION**: the cited excerpts state "
-            "something incompatible with the answer.\n"
+            "You are a LENIENT return-judge running a SANITY CHECK on a "
+            "research agent's final ANSWER to a QUESTION. The agent's "
+            "cited excerpts have already passed a verbatim check "
+            "upstream (they really came from sources). You DO NOT see "
+            "those excerpts and you DO NOT verify that they back the "
+            "answer — source-grounding is handled by the verbatim "
+            "gate, not by you. Your sole job is a type / common-sense "
+            "check on the answer itself.\n\n"
+            "DEFAULT VERDICT IS `supported`. Only reject when the "
+            "answer is clearly malformed for the question it's "
+            "responding to:\n"
             "  - **PLACEHOLDER / NON-ANSWER**: the answer is `UNKNOWN`, "
             "`I don't know`, `insufficient evidence`, `couldn't find "
             "it`, `N/A`, `none`, an empty string, or any paraphrase "
             "that punts on the question (e.g. `the source does not "
-            "specify`).\n"
-            "  - **TYPE MISMATCH**: question asks for one kind of thing "
-            "(person / number / date / list of N items) and the answer "
-            "is a clearly different kind. Borderline shapes (number "
-            "with units, slightly-off list length) are NOT mismatches — "
-            "accept them.\n"
+            "specify`, `unable to determine`).\n"
+            "  - **TYPE MISMATCH**: the question asks for one kind of "
+            "thing (person / number / date / list of N items) and the "
+            "answer is a clearly different kind (e.g. asks for a city, "
+            "answer is a country; asks for a year, answer is a name). "
+            "Borderline shapes (number with units, slightly-off list "
+            "length, country with extra qualifier) are NOT mismatches "
+            "— accept them.\n"
             "  - **NONSENSICAL VALUE**: the answer is obviously wrong "
-            "on common-sense grounds (negative population, future date "
-            "for a historical event, anachronism).\n\n"
-            "ACCEPT (`supported`) when:\n"
-            "  - The cited excerpts contain the fact, or the answer is "
-            "a reasonable inference / aggregation across multiple "
-            "excerpts (counting, picking the latest date, composing a "
-            "name from a title — that's the agent's job).\n"
-            "  - The excerpts are on-topic and the answer is consistent "
-            "with what they say, even if some details aren't directly "
-            "quoted.\n"
-            "  - You're uncertain whether the inference fully justifies "
-            "the answer but the excerpts are clearly relevant. Default "
-            "to `supported` when in doubt.\n\n"
+            "on common-sense grounds — a negative population, a "
+            "19th-century person 'invented' the iPhone, a future date "
+            "for a historical event, etc.\n\n"
+            "Do NOT reject because you don't see source excerpts — "
+            "you're not supposed to. Do NOT speculate about whether "
+            "the agent had enough evidence. The agent did its work; "
+            "your role is shape and sanity only.\n\n"
             "Reply as STRICT JSON in this shape:\n"
             '  {"verdict": "supported" | "not supported", '
             '"reason": "<one short sentence>"}\n\n'
-            "When you DO reject, make the reason ACTIONABLE — name what "
-            "the excerpts say vs. what the answer claims (e.g. "
-            "`excerpts mention 2014 but the answer says 2016`, `the "
-            "quote is about Charon, not Pluto`, `question asks for a "
-            "year, answer is a person's name`) so the agent can pivot."
+            "When you DO reject, make the reason ACTIONABLE — name "
+            "what's wrong about the answer's shape or value (e.g. "
+            "`question asks for a year, answer is a person's name`, "
+            "`the answer is a placeholder`) so the agent can pivot."
         )
         del evidence  # accepted for backwards compat; no longer surfaced.
-        if matched_pairs:
-            excerpts_block = "\n".join(
-                f"  [{i+1}] from {url or '(unknown source)'}: {ex!r}"
-                for i, (url, ex) in enumerate(matched_pairs)
-            )
-        elif evidence_excerpts:
-            excerpts_block = "\n".join(
-                f"  [{i+1}] {ex!r}" for i, ex in enumerate(evidence_excerpts)
-            )
-        else:
-            excerpts_block = "(no excerpts cited)"
-        user = (
-            f"QUESTION:\n{question}\n\n"
-            f"ANSWER:\n{answer}\n\n"
-            f"CITED EXCERPTS (verbatim, with source URL):\n{excerpts_block}"
-        )
+        # `matched_pairs` is computed for the dispatcher's side-channel
+        # (stamped on the commit Call's extra) but deliberately NOT shown
+        # to the judge — the judge does sanity-only, not source-grounding.
+        user = f"QUESTION:\n{question}\n\nANSWER:\n{answer}"
         resp = self.llm.chat(
             [
                 {"role": "system", "content": sys},

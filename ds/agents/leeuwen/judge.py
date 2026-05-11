@@ -45,6 +45,12 @@ final answers each perturbation reached. Each node has one or more \
 MEMBERS — per-perturbation commits to the same sub-goal — rendered as \
 ``p<pid>.h<order>`` (e.g. ``p2.h1``).
 
+After the DAG, a ``LEAF SOURCES`` block lists, for each leaf, a deduped \
+flat list of REAL source URLs cited (transitively) across all members \
+of that leaf. Use it as a quick provenance scan: leaves with many \
+independent real-URL sources are generally stronger than leaves with \
+few or repeated sources, all else equal.
+
 Your job is one of two outcomes:
 
 CASE A — CONFIDENT
@@ -159,6 +165,7 @@ def judge(
     llm: LLMClient,
     tier: str = "mid",
     logger: Logger | None = None,
+    evidence_registry: dict[str, list[tuple[str, str]]] | None = None,
 ) -> Judgment:
     """One judge call over the current hop DAG.
 
@@ -166,7 +173,23 @@ def judge(
     or up to ``n_frontiers`` frontier picks (CASE B). On any LLM /
     parse failure the function returns ``confident=False`` with empty
     frontiers — the agent treats that as "fall back to root-mode
-    re-decomposition" so a flaky judge can never block progress."""
+    re-decomposition" so a flaky judge can never block progress.
+
+    When ``evidence_registry`` is provided, synthetic
+    ``prior-hop-pX.hY:goal`` URLs in member evidence are resolved to
+    real source URLs the same way the synth does, and a per-leaf
+    ``LEAF SOURCES`` block (deduped real URLs across each leaf's
+    members) is appended to the user prompt. Without the registry, the
+    judge sees only the raw DAG render (synthetic URLs unresolved, no
+    leaf summary)."""
+    # Local import to avoid a circular dep (synthesize already imports
+    # from reconcile, and reconcile uses primitives.is_synthetic_hop_url).
+    from .synthesize import (
+        _build_leaf_sources,
+        _build_resolved_evidence_map,
+        _render_leaf_sources_block,
+    )
+
     log = logger or NullLogger()
 
     if not dag.nodes:
@@ -195,7 +218,22 @@ def judge(
     )
 
     system = JUDGE_SYSTEM.replace("N_FRONTIERS", str(n_frontiers))
-    user = format_dag(question, dag)
+    resolved_evidence = _build_resolved_evidence_map(
+        dag, evidence_registry or {}
+    )
+    leaf_sources = _build_leaf_sources(dag, resolved_evidence)
+    leaf_sources_block = _render_leaf_sources_block(leaf_sources)
+    # Mirror the LLM-visible per-leaf provenance into the structured
+    # log so the operator sees what the judge is reading. Reuses the
+    # ``synthesis.leaf_sources`` formatter — same shape, same renderer.
+    if leaf_sources:
+        log.log("judge.leaf_sources", {"leaves": leaf_sources})
+    dag_block = format_dag(question, dag, resolved_evidence=resolved_evidence)
+    user = (
+        dag_block + "\n\n" + leaf_sources_block
+        if leaf_sources_block
+        else dag_block
+    )
     try:
         resp = llm.chat(
             [

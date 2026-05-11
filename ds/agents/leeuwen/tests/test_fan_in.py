@@ -369,6 +369,80 @@ def test_n_perturbations_two_already_at_floor():
     assert schedule == [2, 2, 2, 2]
 
 
+def test_judge_emits_leaf_sources_and_appends_to_prompt():
+    """The judge now sees the per-leaf real-URL provenance block the
+    synth has always seen — both as the LLM-visible ``LEAF SOURCES``
+    section in the user prompt AND as a ``judge.leaf_sources``
+    structured log event for terminal visibility."""
+    from ds.agents.leeuwen.judge import judge
+    from ds.agents.leeuwen.llm import LLMClient
+    from ds.agents.leeuwen.logger import LogEvent, Logger
+
+    class RecordingLogger(Logger):
+        def __init__(self) -> None:
+            self.events: list[LogEvent] = []
+
+        def emit(self, event: LogEvent) -> None:
+            self.events.append(event)
+
+    class RecordingLLM(LLMClient):
+        def __init__(self) -> None:
+            self.last_user_message: str = ""
+
+        def chat(self, messages, **kw):  # noqa: ANN001
+            del kw
+            user = next(
+                (m for m in messages if m.get("role") == "user"), None
+            )
+            self.last_user_message = (user or {}).get("content", "") or ""
+
+            class _M:
+                content = (
+                    '{"confident": false, "answer": null, '
+                    '"reasoning": "ok", "frontiers": []}'
+                )
+
+            class _C:
+                message = _M()
+
+            class _R:
+                choices = [_C()]
+
+            return _R()
+
+        def embed(self, texts, **kw):  # noqa: ANN001
+            del kw
+            return [[0.0] for _ in texts]
+
+    # DAG with one leaf citing a real source.
+    leaf = JobResult(
+        job=Job(perturbation_id=0, order=0, goal="find band", hint=""),
+        trace=_trace_with_commit("Beaches"),
+        status="ok",
+    )
+    leaf.trace.calls[-1].extra["evidence"] = [
+        ("https://wiki/beaches", "Beaches won X"),
+    ]
+    dag = build_hop_dag([leaf], threshold=0.5)
+
+    llm = RecordingLLM()
+    rec = RecordingLogger()
+    judge(question="who?", dag=dag, n_frontiers=2, llm=llm, logger=rec)
+
+    # The structured log event is emitted with the per-leaf payload.
+    kinds = [e.kind for e in rec.events]
+    assert "judge.leaf_sources" in kinds, kinds
+    leaves = next(
+        e.data for e in rec.events if e.kind == "judge.leaf_sources"
+    )["leaves"]
+    assert len(leaves) == 1
+    assert "https://wiki/beaches" in leaves[0]["sources"]
+
+    # And the LLM's user prompt now ends with the LEAF SOURCES block.
+    assert "LEAF SOURCES" in llm.last_user_message
+    assert "https://wiki/beaches" in llm.last_user_message
+
+
 def test_synthesize_emits_leaf_sources_log_event():
     """End-to-end: ``synthesize()`` must emit a ``synthesis.leaf_sources``
     event whenever the DAG has at least one leaf, so the operator's

@@ -508,6 +508,7 @@ class LeeuwenAgent(Agent):
                 llm=self.llm,
                 tier=self.judge_tier,
                 logger=self.logger,
+                evidence_registry=evidence_registry,
             )
             if judgment.confident and judgment.answer:
                 confident_judgment = judgment
